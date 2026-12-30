@@ -1,4 +1,4 @@
-.PHONY: help escape tools machine guest-agent qafas qafas-linux image image-amd64 rootfs cp web dev-local demo test agent-core sdk bench doctor install-launchd uninstall-launchd monitoring-up monitoring-down
+.PHONY: help escape tools machine guest-agent qafas qafas-linux image image-amd64 rootfs cp web dev-local demo test agent-core sdk bench doctor install-launchd uninstall-launchd monitoring-up monitoring-down chart
 .DEFAULT_GOAL := help
 SHELL := /bin/bash
 
@@ -118,3 +118,9 @@ test:  ## Run all tests (Rust + Go + TypeScript)
 	npm --prefix web run typecheck
 	cd pi-extension && npx tsc --noEmit
 	if [ -d sdk/ts ]; then cd sdk/ts && npx tsc --noEmit; fi
+
+chart:  ## Lint and render the Helm chart
+	helm lint deploy/helm/qafas
+	helm template qafas deploy/helm/qafas --namespace qafas > /dev/null
+	helm template w deploy/helm/qafas --namespace qafas --set controlplane.enabled=false \
+		--set worker.hostId=east --set worker.controlPlaneUrl=https://cp.example --set worker.joinToken=qjt_x > /dev/null

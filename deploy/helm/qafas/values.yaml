@@ -1,0 +1,126 @@
+# Images: <registry>/<repository>:<tag>
+image:
+  registry: ghcr.io/exitcodenihil/qafas-sandbox
+  # Quote it in values files (1.10 parses as 1.1); empty = the chart's appVersion
+  tag: ""
+  pullPolicy: IfNotPresent
+  # imagePullSecrets for the qafas pods
+  pullSecrets: []
+
+controlplane:
+  # Install the control plane and dashboard in this cluster
+  enabled: true
+  image:
+    repository: controlplane
+  # URL that clients and workers reach (SBX_PUBLIC_URL); empty = not set
+  publicUrl: ""
+  # URL of the preview port as browsers reach it (SBX_PREVIEW_URL); empty = the request's host on port 7801
+  previewUrl: ""
+  persistence:
+    # SQLite database volume; install-time only, cannot change later
+    size: 1Gi
+    # Empty = the cluster default class
+    storageClass: ""
+  service:
+    # ClusterIP, NodePort or LoadBalancer
+    type: ClusterIP
+    # Only with NodePort or LoadBalancer
+    nodePort: ""
+    # nodePort of the preview port (7801); only with NodePort or LoadBalancer
+    previewNodePort: ""
+  resources: {}
+  nodeSelector: {}
+  tolerations: []
+
+worker:
+  # Install the worker that runs sandboxes in this cluster
+  enabled: true
+  image:
+    repository: qafas
+  # Host id shown in the dashboard; empty = the release name
+  hostId: ""
+  # Control plane URL; empty = the control plane in this release (needs controlplane.enabled)
+  controlPlaneUrl: ""
+  # Private CA for the control plane URL: a Secret mounted read-only at /etc/qafas/ca; empty = none
+  caSecret:
+    name: ""
+    # Key in the Secret holding the PEM certificate
+    key: ca.crt
+  # One-time join token for a cluster without the control plane; leave empty for the home cluster
+  joinToken: ""
+  capacity:
+    # CPUs this cluster offers to sandboxes
+    cpus: 4
+    # Memory this cluster offers to sandboxes, MiB
+    memMib: 8192
+  # Warm sandboxes kept ready
+  poolSize: 2
+  # Idle outbound tunnel connections to the control plane
+  tunnelIdle: 4
+  # Empty = <registry>/sbx-base:<tag>
+  templateImage: ""
+  # Extra env entries for the worker container
+  extraEnv: []
+  persistence:
+    # State volume (egress proxy, join state); install-time only, cannot change later
+    size: 10Gi
+    # Empty = the cluster default class
+    storageClass: ""
+  resources: {}
+  nodeSelector: {}
+  tolerations: []
+
+sandbox:
+  # The sandbox namespace must be a dedicated namespace, not the release namespace; empty = <release namespace>-sandboxes
+  namespace: ""
+  # Create the namespace with Pod Security restricted
+  createNamespace: true
+  # PVC per sandbox, which enables stop and start; empty = no stop and start
+  storageClass: ""
+  # Folders a workspace may be mounted from (comma-joined into SBX_K8S_WORKSPACE_ROOTS)
+  workspaceRoots:
+    - /home
+    - /Users
+    - /workspace
+  # Pull secret for sandbox images; it must exist in the sandbox namespace
+  imagePullSecret: ""
+  # CPU request as a percent of the CPU limit (1 to 100; memory request = limit)
+  cpuRequestPercent: 100
+  # runtimeClassName for sandbox pods, for example gvisor; empty = the default
+  runtimeClass: ""
+  quota:
+    # Create a ResourceQuota in the sandbox namespace
+    enabled: false
+    # ResourceQuota hard limits, for example requests.cpu and limits.memory
+    hard: {}
+
+build:
+  # Build templates from a Dockerfile with a rootless BuildKit Job; needs a registry
+  enabled: false
+  # The build namespace must be a dedicated namespace; empty = <release namespace>-builds
+  namespace: ""
+  # Create the namespace with Pod Security privileged (rootless BuildKit needs it)
+  createNamespace: true
+  # Registry and path the Job pushes to, for example registry.example/qafas
+  registry: ""
+  # The same registry as the cluster's nodes reach it; empty = build.registry
+  registryPull: ""
+  # The push registry is plain http
+  insecure: false
+  # kubernetes.io/dockerconfigjson Secret in the build namespace for the push; empty = none
+  pushSecret: ""
+  # BuildKit image; empty = the worker's default
+  image: ""
+  # Cluster-wide ValidatingAdmissionPolicy (1.30+): refuses host access and privileged build pods
+  admissionPolicy: false
+tokens:
+  # Existing Secret with keys admin, host and secret; empty = the chart creates one (GitOps helm template must set this)
+  existingSecret: ""
+  # Empty = generated once and kept across upgrades
+  admin: ""
+  host: ""
+  secret: ""
+
+egress:
+  # Content of egress.json; empty = the chart's copy of policy/egress.json
+  policy: ""

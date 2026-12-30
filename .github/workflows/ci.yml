@@ -123,6 +123,13 @@ jobs:
           scripts/package.sh "$(cat VERSION)"
           dpkg-deb --info out/qafas_*_amd64.deb | grep -E 'Package|Depends'
 
+      - name: helm — lint, render (defaults and worker only)
+        run: |
+          helm lint deploy/helm/qafas
+          helm template qafas deploy/helm/qafas --namespace qafas > /dev/null
+          helm template w deploy/helm/qafas --namespace qafas --set controlplane.enabled=false \
+            --set worker.hostId=east --set worker.controlPlaneUrl=https://cp.example --set worker.joinToken=qjt_x > /dev/null
+
   macos:
     name: macos
     runs-on: macos-latest

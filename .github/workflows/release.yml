@@ -14,6 +14,7 @@ name: Release
 #   qafas-firecracker-<v>-{aarch64,x86_64}.tar.zst  the microVM tier, laid out against /:
 #                                              firecracker + jailer, guest kernel, rootfs.ext4
 #                                              built from that image, guest-agent
+#   qafas-chart-<v>.tgz                       the Helm chart, also at oci://ghcr.io/<owner>/charts/qafas
 #   images.txt                                every image this version runs, pinned
 #   qafas-save-images.sh, qafas-load-images.sh  pull those into a tarball / load it and push
 #                                              it into a private registry (docs/airgap.md)
@@ -407,6 +408,31 @@ jobs:
           fi
           mvn -B -P release -DskipTests deploy
 
+  chart:
+    needs: prepare
+    if: ${{ !inputs.sdks_only }}
+    runs-on: ubuntu-latest
+    env: { V: "${{ needs.prepare.outputs.version }}", TAG: "${{ needs.prepare.outputs.tag }}" }
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ needs.prepare.outputs.tag }}" }
+      - name: Lint and package
+        run: |
+          helm lint deploy/helm/qafas
+          mkdir -p out
+          helm package deploy/helm/qafas --version "$V" --app-version "$V" --destination out
+      - name: Push to ghcr.io
+        env: { GHCR_TOKEN: "${{ secrets.GITHUB_TOKEN }}", ACTOR: "${{ github.actor }}" }
+        run: |
+          owner=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')
+          printf '%s' "$GHCR_TOKEN" | helm registry login ghcr.io -u "$ACTOR" --password-stdin
+          helm push "out/qafas-$V.tgz" "oci://ghcr.io/$owner/charts"
+      - name: Upload
+        env: { GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}" }
+        run: |
+          mv "out/qafas-$V.tgz" "out/qafas-chart-$V.tgz"
+          gh release upload "$TAG" "out/qafas-chart-$V.tgz" --clobber
+
   # The Java SDK as a jar and its pom (sdk/java/README.md: mvn install:install-file); not on Maven Central.
   java-sdk:
     needs: prepare
@@ -426,7 +452,7 @@ jobs:
           gh release upload "$TAG" "qafas-sandbox-$V.jar" "qafas-sandbox-$V.pom" --clobber
 
   finalize:
-    needs: [prepare, linux, macos, image, firecracker, java-sdk]
+    needs: [prepare, linux, macos, image, firecracker, java-sdk, chart]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

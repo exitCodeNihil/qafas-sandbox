@@ -1,0 +1,16 @@
+Qafas {{ .Chart.AppVersion }} is installed in namespace {{ .Release.Namespace }}.
+{{- if .Values.controlplane.enabled }}
+
+Dashboard:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "qafas.cpService" . }} 7800:7800 7801:7801
+  then open http://127.0.0.1:7800 (sandbox previews open on port 7801)
+
+Admin token:
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "qafas.tokensSecret" . }} -o jsonpath='{.data.admin}' | base64 -d
+{{- end }}
+{{- if .Values.worker.enabled }}
+
+Sandboxes run in namespace {{ include "qafas.sandboxNamespace" . }}. The cluster's network
+plugin must enforce NetworkPolicy; the worker refuses to start otherwise. Check its log:
+  kubectl -n {{ .Release.Namespace }} logs statefulset/{{ include "qafas.workerName" . }}
+{{- end }}

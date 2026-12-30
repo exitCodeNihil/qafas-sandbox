@@ -1,0 +1,153 @@
+{{- if .Values.controlplane.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "qafas.cpService" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "qafas.labels" (dict "root" . "component" "controlplane") | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "qafas.selectorLabels" (dict "root" . "component" "controlplane") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "qafas.labels" (dict "root" . "component" "controlplane") | nindent 8 }}
+      annotations:
+        checksum/tokens: {{ toJson .Values.tokens | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: controlplane
+          image: {{ include "qafas.image" (dict "root" . "repository" .Values.controlplane.image.repository) }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 7800
+            - name: preview
+              containerPort: 7801
+          env:
+            - name: SBX_LISTEN
+              value: ":7800"
+            - name: SBX_DB
+              value: /var/lib/controlplane/sandbox.db
+            - name: SBX_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "qafas.tokensSecret" . }}
+                  key: admin
+            - name: SBX_HOST_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "qafas.tokensSecret" . }}
+                  key: host
+            - name: SBX_TOKEN_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "qafas.tokensSecret" . }}
+                  key: secret
+            {{- with .Values.controlplane.publicUrl }}
+            - name: SBX_PUBLIC_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.controlplane.previewUrl }}
+            - name: SBX_PREVIEW_URL
+              value: {{ . | quote }}
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 20
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: data
+              mountPath: /var/lib/controlplane
+          {{- with .Values.controlplane.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "qafas.cpData" . }}
+      {{- with .Values.controlplane.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.controlplane.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "qafas.cpData" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "qafas.labels" (dict "root" . "component" "controlplane") | nindent 4 }}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  {{- with .Values.controlplane.persistence.storageClass }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.controlplane.persistence.size }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "qafas.cpService" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "qafas.labels" (dict "root" . "component" "controlplane") | nindent 4 }}
+spec:
+  type: {{ .Values.controlplane.service.type }}
+  selector:
+    {{- include "qafas.selectorLabels" (dict "root" . "component" "controlplane") | nindent 4 }}
+  ports:
+    - name: http
+      port: 7800
+      targetPort: http
+      {{- with .Values.controlplane.service.nodePort }}
+      nodePort: {{ . }}
+      {{- end }}
+    - name: preview
+      port: 7801
+      targetPort: preview
+      {{- with .Values.controlplane.service.previewNodePort }}
+      nodePort: {{ . }}
+      {{- end }}
+{{- end }}

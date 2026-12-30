@@ -1,0 +1,9 @@
+{{- include "qafas.validate" . -}}
+{{- if and .Values.worker.enabled .Values.build.enabled }}
+{{- if not .Values.build.registry }}
+{{- fail "build.enabled needs build.registry (where Dockerfile templates are pushed)" }}
+{{- end }}
+{{- if or (eq (include "qafas.buildNamespace" .) .Release.Namespace) (eq (include "qafas.buildNamespace" .) (include "qafas.sandboxNamespace" .)) }}
+{{- fail "the build namespace must be a dedicated namespace, not the release or the sandbox namespace" }}
+{{- end }}
+{{- end }}

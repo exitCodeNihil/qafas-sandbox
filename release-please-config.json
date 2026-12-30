@@ -21,6 +21,8 @@
         { "type": "json", "path": "sdk/ts/package.json", "jsonpath": "$.version" },
         { "type": "json", "path": "sdk/ts/package-lock.json", "jsonpath": "$.version" },
         { "type": "json", "path": "sdk/ts/package-lock.json", "jsonpath": "$.packages[''].version" },
+        { "type": "yaml", "path": "deploy/helm/qafas/Chart.yaml", "jsonpath": "$.version" },
+        { "type": "yaml", "path": "deploy/helm/qafas/Chart.yaml", "jsonpath": "$.appVersion" },
         { "type": "generic", "path": "crates/proto/src/lib.rs" },
         { "type": "generic", "path": "controlplane/internal/events/types.go" },
         { "type": "generic", "path": "sdk/ts/src/types.ts" },
