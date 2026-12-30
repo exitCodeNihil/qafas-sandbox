@@ -3,16 +3,19 @@ package api
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -48,6 +51,9 @@ type API struct {
 	sizes         map[string]events.SandboxLimits
 	overcommitCPU float64
 	overcommitMem float64
+	joinTTL       time.Duration
+	previewPort   string
+	previewBase   string // SBX_PREVIEW_URL
 }
 
 func New(s *store.Store, hub *events.Hub, adminToken, hostToken, tokenSecret string, log *slog.Logger) *API {
@@ -56,7 +62,7 @@ func New(s *store.Store, hub *events.Hub, adminToken, hostToken, tokenSecret str
 	}
 	return &API{
 		store: s, hub: hub, adminToken: adminToken, hostToken: hostToken, tokenSecret: tokenSecret, log: log, metrics: metrics.New(),
-		sizes: events.DefaultSizes(), overcommitCPU: 1.0, overcommitMem: 1.0,
+		sizes: events.DefaultSizes(), overcommitCPU: 1.0, overcommitMem: 1.0, joinTTL: time.Hour, previewPort: "7801",
 	}
 }
 
@@ -67,6 +73,21 @@ func (a *API) SetPusher(p *otlp.Pusher) { a.pusher = p }
 // SBX_OVERCOMMIT_CPU/SBX_OVERCOMMIT_MEM).
 func (a *API) SetSizes(table map[string]events.SandboxLimits, overcommitCPU, overcommitMem float64) {
 	a.sizes, a.overcommitCPU, a.overcommitMem = table, overcommitCPU, overcommitMem
+}
+
+// SetPreview wires SBX_PREVIEW_LISTEN and SBX_PREVIEW_URL.
+func (a *API) SetPreview(listen, baseURL string) {
+	if _, port, err := net.SplitHostPort(listen); err == nil {
+		a.previewPort = port
+	}
+	a.previewBase = strings.TrimSuffix(baseURL, "/")
+}
+
+// PreviewHandler serves the preview listener: the preview proxy and nothing else.
+func (a *API) PreviewHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/preview/{id}/{port}/{rest...}", a.handlePreviewProxy)
+	return a.HTTPMiddleware(mux)
 }
 
 // Routes registers every API route (including /healthz) onto mux.
@@ -109,9 +130,8 @@ func (a *API) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/sandboxes/{id}/exec", a.sandboxesAuth(a.handleExec))
 	mux.HandleFunc("GET /api/sandboxes/{id}/exec/ws", a.sandboxesAuth(a.handleExecWS))
 	mux.HandleFunc("POST /api/sandboxes/{id}/preview", a.sandboxesAuth(a.handleCreatePreview))
-	// No admin auth: the preview token in the request (query/header/cookie) is the auth,
-	// verified by the host.
-	mux.HandleFunc("/preview/{id}/{port}/{rest...}", a.handlePreviewProxy)
+	// Sandbox content must never be served on the dashboard's origin: redirect only.
+	mux.HandleFunc("/preview/{id}/{port}/{rest...}", a.handlePreviewRedirect)
 
 	mux.HandleFunc("POST /api/snapshots", a.adminAuth(a.handleCreateSnapshot))
 	mux.HandleFunc("GET /api/snapshots", a.sandboxesAuth(a.handleListSnapshots))
@@ -125,6 +145,8 @@ func (a *API) Routes(mux *http.ServeMux) {
 
 	// v4: metrics, service discovery, pprof, observability settings (docs/protocol.md §4 v4).
 	a.metricsRoutes(mux)
+
+	a.hostRoutes(mux)
 }
 
 // ---- auth
@@ -138,14 +160,54 @@ func bearerToken(r *http.Request) string {
 	return strings.TrimPrefix(h, prefix)
 }
 
+type joinedHostKey struct{}
+
+// joinedID returns the id of a joined host's token, or "" for the shared token.
+func joinedID(r *http.Request) string {
+	id, _ := r.Context().Value(joinedHostKey{}).(string)
+	return id
+}
+
+// hostAuth accepts the shared host token or one joined host's own token.
 func (a *API) hostAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if a.hostToken == "" || !events.TokenEqual(bearerToken(r), a.hostToken) {
-			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+		token := bearerToken(r)
+		if a.hostToken != "" && events.TokenEqual(token, a.hostToken) {
+			next(w, r)
 			return
 		}
-		next(w, r)
+		id, err := a.store.HostByToken(r.Context(), token)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		if token == "" || id == "" {
+			unauthorized(w)
+			return
+		}
+		next(w, r.WithContext(context.WithValue(r.Context(), joinedHostKey{}, id)))
 	}
+}
+
+// A joined token acts only as its own id, and the shared token only for ids not joined.
+func (a *API) hostAllowed(r *http.Request, id string) (bool, error) {
+	if joinedID(r) != "" {
+		current, err := a.store.HostByToken(r.Context(), bearerToken(r))
+		return current == id, err
+	}
+	joined, err := a.store.HostJoined(r.Context(), id)
+	return !joined, err
+}
+
+func (a *API) hostMayAct(w http.ResponseWriter, r *http.Request, id string) bool {
+	ok, err := a.hostAllowed(r, id)
+	switch {
+	case err != nil:
+		writeErr(w, http.StatusInternalServerError, err)
+	case !ok:
+		forbidden(w)
+	}
+	return ok && err == nil
 }
 
 // adminAuth and sandboxesAuth are defined in keys.go alongside the rest of the v3 API
@@ -154,15 +216,27 @@ func (a *API) hostAuth(next http.HandlerFunc) http.HandlerFunc {
 // ---- handlers
 
 func (a *API) handleHealthz(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": events.Version})
 }
 
 func (a *API) handleHostRegister(w http.ResponseWriter, r *http.Request) {
+	limitBody(w, r)
 	var req events.HostRegister
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	if err := a.store.UpsertHost(r.Context(), req); err != nil {
+	token := ""
+	if id := joinedID(r); id != "" {
+		if req.HostID != id || req.URL != "tunnel://"+id {
+			forbidden(w)
+			return
+		}
+		token = bearerToken(r)
+	}
+	if err := a.store.RegisterHost(r.Context(), req, token); errors.Is(err, store.ErrHostCredentials) {
+		forbidden(w)
+		return
+	} else if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -171,9 +245,24 @@ func (a *API) handleHostRegister(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if !a.hostMayAct(w, r, id) {
+		return
+	}
+	limitBody(w, r)
 	var hb events.Heartbeat
 	if !decodeJSON(w, r, &hb) {
 		return
+	}
+	if joinedID(r) != "" {
+		now := time.Now().UTC()
+		for i := range hb.Sandboxes {
+			sb := &hb.Sandboxes[i]
+			sb.ApiKeyID = ""
+			// A future date would keep the row on top of newest-first lists.
+			if t, err := time.Parse(time.RFC3339Nano, sb.CreatedAt); err != nil || t.After(now) {
+				sb.CreatedAt = now.Format("2006-01-02T15:04:05.000Z")
+			}
+		}
 	}
 	if err := a.store.Heartbeat(r.Context(), id, hb); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
@@ -182,10 +271,87 @@ func (a *API) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+const (
+	maxJoinedBatch = 5000
+	joinedSkew     = 10 * time.Minute
+)
+
+// A joined host must not date events in the past or future, because they sort wrongly.
+func fresh(e events.Event, now time.Time) bool {
+	idTime, ok := events.ULIDTime(e.ID)
+	ts, err := time.Parse(time.RFC3339Nano, e.TS)
+	return ok && err == nil && strings.HasSuffix(e.TS, "Z") && idTime.Sub(now).Abs() <= joinedSkew && ts.Sub(now).Abs() <= joinedSkew
+}
+
+// objectData replaces missing data with {} and refuses a non-object.
+func objectData(evs []events.Event) error {
+	for i := range evs {
+		switch d := evs[i].Data; {
+		case len(d) == 0 || string(d) == "null":
+			evs[i].Data = json.RawMessage("{}")
+		case d[0] != '{':
+			return fmt.Errorf("event %q: data must be a JSON object", evs[i].ID)
+		}
+	}
+	return nil
+}
+
+// boundedLabels stops a joined host from creating metric series.
+func boundedLabels(e events.Event) events.Event {
+	if !events.KnownType(e.Type) {
+		e.Type = "other"
+	}
+	var ad events.AlertData
+	if e.Type != events.SecurityAlert || json.Unmarshal(e.Data, &ad) != nil {
+		return e
+	}
+	if !events.KnownRule(ad.Rule) {
+		ad.Rule = "other"
+	}
+	if !events.KnownSeverity(ad.Severity) {
+		ad.Severity = "other"
+	}
+	e.Data, _ = json.Marshal(events.AlertData{Rule: ad.Rule, Severity: ad.Severity})
+	return e
+}
+
 func (a *API) handleIngestEvents(w http.ResponseWriter, r *http.Request) {
+	limitBody(w, r)
 	var evs []events.Event
 	if !decodeJSON(w, r, &evs) {
 		return
+	}
+	if err := objectData(evs); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	id, received := joinedID(r), len(evs)
+	if id != "" {
+		now := time.Now()
+		// Truncate, because the worker sends a refused batch again forever.
+		evs = slices.DeleteFunc(evs[:min(len(evs), maxJoinedBatch)], func(e events.Event) bool { return !fresh(e, now) })
+		for i := range evs {
+			evs[i].HostID = id
+		}
+	} else {
+		checked := map[string]bool{}
+		for _, e := range evs {
+			if !checked[e.HostID] {
+				if !a.hostMayAct(w, r, e.HostID) {
+					return
+				}
+				checked[e.HostID] = true
+			}
+		}
+	}
+	evs, err := a.store.OwnedEvents(r.Context(), evs)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if n := received - len(evs); n > 0 {
+		a.metrics.ObserveDropped(n)
+		a.log.Warn("events dropped", "host_id", id, "count", n)
 	}
 	if err := a.store.InsertEvents(r.Context(), evs); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
@@ -193,6 +359,9 @@ func (a *API) handleIngestEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, e := range evs {
 		a.hub.Publish(e)
+		if id != "" {
+			e = boundedLabels(e)
+		}
 		a.metrics.ObserveEvent(e) // v4: sbxcp_events_total/sbxcp_alerts_total
 	}
 	// v2: generate security.alert{rule:"egress.deny_burst"} ourselves when the daemon
@@ -321,13 +490,19 @@ func (a *API) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write(ue.Body)
 			return
 		}
-		writeErr(w, http.StatusBadGateway, err)
+		hostError(w, host.ID, err)
 		return
 	}
 	sb := sandboxInfoFromCreate(resp, req, host.ID, apiKeyID, sizeName, limits)
 	if err := a.store.CreateSandbox(ctx, sb, host.ID); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
+	}
+	if registry.IsTunnel(host) {
+		resp.Endpoint, resp.TLSFingerprint = tunnelEndpoint(r, host.ID, resp.ID), ""
+		if resp.Info != nil {
+			resp.Info.Endpoint = resp.Endpoint
+		}
 	}
 	writeJSON(w, http.StatusCreated, resp)
 }
@@ -384,7 +559,7 @@ func (a *API) handleSandboxProcesses(w http.ResponseWriter, r *http.Request) {
 	}
 	status, body, err := registry.ProxyProcesses(r.Context(), host, a.tokenSecret, id)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, err)
+		hostError(w, host.ID, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -406,6 +581,11 @@ func (a *API) handleListHosts(w http.ResponseWriter, r *http.Request) {
 	}
 	for i := range hosts {
 		hosts[i].Committed = committed[hosts[i].ID]
+		hosts[i].Connection = "direct"
+		if registry.IsTunnel(&hosts[i]) {
+			hosts[i].Connection = "tunnel"
+		}
+		hosts[i].Connected = registry.Connected(hosts[i])
 	}
 	writeJSON(w, http.StatusOK, hosts)
 }
@@ -419,6 +599,9 @@ func (a *API) handleListSandboxes(w http.ResponseWriter, r *http.Request) {
 		apiKeyID = p.keyID
 	}
 	list, err := a.store.ListSandboxes(r.Context(), q.Get("state"), q.Get("label"), q.Get("name"), apiKeyID)
+	if err == nil {
+		err = a.relayEndpoints(r, list)
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -439,7 +622,12 @@ func (a *API) handleGetSandbox(w http.ResponseWriter, r *http.Request) {
 	if !a.authorizeSandboxOwner(w, r, sb) {
 		return
 	}
-	writeJSON(w, http.StatusOK, sb)
+	one := []events.SandboxInfo{*sb}
+	if err := a.relayEndpoints(r, one); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, one[0])
 }
 
 func (a *API) handleListEvents(w http.ResponseWriter, r *http.Request) {
@@ -472,7 +660,7 @@ func (a *API) handleDestroySandbox(w http.ResponseWriter, r *http.Request) {
 	}
 	if host, _ := a.store.GetHost(r.Context(), sb.HostID); host != nil {
 		if err := registry.Destroy(r.Context(), host, a.tokenSecret, id); err != nil {
-			writeErr(w, http.StatusBadGateway, err)
+			hostError(w, host.ID, err)
 			return
 		}
 	}
@@ -520,6 +708,9 @@ func (a *API) handleListSessions(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	sess, err := a.store.GetSession(r.Context(), r.PathValue("id"))
+	if err == nil && sess != nil {
+		err = a.relayEndpoints(r, sess.Sandboxes)
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -640,7 +831,7 @@ func (a *API) handleLifecycle(verb string) http.HandlerFunc {
 		}
 		status, body, err := registry.ForwardLifecycle(r.Context(), host, a.tokenSecret, id, verb)
 		if err != nil {
-			writeErr(w, http.StatusBadGateway, err)
+			hostError(w, host.ID, err)
 			return
 		}
 		if status < 300 {
@@ -655,6 +846,13 @@ func (a *API) handleLifecycle(verb string) http.HandlerFunc {
 				if err := a.store.SetSandboxState(r.Context(), id, state); err != nil {
 					a.log.Warn("lifecycle state update failed", "id", id, "verb", verb, "err", err)
 				}
+			}
+		}
+		if verb == "start" && status < 300 && registry.IsTunnel(host) {
+			var ok bool
+			if body, ok = withString(body, "endpoint", tunnelEndpoint(r, host.ID, id)); !ok {
+				hostError(w, host.ID, errBadReply)
+				return
 			}
 		}
 		if len(body) > 0 {
@@ -683,7 +881,7 @@ func (a *API) handleExec(w http.ResponseWriter, r *http.Request) {
 	}
 	status, respBody, err := registry.ForwardExec(r.Context(), host, a.tokenSecret, id, body, r.Header.Get(events.HdrPiSession), r.Header.Get(events.HdrToolCallID))
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, err)
+		hostError(w, host.ID, err)
 		return
 	}
 	if len(respBody) > 0 {
@@ -703,14 +901,16 @@ func (a *API) handleExecWS(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	target, err := url.Parse(host.URL)
+	base, transport := registry.Route(host)
+	target, err := url.Parse(base)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	bearer := "Bearer " + a.tokenSecret
+	bearer := registry.Bearer(host, a.tokenSecret)
 	proxy := &httputil.ReverseProxy{
-		Transport: registry.TransportFor(host),
+		Transport:    transport,
+		ErrorHandler: a.proxyError(host.ID),
 		Director: func(req *http.Request) {
 			req.URL.Scheme = target.Scheme
 			req.URL.Host = target.Host
@@ -723,8 +923,7 @@ func (a *API) handleExecWS(w http.ResponseWriter, r *http.Request) {
 	proxy.ServeHTTP(w, r)
 }
 
-// publicBaseURL is the base a preview URL is rewritten onto: SBX_PUBLIC_URL when set,
-// else scheme+host inferred from the request (protocol.md §3a/§4a).
+// publicBaseURL is SBX_PUBLIC_URL when set, else scheme+host inferred from the request.
 func publicBaseURL(r *http.Request) string {
 	if v := os.Getenv("SBX_PUBLIC_URL"); v != "" {
 		return strings.TrimSuffix(v, "/")
@@ -734,6 +933,16 @@ func publicBaseURL(r *http.Request) string {
 		scheme = "https"
 	}
 	return scheme + "://" + r.Host
+}
+
+// previewOrigin is SBX_PREVIEW_URL, else publicBaseURL's scheme and host on the preview port.
+func (a *API) previewOrigin(r *http.Request) string {
+	if a.previewBase != "" {
+		return a.previewBase
+	}
+	scheme, host, _ := strings.Cut(publicBaseURL(r), "://")
+	host, _, _ = strings.Cut(host, "/")
+	return scheme + "://" + net.JoinHostPort((&url.URL{Host: host}).Hostname(), a.previewPort)
 }
 
 func (a *API) handleCreatePreview(w http.ResponseWriter, r *http.Request) {
@@ -748,7 +957,7 @@ func (a *API) handleCreatePreview(w http.ResponseWriter, r *http.Request) {
 	}
 	status, body, err := registry.ForwardPreview(r.Context(), host, a.tokenSecret, id, req)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, err)
+		hostError(w, host.ID, err)
 		return
 	}
 	if status != http.StatusOK {
@@ -762,13 +971,48 @@ func (a *API) handleCreatePreview(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, err)
 		return
 	}
-	info.URL = publicBaseURL(r) + "/preview/" + id + "/" + strconv.Itoa(int(info.Port)) + "/"
+	info.URL = a.previewURL(r, id, info.Port)
 	writeJSON(w, http.StatusOK, info)
 }
 
-// rewriteSetCookiePath narrows a preview cookie's Path to the control plane's own
-// /preview/{id}/{port}/ mount, in case the host set one scoped to its own base path.
-func rewriteSetCookiePath(resp *http.Response, id, port string) {
+func (a *API) previewURL(r *http.Request, id string, port uint16) string {
+	return a.previewOrigin(r) + "/preview/" + url.PathEscape(id) + "/" + strconv.Itoa(int(port)) + "/"
+}
+
+const unregisterWorker = "self.oninstall=()=>self.skipWaiting();self.onactivate=()=>self.registration.unregister()"
+
+func (a *API) handlePreviewRedirect(w http.ResponseWriter, r *http.Request) {
+	// A service worker updates from this origin, and a redirect keeps the old one active.
+	if r.Header.Get("Service-Worker") == "script" {
+		w.Header().Set("Content-Type", "text/javascript")
+		w.Header().Set("Service-Worker-Allowed", "/")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = io.WriteString(w, unregisterWorker)
+		return
+	}
+	to := a.previewOrigin(r) + r.URL.EscapedPath()
+	if r.URL.RawQuery != "" {
+		to += "?" + r.URL.RawQuery
+	}
+	http.Redirect(w, r, to, http.StatusTemporaryRedirect)
+}
+
+// Cookies and HSTS ignore the port, so remove headers that act on the whole host.
+func scrubPreviewHeaders(h http.Header) {
+	for _, k := range []string{"Clear-Site-Data", "Strict-Transport-Security", "Nel", "Report-To", "Reporting-Endpoints", "Service-Worker-Allowed", "Alt-Svc", "Accept-CH"} {
+		h.Del(k)
+	}
+	// A browser can accept a Set-Cookie that Go cannot parse, so pass only re-serialized ones.
+	cookies := (&http.Response{Header: h}).Cookies()
+	h.Del("Set-Cookie")
+	for _, c := range cookies {
+		c.Domain = ""
+		h.Add("Set-Cookie", c.String())
+	}
+}
+
+// rewritePreviewCookies limits each cookie to its preview mount and sets Secure on https.
+func rewritePreviewCookies(resp *http.Response, id, port string, secure bool) {
 	cookies := resp.Cookies()
 	if len(cookies) == 0 {
 		return
@@ -779,12 +1023,15 @@ func rewriteSetCookiePath(resp *http.Response, id, port string) {
 		if c.Path != "" {
 			c.Path = base
 		}
+		if secure && c.Name == "sbx_preview_"+id+"_"+port {
+			c.Secure = true
+		}
 		resp.Header.Add("Set-Cookie", c.String())
 	}
 }
 
-// handlePreviewProxy is ANY /preview/{id}/{port}/{*rest}: no admin auth, the preview
-// token in the query/header/cookie is the auth and the host verifies it. Reverse-proxies
+// handlePreviewProxy is ANY /preview/{id}/{port}/{*rest} on the preview listener: no admin auth,
+// the preview token in the query/header/cookie is the auth and the host verifies it. Reverse-proxies
 // HTTP and WebSocket upgrades to the owning host's identical /preview/{id}/{port}/{rest}.
 func (a *API) handlePreviewProxy(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
@@ -809,27 +1056,34 @@ func (a *API) handlePreviewProxy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"host unreachable"}`, http.StatusBadGateway)
 		return
 	}
-	target, err := url.Parse(host.URL)
+	base, transport := registry.Route(host)
+	target, err := url.Parse(base)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
 	targetPath := "/preview/" + id + "/" + port + "/" + rest
+	secure := strings.HasPrefix(a.previewOrigin(r), "https:")
 
 	proxy := &httputil.ReverseProxy{
-		Transport: registry.TransportFor(host),
+		Transport:    transport,
+		ErrorHandler: a.proxyError(host.ID),
 		Director: func(req *http.Request) {
 			req.URL.Scheme = target.Scheme
 			req.URL.Host = target.Host
 			req.URL.Path = targetPath
 			req.Host = target.Host
+			// HTTP clients keep the bearer across a redirect, so do not send it to the worker.
+			req.Header.Del("Authorization")
 		},
 		ModifyResponse: func(resp *http.Response) error {
-			rewriteSetCookiePath(resp, id, port)
+			scrubPreviewHeaders(resp.Header)
+			rewritePreviewCookies(resp, id, port, secure)
 			return nil
 		},
 	}
-	proxy.ServeHTTP(w, r)
+	// The writer covers 1xx replies, ModifyResponse covers the upgrade.
+	proxy.ServeHTTP(filterWriter{w, scrubPreviewHeaders}, r)
 }
 
 // resolveSnapshotRuntime normalises CreateSnapshotReq.Runtime (docs/protocol.md §3a
@@ -1099,10 +1353,31 @@ func fanout[T any](hosts []events.Host, fn func(h events.Host) T) []T {
 func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 	defer r.Body.Close()
 	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			writeErr(w, http.StatusRequestEntityTooLarge, err)
+			return false
+		}
 		http.Error(w, `{"error":"bad request: `+err.Error()+`"}`, http.StatusBadRequest)
 		return false
 	}
 	return true
+}
+
+// limitBody limits how much a host can make the control plane buffer.
+func limitBody(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<20)
+}
+
+func hostError(w http.ResponseWriter, hostID string, err error) {
+	switch {
+	case errors.Is(err, registry.ErrNotConnected):
+		writeErr(w, http.StatusBadGateway, fmt.Errorf("host %s is not connected", hostID))
+	case errors.Is(err, registry.ErrBusy):
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("host %s has too many requests waiting", hostID))
+	default:
+		writeErr(w, http.StatusBadGateway, err)
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

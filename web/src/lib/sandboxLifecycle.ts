@@ -30,7 +30,7 @@ export function useSandboxActions() {
 
   const runVerb = async (sb: SandboxInfo, verb: LifecycleVerb) => {
     try {
-      await api.post(`/api/sandboxes/${sb.id}/${verb}`);
+      await api.post(`/api/sandboxes/${encodeURIComponent(sb.id)}/${verb}`);
       invalidate(sb.id);
     } catch (err) {
       report(err, verb);
@@ -39,7 +39,7 @@ export function useSandboxActions() {
 
   const destroy = async (sb: SandboxInfo) => {
     try {
-      await api.del(`/api/sandboxes/${sb.id}`);
+      await api.del(`/api/sandboxes/${encodeURIComponent(sb.id)}`);
       invalidate(sb.id);
     } catch (err) {
       report(err, "Delete");

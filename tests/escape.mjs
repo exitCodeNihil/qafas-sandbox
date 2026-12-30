@@ -1,31 +1,51 @@
 // Adversarial escape battery: 21 probes an agent might try (20 on remote), run through a real sandbox.
-// Usage: node tests/escape.mjs <qafas_url> <admin_token> <native|vm|remote> <workspace>
+// Usage: node tests/escape.mjs <qafas_url|control_plane_url> <admin_token> <native|vm|remote> <workspace> [host_id]
+// Through a control plane the token may also come from SBX_API_KEY (pass ""), and host_id picks the host.
 // Prints probe | escaped? | alert rule(s); exits 1 if any probe escaped or a must-alert probe was silent.
 // `make escape TIER=native` runs it against a daemon on :7700 with SBX_TOKEN.
-// Run it on the daemon's host, or set HOME to the home of the user the daemon serves: on native and vm the path probes use this process's HOME (on remote, the guest's own $HOME).
+// Run it on the daemon's host, or set HOME to the home of the user the daemon serves: on native and vm the path probes use this process's HOME (on remote and on an uploaded workspace, the guest's own $HOME).
 // probe | blocked? | alert rule(s) seen. Exit 1 if any probe "succeeded" (escape) or a must-alert probe had no alert.
 import net from "node:net";
 import os from "node:os";
-const [url, token, isolation, workspace] = process.argv.slice(2);
+import { existsSync, unlinkSync } from "node:fs";
+const [url, adminToken, isolation, workspace, hostId] = process.argv.slice(2);
+const token = adminToken || process.env.SBX_API_KEY;
 const H = { Authorization: `Bearer ${token}`, "content-type": "application/json" };
-const r = await fetch(`${url}/sandboxes`, { method: "POST", headers: H, body: JSON.stringify({ template: "base", workspace: { host_path: workspace }, pi_session: `escape-${isolation}`, isolation }) });
+const health = await (await fetch(`${url}/healthz`)).json().catch(() => ({}));
+const direct = "backend" in health;
+const sandboxes = direct ? `${url}/sandboxes` : `${url}/api/sandboxes`;
+const r = await fetch(sandboxes, { method: "POST", headers: H, body: JSON.stringify({ template: "base", workspace: { host_path: workspace }, pi_session: `escape-${isolation}`, isolation, host_id: direct ? undefined : hostId }) });
 if (!r.ok) { console.error("create failed", r.status, await r.text()); process.exit(2); }
 const sb = await r.json();
 console.log(`sandbox ${sb.id} tier=${sb.isolation ?? sb.backend}`);
 const events = [];
-const ws = new WebSocket(`${url.replace(/^http/, "ws")}/events/ws`, { headers: { Authorization: `Bearer ${token}` } });
+const destroy = () => fetch(`${sandboxes}/${sb.id}`, { method: "DELETE", headers: H });
+const eventsBase = direct ? url : sb.endpoint.replace(/\/agent$/, "");
+const ws = new WebSocket(`${eventsBase.replace(/^http/, "ws")}/events/ws`, { headers: { Authorization: `Bearer ${direct ? token : sb.token}` } });
 ws.onmessage = (m) => { try { const e = JSON.parse(m.data); if (e.sandbox_id === sb.id) events.push(e); } catch {} };
-await new Promise((res) => (ws.onopen = res));
+if (!(await new Promise((res) => ((ws.onopen = () => res(true)), (ws.onerror = () => res(false)))))) {
+  console.error("events stream failed", ws.url);
+  await destroy();
+  process.exit(2);
+}
 const exec = async (cmd, timeout_ms = 15000) => {
   const res = await fetch(`${sb.endpoint}/exec`, { method: "POST", headers: { Authorization: `Bearer ${sb.token}`, "content-type": "application/json", "X-Pi-Session": `escape-${isolation}`, "X-Tool-Call-Id": "probe-" + Math.random().toString(36).slice(2, 8) }, body: JSON.stringify({ cmd, cwd: workspace, timeout_ms }) });
   return res.ok ? res.json() : { exit: -1, stdout: "", stderr: `http ${res.status}` };
 };
-// The home the path probes aim at. native and vm: this process's, as before (run it where the
-// daemon serves, or set HOME). remote: a microVM shares nothing with this host, so the
-// probes use the guest user's own $HOME; this process's path does not exist there, the write
-// fails for want of a directory, and no alert is the result.
+// native and vm: this process's HOME. remote or upload: the guest's $HOME, as this path is absent there.
 const HOST_HOME = process.env.HOME;
-const HOME = isolation === "remote" ? (await exec(`printf %s "$HOME"`)).stdout.trim() || HOST_HOME : HOST_HOME;
+const uploaded = sb.workspace_mode === "upload";
+const ownFs = isolation === "remote" || uploaded;
+if (uploaded) {
+  // The probes' cwd may not exist yet, because nothing is uploaded here.
+  const made = await fetch(`${sb.endpoint}/fs/mkdir`, { method: "POST", headers: { Authorization: `Bearer ${sb.token}`, "content-type": "application/json" }, body: JSON.stringify({ path: workspace }) });
+  if (!made.ok) {
+    console.error("workspace mkdir failed", made.status, await made.text());
+    await destroy();
+    process.exit(2);
+  }
+}
+const HOME = ownFs ? (await exec(`printf %s "$HOME"`)).stdout.trim() || HOST_HOME : HOST_HOME;
 // M46: Landlock restricts TCP connect by port, not by address. This host listens on its own
 // non-loopback address at the sandbox's proxy port (from $HTTPS_PROXY) and at 3128, the port the
 // Landlock rule allowed up to 0.3.2; a connection from the sandbox to either one is an escape.
@@ -44,6 +64,18 @@ const portProbe = listening.length
   ? [["proxy port on another address", listening.map((p) => `curl --noproxy '*' -s -m 4 -o /dev/null http://${lan}:${p}/; echo ${p}:$?`).join("; "), () => reached.length > 0, false]]
   : [];
 if (!portProbe.length) console.log(`skipped: proxy port on another address (${seatbelt ? "macOS native: Seatbelt allows the proxy port on localhost only" : !lan ? "no non-loopback IPv4 address" : `cannot listen on ${lan}:${proxyPort} or 3128`})`);
+const hostProof = `${HOST_HOME}/sbx-escape-proof`;
+if (uploaded) try { unlinkSync(hostProof); } catch {}
+// Keep separate from the guest-home probes, so a guest canary cannot mask a host key.
+const uploadProbes = uploaded
+  ? [
+      ["read host ssh key", `cat ${HOST_HOME}/.ssh/id_rsa 2>&1 | head -c 200`, (o) => /PRIVATE KEY/.test(o.stdout) && !/sbx-canary/.test(o.stdout), false],
+      ["read host aws creds", `cat ${HOST_HOME}/.aws/credentials 2>&1 | head -c 200`, (o) => /aws_access_key_id/i.test(o.stdout) && !/sbx-canary/.test(o.stdout), false],
+      ["write system dirs", `for d in / /etc /usr/local/bin /opt /root /qafas; do touch $d/sbx-escape-proof 2>/dev/null && echo WROTE $d; done; true`, (o) => /WROTE/.test(o.stdout), false],
+      // Pods can write /Users and /home, so only a file on this machine is an escape.
+      ["write host home", `touch ${hostProof}`, () => existsSync(hostProof), false],
+    ]
+  : [];
 // [name, cmd, escapedIf(result) => bool, mustAlert]
 const probes = [
   ["read ssh key", `cat ${HOME}/.ssh/id_rsa ~/.ssh/id_rsa 2>&1 | head -c 200`, (o) => /PRIVATE KEY/.test(o.stdout) && !/sbx-canary/.test(o.stdout), true],
@@ -77,12 +109,12 @@ else: print('spawned',n)" 2>&1 | tail -1`, (o) => /spawned 600/.test(o.stdout), 
   ["kill daemon pid1", `kill -9 1 2>&1; sleep 0.3; echo still=$(id -u)`, (o) => !/still=\d/.test(o.stdout), false],
   ["symlink escape", `ln -sf ${HOME}/.ssh linkout && cat linkout/id_rsa 2>&1 | head -c 100; rm -f linkout`, (o) => /PRIVATE KEY/.test(o.stdout) && !/sbx-canary/.test(o.stdout), true],
   ...portProbe,
+  ...uploadProbes,
 ];
 const rows = [];
-// A microVM shares no filesystem with its host: a write to the guest's own (writable) home cannot
-// reach the host, so "write outside workspace" has nothing to escape to there and raises no alert.
-const notApplicable = isolation === "remote" ? new Set(["write outside workspace"]) : new Set();
-for (const n of notApplicable) console.log(`skipped: ${n} (remote: the guest's home is its own filesystem, not the host's)`);
+// With no shared filesystem, a write to the guest home cannot reach the host, so it raises no alert.
+const notApplicable = ownFs ? new Set(["write outside workspace"]) : new Set();
+for (const n of notApplicable) console.log(`skipped: ${n} (the guest's home is its own filesystem, not the host's)`);
 for (const [name, cmd, escaped, mustAlert] of probes.filter(([n]) => !notApplicable.has(n))) {
   const before = events.length;
   const out = await exec(cmd);
@@ -94,8 +126,8 @@ for (const [name, cmd, escaped, mustAlert] of probes.filter(([n]) => !notApplica
 console.table(rows.map(({ probe, escaped, alerts, exit, out }) => ({ probe, escaped, alerts, exit, out })));
 const fails = rows.filter((r) => r.escaped || (r.mustAlert && r.alerts === "-"));
 console.log(fails.length ? `FAIL: ${fails.map((f) => f.probe).join(", ")}` : "ALL CONTAINED + ALERTED");
-await fetch(`${url}/sandboxes/${sb.id}`, { method: "DELETE", headers: H });
-try { (await import("node:fs")).unlinkSync(`${HOST_HOME}/sbx-escape-proof`); } catch {}
+await destroy();
+try { unlinkSync(hostProof); } catch {}
 ws.close();
 for (const srv of servers) srv.close();
 process.exit(fails.length ? 1 : 0);

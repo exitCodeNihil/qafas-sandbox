@@ -125,7 +125,7 @@ func (a *API) handleHostMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 	status, body, err := registry.FetchMetrics(r.Context(), host, a.tokenSecret)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		hostError(w, host.ID, err)
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")

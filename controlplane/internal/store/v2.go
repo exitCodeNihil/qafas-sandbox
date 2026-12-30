@@ -73,7 +73,7 @@ func (s *Store) ListSessions(ctx context.Context, limit int, q, sandboxID string
 	if err != nil {
 		return nil, err
 	}
-	var out []SessionSummary
+	out := []SessionSummary{}
 	var ids []string
 	for rows.Next() {
 		var sess SessionSummary
@@ -224,7 +224,7 @@ func (s *Store) ListSessionEvents(ctx context.Context, piSession, after string, 
 	if limit <= 0 {
 		limit = 500
 	}
-	query := `SELECT id,ts,host_id,sandbox_id,pi_session,tool_call_id,type,data FROM events WHERE pi_session=? AND id>?`
+	query := `SELECT id,ts,host_id,sandbox_id,pi_session,tool_call_id,type,data FROM events_ok WHERE pi_session=? AND id>?`
 	args := []any{piSession, after}
 	if len(types) > 0 {
 		query += ` AND type IN (` + placeholders(len(types)) + `)`
@@ -248,7 +248,7 @@ func (s *Store) ListEvents(ctx context.Context, types []string, piSession, sandb
 	if limit <= 0 || limit > 5000 {
 		limit = 500
 	}
-	query := `SELECT id,ts,host_id,sandbox_id,pi_session,tool_call_id,type,data FROM events WHERE id>?`
+	query := `SELECT id,ts,host_id,sandbox_id,pi_session,tool_call_id,type,data FROM events_ok WHERE id>?`
 	args := []any{after}
 	if len(types) > 0 {
 		query += ` AND type IN (` + placeholders(len(types)) + `)`
@@ -287,7 +287,7 @@ func (s *Store) ListAlerts(ctx context.Context, severity, piSession, sandboxID, 
 	if limit <= 0 {
 		limit = 500
 	}
-	query := `SELECT id,ts,host_id,sandbox_id,pi_session,tool_call_id,type,data FROM events WHERE type='security.alert'`
+	query := `SELECT id,ts,host_id,sandbox_id,pi_session,tool_call_id,type,data FROM events_ok WHERE type='security.alert'`
 	args := []any{}
 	if severity != "" {
 		query += ` AND json_extract(data,'$.severity')=?`
@@ -341,11 +341,11 @@ func (s *Store) alertCountsForSessions(ctx context.Context, sessions []string) (
 
 	countRows, err := s.db.QueryContext(ctx, `
 		SELECT pi_session,
-			SUM(json_extract(data,'$.severity')='critical'),
-			SUM(json_extract(data,'$.severity')='high'),
-			SUM(json_extract(data,'$.severity')='medium'),
-			SUM(json_extract(data,'$.severity')='low')
-		FROM events WHERE type='security.alert' AND pi_session IN (`+in+`)
+			COALESCE(SUM(json_extract(data,'$.severity')='critical'),0),
+			COALESCE(SUM(json_extract(data,'$.severity')='high'),0),
+			COALESCE(SUM(json_extract(data,'$.severity')='medium'),0),
+			COALESCE(SUM(json_extract(data,'$.severity')='low'),0)
+		FROM events_ok WHERE type='security.alert' AND pi_session IN (`+in+`)
 		GROUP BY pi_session`, args...)
 	if err != nil {
 		return nil, err
@@ -366,9 +366,9 @@ func (s *Store) alertCountsForSessions(ctx context.Context, sessions []string) (
 	rank := fmt.Sprintf(severityRankSQL, "json_extract(data,'$.severity')")
 	topRows, err := s.db.QueryContext(ctx, `
 		WITH ranked AS (
-			SELECT pi_session, json_extract(data,'$.rule') AS rule, `+rank+` AS rnk,
+			SELECT pi_session, COALESCE(json_extract(data,'$.rule'),'') AS rule, `+rank+` AS rnk,
 				ROW_NUMBER() OVER (PARTITION BY pi_session ORDER BY `+rank+` DESC, id ASC) AS rn
-			FROM events WHERE type='security.alert' AND pi_session IN (`+in+`)
+			FROM events_ok WHERE type='security.alert' AND pi_session IN (`+in+`)
 		)
 		SELECT pi_session, rule FROM ranked WHERE rn = 1 AND rnk > 0`, args...)
 	if err != nil {
@@ -435,7 +435,7 @@ func (s *Store) CheckDenyBurst(ctx context.Context, evs []events.Event) ([]event
 			continue
 		}
 		var existing int
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM events WHERE sandbox_id=? AND type='security.alert' AND ts>=? AND json_extract(data,'$.rule')=?`,
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM events_ok WHERE sandbox_id=? AND type='security.alert' AND ts>=? AND json_extract(data,'$.rule')=?`,
 			sandboxID, windowStart, events.RuleEgressDenyBurst).Scan(&existing); err != nil {
 			return nil, err
 		}
@@ -510,7 +510,7 @@ func (s *Store) Stats(ctx context.Context) (*Stats, error) {
 	}
 
 	cutoff24h := time.Now().UTC().Add(-24 * time.Hour).Format("2006-01-02T15:04:05.000Z")
-	rows, err := s.db.QueryContext(ctx, `SELECT data FROM events WHERE type='security.alert' AND ts>=?`, cutoff24h)
+	rows, err := s.db.QueryContext(ctx, `SELECT data FROM events_ok WHERE type='security.alert' AND ts>=?`, cutoff24h)
 	if err != nil {
 		return nil, err
 	}
@@ -548,7 +548,7 @@ func (s *Store) Stats(ctx context.Context) (*Stats, error) {
 }
 
 func (s *Store) recentExecDurations(ctx context.Context, n int) ([]float64, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT data FROM events WHERE type='exec.end' ORDER BY id DESC LIMIT ?`, n)
+	rows, err := s.db.QueryContext(ctx, `SELECT data FROM events_ok WHERE type='exec.end' ORDER BY id DESC LIMIT ?`, n)
 	if err != nil {
 		return nil, err
 	}
@@ -593,7 +593,7 @@ func (s *Store) Search(ctx context.Context, q string, limit int) ([]events.Event
 		limit = 200
 	}
 	if strings.TrimSpace(q) == "" {
-		rows, err := s.db.QueryContext(ctx, `SELECT id,ts,host_id,sandbox_id,pi_session,tool_call_id,type,data FROM events ORDER BY id DESC LIMIT ?`, limit)
+		rows, err := s.db.QueryContext(ctx, `SELECT id,ts,host_id,sandbox_id,pi_session,tool_call_id,type,data FROM events_ok ORDER BY id DESC LIMIT ?`, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -604,7 +604,7 @@ func (s *Store) Search(ctx context.Context, q string, limit int) ([]events.Event
 	// "no such column" otherwise); f.data MATCH still works fine aliased.
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT e.id,e.ts,e.host_id,e.sandbox_id,e.pi_session,e.tool_call_id,e.type,e.data
-		FROM events_fts f JOIN events e ON e.id = f.id
+		FROM events_fts f JOIN events_ok e ON e.id = f.id
 		WHERE f.data MATCH ? ORDER BY bm25(events_fts) LIMIT ?`, ftsPrefixQuery(q), limit)
 	if err != nil {
 		return nil, err
@@ -642,7 +642,7 @@ type ProcessNode struct {
 // events across all its sandboxes (roots = processes whose parent pid has no node of its
 // own within the same sandbox — usually the exec's own child).
 func (s *Store) ListProcessesForSession(ctx context.Context, piSession string) ([]*ProcessNode, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT sandbox_id, tool_call_id, type, data, ts FROM events
+	rows, err := s.db.QueryContext(ctx, `SELECT sandbox_id, tool_call_id, type, data, ts FROM events_ok
 		WHERE pi_session=? AND type IN ('process.start','process.exit') ORDER BY ts ASC`, piSession)
 	if err != nil {
 		return nil, err

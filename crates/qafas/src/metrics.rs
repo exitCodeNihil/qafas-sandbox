@@ -79,6 +79,7 @@ pub struct Metrics {
     /// `[spooled, replayed, dropped]`. A spool that only grows is the signal an
     /// operator needs before the cap starts losing events.
     spool: [AtomicU64; 3],
+    oversized: AtomicU64,
     started: Started,
 }
 
@@ -117,6 +118,14 @@ impl Metrics {
     pub fn spooled(&self, n: u64, dropped: u64) {
         self.spool[0].fetch_add(n, Relaxed);
         self.spool[2].fetch_add(dropped, Relaxed);
+    }
+
+    pub fn guest_event_oversized(&self) {
+        self.oversized.fetch_add(1, Relaxed);
+    }
+
+    pub fn batch_dropped(&self) {
+        self.spool[2].fetch_add(1, Relaxed);
     }
 
     /// `n` spooled batches finally delivered.
@@ -214,6 +223,9 @@ impl Metrics {
         for (i, outcome) in ["spooled", "replayed", "dropped"].iter().enumerate() {
             let _ = writeln!(s, "sbx_event_batches_total{{outcome=\"{outcome}\"}} {}", self.spool[i].load(Relaxed));
         }
+
+        s.push_str("# HELP sbx_guest_events_oversized_total Guest events over 64 KiB, not forwarded whole.\n# TYPE sbx_guest_events_oversized_total counter\n");
+        let _ = writeln!(s, "sbx_guest_events_oversized_total {}", self.oversized.load(Relaxed));
 
         s.push_str("# HELP sbx_events_total Events emitted, by type.\n# TYPE sbx_events_total counter\n");
         for (ty, n) in self.events.lock().unwrap().iter() {

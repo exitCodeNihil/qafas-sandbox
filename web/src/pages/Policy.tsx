@@ -5,7 +5,7 @@ import { Page, Query } from "../components/Page";
 import { SeverityTag, Muted } from "../components/tables";
 import { DataTable, EmptyState, Section } from "../ui";
 import { api } from "../lib/api";
-import { runtimeLabel } from "../lib/types";
+import { runtimeLabelFor } from "../lib/types";
 import type { Host, PolicyRule } from "../lib/types";
 
 const ruleColumns = [
@@ -107,7 +107,7 @@ function HostPolicy({ host }: { host: Host }) {
       <div className="sbx-policy-head">
         <span className="mono sbx-policy-host-id">{host.id}</span>
         <span className="mono sbx-policy-host-meta">
-          {(host.tiers ?? []).map(runtimeLabel).join(", ") || host.backend} · {host.url}
+          {(host.tiers ?? []).map((t) => runtimeLabelFor(t, host.backend)).join(", ") || host.backend} · {host.url}
         </span>
       </div>
 

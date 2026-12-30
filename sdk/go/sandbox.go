@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -26,6 +27,7 @@ type Sandbox struct {
 	Backend       string
 	WorkspacePath string
 	Isolation     string // the tier qafas picked: native | vm | remote
+	WorkspaceMode string // mount | upload
 	Tools         map[string]string
 	MissingTools  []string
 	Size          string         // v5: name or "custom"
@@ -68,6 +70,16 @@ func qafasRoot(endpoint string) string {
 	}
 	return endpoint
 }
+
+// eventsBase: a relayed (tunnel) endpoint forwards only /sandboxes/{id}/...
+func eventsBase(endpoint string) string {
+	if relayed.MatchString(endpoint) {
+		return agentBase(endpoint)
+	}
+	return qafasRoot(endpoint)
+}
+
+var relayed = regexp.MustCompile(`/hosts/[^/]+/sandboxes/`)
 
 func (s *Sandbox) agentBase() string { return agentBase(s.Endpoint) }
 
@@ -331,7 +343,7 @@ func (s *Sandbox) Processes(ctx context.Context) ([]map[string]any, error) {
 // (ctx.Err()), fn returns an error (that error), or the server closes the stream
 // (nil, or the transport error).
 func (s *Sandbox) Events(ctx context.Context, fn func(Event) error) error {
-	c, err := dialWS(ctx, wsURL(qafasRoot(s.Endpoint))+"/events/ws", map[string]string{"Authorization": "Bearer " + s.Token})
+	c, err := dialWS(ctx, wsURL(eventsBase(s.Endpoint))+"/events/ws", map[string]string{"Authorization": "Bearer " + s.Token})
 	if err != nil {
 		return err
 	}

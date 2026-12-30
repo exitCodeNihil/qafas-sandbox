@@ -301,7 +301,7 @@ pub fn push_usage(ctx: &crate::Ctx, corr: &crate::Corr) {
 /// through `statvfs`; a plain directory (macOS native, where the scratch is a
 /// directory under `/tmp`) has to be walked.
 pub fn scratch_bytes(dir: &str) -> u64 {
-    measure(dir, cfg!(target_os = "linux") && std::env::var_os("SBX_SCRATCH").is_none())
+    measure(dir, cfg!(target_os = "linux") && std::env::var_os("SBX_SCRATCH").is_none_or(|s| s.is_empty()))
 }
 
 /// `own_fs`: `dir` is a filesystem of its own (the tmpfs of a container or a

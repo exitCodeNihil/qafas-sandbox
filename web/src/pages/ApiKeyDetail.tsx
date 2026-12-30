@@ -58,7 +58,7 @@ function Header({ k }: { k: ApiKey }) {
 function UsageCards({ keyId, since }: { keyId: string; since: SinceKey }) {
   const query = useQuery({
     queryKey: ["key-usage", keyId, since],
-    queryFn: () => api.get<ApiKeyUsage>(`/api/keys/${keyId}/usage?since=${encodeURIComponent(sinceIso(since))}`),
+    queryFn: () => api.get<ApiKeyUsage>(`/api/keys/${encodeURIComponent(keyId)}/usage?since=${encodeURIComponent(sinceIso(since))}`),
     retry: false,
   });
 
@@ -145,7 +145,7 @@ function KeySessions({ keyId }: { keyId: string }) {
 }
 
 export default function ApiKeyDetailPage() {
-  const { id } = useParams<{ id: string }>();
+  const { id = "" } = useParams<{ id: string }>();
   const qc = useQueryClient();
   const alertDialog = useImperativeAlertDialog();
   const [since, setSince] = useState<SinceKey>("24h");
@@ -153,7 +153,7 @@ export default function ApiKeyDetailPage() {
 
   const query = useQuery({
     queryKey: ["key", id],
-    queryFn: () => api.get<ApiKey>(`/api/keys/${id}`),
+    queryFn: () => api.get<ApiKey>(`/api/keys/${encodeURIComponent(id)}`),
     enabled: !!id,
     retry: false,
   });
@@ -168,7 +168,7 @@ export default function ApiKeyDetailPage() {
       onAction: async () => {
         setRevokeError(null);
         try {
-          await api.del(`/api/keys/${k.id}`);
+          await api.del(`/api/keys/${encodeURIComponent(k.id)}`);
           void qc.invalidateQueries({ queryKey: ["key", id] });
           void qc.invalidateQueries({ queryKey: ["keys"] });
         } catch (err) {

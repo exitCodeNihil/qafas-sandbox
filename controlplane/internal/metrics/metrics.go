@@ -60,9 +60,10 @@ type Gauges struct {
 // Collector counts events/alerts ingested and HTTP requests served — the two things the
 // control plane can only know from inside itself, not from a scrape-time store read.
 type Collector struct {
-	mu     sync.Mutex
-	events map[string]uint64
-	alerts map[ruleSeverity]uint64
+	mu      sync.Mutex
+	events  map[string]uint64
+	alerts  map[ruleSeverity]uint64
+	dropped uint64
 
 	httpMu     sync.Mutex
 	httpTotal  map[routeCode]uint64
@@ -109,6 +110,13 @@ func (c *Collector) ObserveEvent(e events.Event) {
 	}
 	c.mu.Lock()
 	c.alerts[ruleSeverity{rule, sev}]++
+	c.mu.Unlock()
+}
+
+// ObserveDropped counts events refused at ingest from a joined host.
+func (c *Collector) ObserveDropped(n int) {
+	c.mu.Lock()
+	c.dropped += uint64(n)
 	c.mu.Unlock()
 }
 
@@ -167,6 +175,8 @@ func (c *Collector) Render(g Gauges, version string) string {
 	for _, ty := range slices.Sorted(maps.Keys(c.events)) {
 		line(`sbxcp_events_total{type="%s"} %d`, esc(ty), c.events[ty])
 	}
+	b.WriteString("# HELP sbxcp_events_dropped_total Events dropped at ingest.\n# TYPE sbxcp_events_dropped_total counter\n")
+	line(`sbxcp_events_dropped_total %d`, c.dropped)
 	b.WriteString("# HELP sbxcp_alerts_total Security alerts ingested, by rule and severity.\n# TYPE sbxcp_alerts_total counter\n")
 	for _, k := range sortedRuleSeverity(c.alerts) {
 		line(`sbxcp_alerts_total{rule="%s",severity="%s"} %d`, esc(k.rule), esc(k.severity), c.alerts[k])

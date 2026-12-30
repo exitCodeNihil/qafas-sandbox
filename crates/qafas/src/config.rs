@@ -58,8 +58,111 @@ pub struct FileConfig {
     pub max_cpus: Option<f64>,
     pub max_mem_mib: Option<u64>,
     pub max_disk_mib: Option<u64>,
+    pub tunnel: Option<bool>,
+    pub tunnel_idle: Option<u32>,
+    pub join_token: Option<String>,
     #[serde(default)]
     pub firecracker: FcConfig,
+    #[serde(default)]
+    pub kubernetes: K8sFile,
+}
+
+/// The `SBX_K8S_*` variables use the same names.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct K8sFile {
+    pub namespace: Option<String>,
+    pub cpus: Option<f64>,
+    pub mem_mib: Option<u64>,
+    pub pod_ip: Option<String>,
+    pub storage_class: Option<String>,
+    pub cpu_request_percent: Option<u64>,
+    pub workspace_roots: Option<Vec<String>>,
+    pub image_pull_secret: Option<String>,
+    pub build_namespace: Option<String>,
+    pub build_registry: Option<String>,
+    pub build_registry_pull: Option<String>,
+    pub build_registry_insecure: Option<bool>,
+    pub build_push_secret: Option<String>,
+    pub build_image: Option<String>,
+    pub api_url: Option<String>,
+    pub token_file: Option<String>,
+    pub ca_file: Option<String>,
+}
+
+/// `Kubernetes::new` refuses values that it cannot use.
+#[derive(Debug, Clone)]
+pub struct K8s {
+    pub namespace: String,
+    /// The offer of this cluster: `caps` and the size ceilings.
+    pub cpus: f64,
+    pub mem_mib: u64,
+    pub pod_ip: String,
+    /// When set, each disk is a claim of this class, so a sandbox can stop and start.
+    pub storage_class: String,
+    pub cpu_request_percent: u64,
+    pub workspace_roots: Vec<String>,
+    pub image_pull_secret: String,
+    /// Template builds push here; empty values refuse builds.
+    pub build_namespace: String,
+    pub build_registry: String,
+    /// Set this when the nodes use a different address for the same registry.
+    pub build_registry_pull: String,
+    /// The registry uses plain http.
+    pub build_registry_insecure: bool,
+    /// A `kubernetes.io/dockerconfigjson` Secret in the build namespace.
+    pub build_push_secret: String,
+    pub build_image: String,
+    pub api_url: String,
+    pub token_file: String,
+    pub ca_file: String,
+}
+
+fn flag(key: &str, from_file: Option<bool>, default: bool) -> bool {
+    env(key).map(|v| v == "1" || v.eq_ignore_ascii_case("true")).or(from_file).unwrap_or(default)
+}
+
+const BUILD_IMAGE: &str = "moby/buildkit:v0.26.3-rootless";
+const K8S_SERVICE_ACCOUNT: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
+
+/// `None` without a namespace, so the `vm` tier stays on podman or Docker.
+fn k8s(f: K8sFile) -> Option<K8s> {
+    let s = |key: &str, from_file: Option<String>| env(key).or(from_file).unwrap_or_default().trim().to_string();
+    let namespace = s("SBX_K8S_NAMESPACE", f.namespace);
+    if namespace.is_empty() {
+        return None;
+    }
+    let or = |v: String, default: String| if v.is_empty() { default } else { v };
+    let in_cluster = match (env("KUBERNETES_SERVICE_HOST"), env("KUBERNETES_SERVICE_PORT")) {
+        (Some(h), Some(p)) if h.contains(':') => format!("https://[{h}]:{p}"),
+        (Some(h), Some(p)) => format!("https://{h}:{p}"),
+        _ => String::new(),
+    };
+    let num = |key: &str, from_file: Option<u64>, default: u64| {
+        env(key).map(|v| v.trim().parse().unwrap_or(0)).or(from_file).unwrap_or(default)
+    };
+    Some(K8s {
+        namespace,
+        cpus: env("SBX_K8S_CPUS").map(|v| v.trim().parse().unwrap_or(0.0)).or(f.cpus).unwrap_or(0.0),
+        mem_mib: num("SBX_K8S_MEM_MIB", f.mem_mib, 0),
+        pod_ip: s("SBX_K8S_POD_IP", f.pod_ip),
+        storage_class: s("SBX_K8S_STORAGE_CLASS", f.storage_class),
+        cpu_request_percent: num("SBX_K8S_CPU_REQUEST_PERCENT", f.cpu_request_percent, 100),
+        workspace_roots: env("SBX_K8S_WORKSPACE_ROOTS")
+            .map(|v| v.split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect())
+            .or(f.workspace_roots)
+            .unwrap_or_else(|| ["/home", "/Users", "/workspace"].map(String::from).to_vec()),
+        image_pull_secret: s("SBX_K8S_IMAGE_PULL_SECRET", f.image_pull_secret),
+        build_namespace: s("SBX_K8S_BUILD_NAMESPACE", f.build_namespace),
+        build_registry: s("SBX_K8S_BUILD_REGISTRY", f.build_registry).trim_end_matches('/').to_string(),
+        build_registry_pull: s("SBX_K8S_BUILD_REGISTRY_PULL", f.build_registry_pull).trim_end_matches('/').to_string(),
+        build_registry_insecure: flag("SBX_K8S_BUILD_REGISTRY_INSECURE", f.build_registry_insecure, false),
+        build_push_secret: s("SBX_K8S_BUILD_PUSH_SECRET", f.build_push_secret),
+        build_image: or(s("SBX_K8S_BUILD_IMAGE", f.build_image), BUILD_IMAGE.into()),
+        api_url: or(s("SBX_K8S_API_URL", f.api_url), in_cluster).trim_end_matches('/').to_string(),
+        token_file: or(s("SBX_K8S_TOKEN_FILE", f.token_file), format!("{K8S_SERVICE_ACCOUNT}/token")),
+        ca_file: or(s("SBX_K8S_CA_FILE", f.ca_file), format!("{K8S_SERVICE_ACCOUNT}/ca.crt")),
+    })
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -164,6 +267,16 @@ pub struct Config {
     /// v5 §3a. Host ceilings every resolved `SandboxLimits` is checked against,
     /// whatever the control plane already allowed. `pids: 0` means unbounded.
     pub max_limits: proto::SandboxLimits,
+    /// When set, the `vm` tier is pods in this namespace.
+    pub kubernetes: Option<K8s>,
+    /// Reach the control plane through an outbound tunnel. `SBX_TUNNEL`.
+    pub tunnel: bool,
+    /// Streams kept parked at the control plane. `SBX_TUNNEL_IDLE`.
+    pub tunnel_idle: u32,
+    /// One-time token for host credentials. `SBX_JOIN_TOKEN`.
+    pub join_token: String,
+    /// `join::apply` sets this when `host_token` and `token` come from `join.json`.
+    pub joined: bool,
     // Firecracker (read only by the Linux-only backend).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fc_bin: String,
@@ -298,13 +411,22 @@ impl Config {
         let num = |key: &str, from_file: Option<u64>, default: u64| -> u64 {
             env(key).and_then(|v| v.parse().ok()).or(from_file).unwrap_or(default)
         };
-        let flag = |key: &str, from_file: Option<bool>, default: bool| -> bool {
-            env(key).map(|v| v == "1" || v.eq_ignore_ascii_case("true")).or(from_file).unwrap_or(default)
-        };
         // v5 §3a: the ceilings default to what this host actually has, so a
         // direct daemon client (or a compromised key) cannot outrun the box.
-        let host_cpus = f64::from(std::thread::available_parallelism().map_or(1, |n| n.get() as u32));
-        let host_mem = crate::doctor::mem_mib().max(1);
+        // Kubernetes uses the declared offer, because the node capacity is not ours.
+        let kubernetes = k8s(f.kubernetes);
+        let vm = tiers.iter().any(|t| t == "vm");
+        let (host_cpus, host_mem) = match kubernetes.as_ref().filter(|_| vm) {
+            Some(k) => (k.cpus, k.mem_mib),
+            None => (
+                f64::from(std::thread::available_parallelism().map_or(1, |n| n.get() as u32)),
+                crate::doctor::mem_mib().max(1),
+            ),
+        };
+        let tunnel = flag("SBX_TUNNEL", f.tunnel, false);
+        // Not on podman or Docker: their proxy container posts events to this port.
+        let loopback = tunnel && kubernetes.is_some() && vm;
+        let listen = if loopback { SocketAddr::from(([127, 0, 0, 1], listen.port())) } else { listen };
 
         Self {
             tiers,
@@ -352,6 +474,11 @@ impl Config {
                 disk_mib: num("SBX_MAX_DISK_MIB", f.max_disk_mib, host_mem),
                 pids: 0,
             },
+            kubernetes,
+            tunnel,
+            tunnel_idle: num("SBX_TUNNEL_IDLE", f.tunnel_idle.map(u64::from), 4) as u32,
+            join_token: s("SBX_JOIN_TOKEN", f.join_token, "").trim().to_string(),
+            joined: false,
             fc_bin: s("SBX_FC_BIN", f.firecracker.bin, "/usr/bin/firecracker"),
             fc_jailer: s("SBX_FC_JAILER", f.firecracker.jailer, "/usr/bin/jailer"),
             fc_kernel: s("SBX_FC_KERNEL", f.firecracker.kernel, "images/out/vmlinux"),
@@ -420,11 +547,17 @@ impl Config {
         self.tiers.iter().any(|t| t == tier)
     }
 
+    pub fn on_kubernetes(&self) -> bool {
+        self.serves("vm") && self.kubernetes.is_some()
+    }
+
     /// The backend name reported in `SandboxInfo.backend` and `/healthz` for a
     /// host that still speaks the v1 vocabulary.
     pub fn primary_backend(&self) -> &'static str {
         if self.serves("remote") && !self.serves("vm") {
             "firecracker"
+        } else if self.on_kubernetes() {
+            "kubernetes"
         } else if self.serves("vm") {
             "podman"
         } else {
@@ -449,6 +582,9 @@ mod tests {
             .env("SBX_POOL_SIZE", "3")
             .env("SBX_TIERS", "Native")
             .env("SBX_VM_RUNTIME", " kata ")
+            .env("SBX_K8S_NAMESPACE", "from-env")
+            .env("SBX_K8S_CPUS", "12")
+            .env("SBX_K8S_WORKSPACE_ROOTS", "/srv, /work")
             .output()
             .expect("re-running the test binary");
         let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -466,10 +602,14 @@ mod tests {
             pool_size: Some(7),
             tiers: Some(vec!["vm".into()]),
             vm_runtime: Some("runsc".into()),
+            kubernetes: K8sFile { namespace: Some("file".into()), mem_mib: Some(4096), ..Default::default() },
             ..Default::default()
         };
         let c = Config::resolve(f);
         assert_eq!(c.token, "from-env", "env beats the file");
+        let k = c.kubernetes.clone().expect("a namespace turns the backend on");
+        assert_eq!((k.namespace.as_str(), k.cpus, k.mem_mib), ("from-env", 12.0, 4096));
+        assert_eq!(k.workspace_roots, ["/srv", "/work"]);
         assert_eq!(c.vm_runtime, "kata", "the runtime name too, trimmed");
         assert_eq!(c.pool_size, 3);
         assert_eq!(c.tiers, ["native"], "and it is normalised the same way");
@@ -501,6 +641,32 @@ mod tests {
     }
 
     #[test]
+    fn a_kubernetes_table_serves_the_vm_tier_with_the_declared_capacity() {
+        assert!(Config::resolve(FileConfig::default()).kubernetes.is_none());
+        let f: FileConfig = toml::from_str(
+            "tiers = [\"vm\"]\n[kubernetes]\nnamespace = \"sbx\"\ncpus = 6.0\nmem_mib = 12288\napi_url = \"https://k:6443/\"\n",
+        )
+        .unwrap();
+        let c = Config::resolve(f);
+        assert_eq!(c.primary_backend(), "kubernetes");
+        assert_eq!((c.max_limits.cpus, c.max_limits.mem_mib, c.max_limits.disk_mib), (6.0, 12288, 12288));
+        let k = c.kubernetes.unwrap();
+        assert_eq!(k.api_url, "https://k:6443");
+        assert_eq!(k.workspace_roots, ["/home", "/Users", "/workspace"]);
+        assert_eq!(k.cpu_request_percent, 100, "no overcommit unless asked");
+        assert_eq!(k.token_file, "/var/run/secrets/kubernetes.io/serviceaccount/token");
+        assert_eq!((k.build_image.as_str(), k.build_registry_insecure), ("moby/buildkit:v0.26.3-rootless", false));
+        let unused = |tiers| {
+            let f = format!("tiers = [\"{tiers}\"]\n[kubernetes]\nnamespace = \"sbx\"\ncpus = 6000.0\nmem_mib = 1");
+            Config::resolve(toml::from_str(&f).unwrap())
+        };
+        assert_eq!(unused("vm").max_limits.cpus, 6000.0);
+        let c = unused("native");
+        assert!(c.max_limits.cpus < 6000.0 && c.max_limits.mem_mib > 1, "the backend is not in use: this machine's");
+        assert!(toml::from_str::<FileConfig>("[kubernetes]\nnamspace = \"x\"").is_err(), "a typo is an error");
+    }
+
+    #[test]
     fn the_deprecated_backend_alias_still_selects_a_tier() {
         assert_eq!(parse_tiers("native, vm ,"), ["native", "vm"]);
         let c = Config::resolve(FileConfig::default());
@@ -522,6 +688,24 @@ mod tests {
         c.public_url = "https://box-1.internal:8443".into();
         assert_eq!(c.public_base(), "https://box-1.internal:8443");
         assert_eq!(c.token_ttl_secs, 12 * 3600);
+    }
+
+    #[test]
+    fn the_tunnel_keeps_the_api_on_loopback_only_on_kubernetes() {
+        let listen = |tunnel: bool, namespace: Option<&str>| {
+            let c = Config::resolve(FileConfig {
+                listen: Some("0.0.0.0:7709".into()),
+                tiers: Some(vec!["vm".into()]),
+                tunnel: Some(tunnel),
+                kubernetes: K8sFile { namespace: namespace.map(String::from), ..Default::default() },
+                ..Default::default()
+            });
+            assert_eq!(c.tunnel_idle, 4);
+            c.listen.to_string()
+        };
+        assert_eq!(listen(true, Some("sbx")), "127.0.0.1:7709");
+        assert_eq!(listen(true, None), "0.0.0.0:7709", "the proxy container posts its events here");
+        assert_eq!(listen(false, Some("sbx")), "0.0.0.0:7709");
     }
 
     #[test]

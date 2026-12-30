@@ -47,9 +47,11 @@ func (r *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 // sbxcp_http_request_duration_ms (a connection open for minutes would otherwise blow out
 // the request-duration histogram's sub-second buckets).
 var longLivedRoutes = map[string]bool{
-	"GET /api/events/stream":          true,
-	"GET /api/sandboxes/{id}/exec/ws": true,
-	"/preview/{id}/{port}/{rest...}":  true,
+	"GET /api/events/stream":                true,
+	"GET /api/sandboxes/{id}/exec/ws":       true,
+	"/preview/{id}/{port}/{rest...}":        true,
+	"/hosts/{id}/sandboxes/{sid}":           true,
+	"/hosts/{id}/sandboxes/{sid}/{rest...}": true,
 }
 
 // HTTPMiddleware wraps mux — the same *http.ServeMux Routes registered on — to record

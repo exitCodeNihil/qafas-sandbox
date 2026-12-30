@@ -2,6 +2,9 @@
 // into the sandbox over qafas/guest-agent, per docs/decisions.md D9 (pi stays on the
 // host; only tool execution moves). Modelled on pi's own examples/extensions/gondolin.
 import { randomUUID } from "node:crypto";
+import { cp, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
 	createBashTool,
@@ -89,9 +92,12 @@ export default function (pi: ExtensionAPI): void {
 		starting ??= (async () => {
 			const base = (pi.getFlag("sandbox-url") as string | undefined) || process.env.SBX_URL || DEFAULT_SANDBOX_URL;
 			ctx?.ui.setStatus("sandbox", ctx.ui.theme?.fg?.("accent", "sandbox: starting") ?? "sandbox: starting");
-			const result = await acquire(base, CWD, piSession, acquireOpts());
-			if (result.backend === "firecracker") {
-				await uploadWorkspace(result);
+			const result = await acquire(base, CWD, piSession, { ...acquireOpts(), uploadWorkspace: false });
+			if (result.workspaceMode === "upload") {
+				await uploadWorkspace(result).catch(async (err) => {
+					await result.client.destroy().catch(() => {});
+					throw err;
+				});
 			}
 			acquired = result;
 			ctx?.ui.setStatus("sandbox", ctx.ui.theme?.fg?.("accent", `sandbox: ${result.id} (${result.backend})`) ?? `sandbox: ${result.id}`);
@@ -187,7 +193,8 @@ export default function (pi: ExtensionAPI): void {
 		if (disabled()) return;
 		await ensureSandbox(ctx).catch(() => {}); // best-effort; don't block the turn on this
 		const line = `Current working directory: ${CWD}`;
-		const replacement = `${line} (sandboxed; host directory mounted at the same path)`;
+		const where = acquired?.workspaceMode === "upload" ? "a copy of the host directory is at the same path" : "host directory mounted at the same path";
+		const replacement = `${line} (sandboxed; ${where})`;
 		return {
 			systemPrompt: event.systemPrompt.includes(line)
 				? event.systemPrompt.replace(line, replacement)
@@ -208,31 +215,38 @@ export default function (pi: ExtensionAPI): void {
 		await bs?.close().catch(() => {});
 		const side = browserSidecar;
 		browserSidecar = undefined;
-		await side?.client.destroy().catch(() => {});
+		if (side) {
+			await pull(side, ctx, true);
+			await side.client.destroy().catch(() => {});
+		}
 		if (a) {
-			// The remote tier works on an uploaded copy: bring the result back before
-			// the VM goes away. `/sandbox pull` does the same by hand; SBX_NO_AUTOPULL=1 opts out.
-			if (a.backend === "firecracker" && process.env.SBX_NO_AUTOPULL !== "1") {
-				try {
-					await unpackTar(await a.client.downloadTar(CWD), CWD);
-				} catch (err) {
-					ctx.ui.notify(`workspace pull failed: ${err instanceof Error ? err.message : String(err)}`, "error");
-				}
-			}
+			await pull(a, ctx);
 			await a.client.destroy().catch(() => {});
 			ctx.ui.setStatus("sandbox", undefined);
 		}
 	});
 
+	// An uploaded workspace is a copy: bring the result back before the sandbox goes away.
+	// `/sandbox pull` does the same by hand; SBX_NO_AUTOPULL=1 opts out.
+	async function pull(result: AcquireResult, ctx: ExtensionContext, newOnly = false): Promise<void> {
+		if (result.workspaceMode !== "upload" || process.env.SBX_NO_AUTOPULL === "1") return;
+		try {
+			const tar = await result.client.downloadTar(CWD);
+			await (newOnly ? unpackNewFiles(tar, CWD) : unpackTar(tar, CWD));
+		} catch (err) {
+			ctx.ui.notify(`workspace pull failed: ${err instanceof Error ? err.message : String(err)}`, "error");
+		}
+	}
+
 	pi.registerCommand("sandbox", {
-		description: "Sandbox status, or sync/pull the workspace for the firecracker backend (usage: /sandbox [status|sync|pull])",
+		description: "Sandbox status, or sync/pull an uploaded workspace (usage: /sandbox [status|sync|pull])",
 		async handler(args, ctx) {
 			const sub = args.trim() || "status";
 			try {
 				const result = await ensureSandbox(ctx);
 				if (sub === "sync" || sub === "pull") {
-					if (result.backend !== "firecracker") {
-						ctx.ui.notify(`${sub} is only needed for the firecracker backend (podman shares the host filesystem)`, "info");
+					if (result.workspaceMode !== "upload") {
+						ctx.ui.notify(`${sub} is only needed for an uploaded workspace (this sandbox mounts the host filesystem)`, "info");
 						return;
 					}
 					if (sub === "sync") {
@@ -259,8 +273,19 @@ export default function (pi: ExtensionAPI): void {
 	});
 }
 
+/** Never overwrites, because the native sandbox may have written newer files on the host. */
+async function unpackNewFiles(tar: Buffer, dest: string): Promise<void> {
+	const tmp = await mkdtemp(join(tmpdir(), "sbx-pull-"));
+	try {
+		await unpackTar(tar, tmp);
+		await cp(tmp, dest, { recursive: true, force: false });
+	} finally {
+		await rm(tmp, { recursive: true, force: true });
+	}
+}
+
 /**
- * Uploads the workspace to a remote sandbox, minus build output and credentials
+ * Uploads the workspace into the sandbox, minus build output and credentials
  * (docs/security.md M32; the exclusion list and `.sbxignore` live in the SDK's
  * `packWorkspace`). qafas's proxy logs the PUT as `file.write` with the byte
  * count; the file count is only knowable here, so this adds its own event.

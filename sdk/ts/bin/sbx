@@ -9,12 +9,12 @@ const [, , cmd, ...rest] = process.argv;
 
 function usage() {
 	console.error(`usage:
-  sbx run [--isolation native|vm|remote] [--trust trusted|untrusted] [--tools node@22,rg] [--size micro|mini|medium|high] [--limits cpus=1,mem_mib=1024,disk_mib=512[,pids=256]] [--url <base>] -- <cmd...>
-  sbx shell [<sandbox_id>] [--isolation ...] [--size ...] [--keep] [--url <base>]
+  sbx run [--isolation native|vm|remote] [--trust trusted|untrusted] [--tools node@22,rg] [--size micro|mini|medium|high] [--limits cpus=1,mem_mib=1024,disk_mib=512[,pids=256]] [--host <id>] [--url <base>] -- <cmd...>
+  sbx shell [<sandbox_id>] [--isolation ...] [--size ...] [--host <id>] [--keep] [--url <base>]
   sbx ls [--url <base>]
   sbx events <sandbox_id> [--follow] [--url <base>]
   sbx doctor [--url <base>]
-  sbx mcp [--isolation auto|native|vm|remote|process|docker|firecracker] [--runtime <alias>] [--template <name>|--snapshot <name>] [--tools node@22,rg] [--url <base>]`);
+  sbx mcp [--isolation auto|native|vm|remote|process|docker|firecracker] [--runtime <alias>] [--template <name>|--snapshot <name>] [--tools node@22,rg] [--host <id>] [--url <base>]`);
 	process.exit(2);
 }
 
@@ -87,10 +87,12 @@ async function cmdRun(argv) {
 		tools: flags.tools ? flags.tools.split(",") : undefined,
 		size: flags.size,
 		limits: flags.limits ? parseLimits(flags.limits) : undefined,
+		hostId: flags.host,
 	};
 	const acquired = await acquire(base, cwd, piSession, opts);
 	console.error(`# sandbox ${acquired.id} (${acquired.backend}${acquired.isolation ? `, ${acquired.isolation}` : ""})`);
 	if (acquired.missingTools?.length) console.error(`# missing tools: ${acquired.missingTools.join(", ")}`);
+	if (acquired.workspaceMode === "upload") console.error("# folder uploaded as a copy: changes are not copied back");
 	try {
 		const { exitCode } = await acquired.client.exec(cmdArgs.join(" "), cwd, {
 			onData: (buf) => process.stdout.write(buf),
@@ -116,6 +118,7 @@ async function cmdShell(argv) {
 	let headers;
 	let cwd;
 	let cleanup = async () => {};
+	if (id && flags.host) throw new Error("--host only applies when creating a sandbox");
 	if (id) {
 		const { token, apiPrefix, isQafas } = await resolveTarget(base);
 		if (isQafas) throw new Error("sbx shell <id> needs the control plane URL (SBX_URL), not a daemon");
@@ -131,6 +134,7 @@ async function cmdShell(argv) {
 			trust: flags.trust,
 			size: flags.size,
 			limits: flags.limits ? parseLimits(flags.limits) : undefined,
+			hostId: flags.host,
 		});
 		console.error(`# sandbox ${acquired.id} (${acquired.backend}${acquired.isolation ? `, ${acquired.isolation}` : ""})${keep ? " — kept; rejoin with: sbx shell " + acquired.id : ""}`);
 		wsUrl = `${acquired.client.endpoint.replace(/^http/, "ws")}/exec/ws`;

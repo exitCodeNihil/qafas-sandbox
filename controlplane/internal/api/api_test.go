@@ -993,7 +993,7 @@ func TestExecForward(t *testing.T) {
 }
 
 func TestPreviewURLRewriteAndProxy(t *testing.T) {
-	_, mux := newTestAPI(t)
+	a, mux := newTestAPI(t)
 	_ = newFakeHost(t, mux, "h1", []string{"remote"})
 
 	rec := doReq(mux, "POST", "/api/sandboxes", testAdmin, events.CreateSandboxReq{Template: "base", PiSession: "t"})
@@ -1009,18 +1009,18 @@ func TestPreviewURLRewriteAndProxy(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &info); err != nil {
 		t.Fatalf("decode preview: %v", err)
 	}
-	wantURL := "http://example.com/preview/" + id + "/8080/"
+	wantURL := "http://example.com:7801/preview/" + id + "/8080/"
 	if info.URL != wantURL {
-		t.Fatalf("preview url: got %q, want %q (rewritten onto the control plane, not the host's own URL)", info.URL, wantURL)
+		t.Fatalf("preview url: got %q, want %q (rewritten onto the preview origin, not the host's own URL)", info.URL, wantURL)
 	}
 	if info.Token != "preview-tok" || info.Port != 8080 {
 		t.Fatalf("preview info not relayed: %+v", info)
 	}
 
 	// The proxy route itself needs no admin auth: the preview token is the auth.
-	cpSrv := httptest.NewServer(mux)
-	defer cpSrv.Close()
-	resp, err := http.Get(cpSrv.URL + "/preview/" + id + "/8080/some/path?x=1&sbx_preview=" + info.Token)
+	previewSrv := httptest.NewServer(a.PreviewHandler())
+	defer previewSrv.Close()
+	resp, err := http.Get(previewSrv.URL + "/preview/" + id + "/8080/some/path?x=1&sbx_preview=" + info.Token)
 	if err != nil {
 		t.Fatalf("GET preview proxy: %v", err)
 	}

@@ -95,6 +95,11 @@ def _agent_base(endpoint: str) -> str:
     return endpoint[: -len("/agent")] if endpoint.endswith("/agent") else endpoint
 
 
+def _events_base(endpoint: str) -> str:
+    # A relayed (tunnel) endpoint forwards only /sandboxes/{id}/...
+    return _agent_base(endpoint) if re.search(r"/hosts/[^/]+/sandboxes/", endpoint) else _qafas_root(endpoint)
+
+
 def _qafas_root(endpoint: str) -> str:
     """Strip the trailing /sandboxes/{id}/agent so callers can hit qafas-root routes
     like /events/ws (not scoped under /sandboxes/{id}/)."""
@@ -141,7 +146,8 @@ class Sandbox:
 
     def __init__(self, endpoint: str, token: str, pi_session: str, id: str, backend: str, workspace_path: str,
                  isolation: Optional[str] = None, tools: Optional[Dict[str, str]] = None, missing_tools: Optional[List[str]] = None,
-                 size: Optional[str] = None, limits: Optional[SandboxLimits] = None, create_info: Optional[Dict[str, Any]] = None):
+                 size: Optional[str] = None, limits: Optional[SandboxLimits] = None, create_info: Optional[Dict[str, Any]] = None,
+                 workspace_mode: Optional[str] = None):
         self.endpoint = endpoint
         self.token = token
         self.pi_session = pi_session
@@ -149,6 +155,7 @@ class Sandbox:
         self.backend = backend
         self.workspace_path = workspace_path
         self.isolation = isolation
+        self.workspace_mode = workspace_mode  # "mount" | "upload"
         self.tools = tools or {}
         self.missing_tools = missing_tools or []
         self.size = size  # v5: name or "custom"
@@ -331,7 +338,7 @@ class Sandbox:
         except ImportError as e:
             raise RuntimeError("events() needs the `stream` extra: pip install qafas-sandbox[stream]") from e
 
-        ws_url = _qafas_root(self.endpoint).replace("http", "ws", 1) + "/events/ws"
+        ws_url = _events_base(self.endpoint).replace("http", "ws", 1) + "/events/ws"
         with connect(ws_url, additional_headers={"Authorization": f"Bearer {self.token}"}, **_ws_tls(ws_url)) as ws:
             for raw in ws:
                 try:
@@ -507,7 +514,7 @@ def acquire(url: Optional[str] = None, cwd: Optional[str] = None, pi_session: Op
             auto_stop_secs: Optional[int] = None, auto_archive_secs: Optional[int] = None,
             auto_delete_secs: Optional[int] = None, max_age_secs: Optional[int] = None,
             size: Optional[str] = None, limits: Optional[Union[Dict[str, Any], SandboxLimits]] = None,
-            upload_workspace: bool = True) -> Sandbox:
+            upload_workspace: bool = True, host_id: Optional[str] = None) -> Sandbox:
     """Acquire a sandbox. `url` may point at the control plane (:7800) or, for
     local/dev use, straight at qafas (:7700) — detected the same way as the
     Node SDK: GET /healthz has a `backend` field on qafas, not on the control
@@ -531,7 +538,9 @@ def acquire(url: Optional[str] = None, cwd: Optional[str] = None, pi_session: Op
     v5: `size` ("micro"|"mini"|"medium"|"high") or `limits` (a dict or `SandboxLimits`
     with cpus/mem_mib/disk_mib/pids) picks the sandbox's resource ceilings; giving both is
     a 400, giving neither defaults to "medium". Only the caller of acquire() picks this —
-    never expose it as a tool parameter a model can set (docs/protocol.md §3a)."""
+    never expose it as a tool parameter a model can set (docs/protocol.md §3a).
+
+    `host_id` picks the host (cluster) the sandbox runs on; control plane only."""
     base = url or os.environ.get("SANDBOX_URL", "http://127.0.0.1:7700")
     pi_session = pi_session or f"sbx-py-{os.getpid()}"
 
@@ -540,6 +549,9 @@ def acquire(url: Optional[str] = None, cwd: Optional[str] = None, pi_session: Op
         raise SandboxError(status, data)
     healthz = json.loads(data) if data else {}
     is_qafas = isinstance(healthz, dict) and "backend" in healthz
+
+    if is_qafas and host_id:
+        raise ValueError(f"host_id needs the control plane URL: {base} is a worker")
 
     resolved_isolation = runtime_to_isolation(runtime) or isolation
     req: Dict[str, Any] = {
@@ -573,6 +585,8 @@ def acquire(url: Optional[str] = None, cwd: Optional[str] = None, pi_session: Op
         req["max_age_secs"] = max_age_secs
     if size is not None:
         req["size"] = size
+    if host_id:
+        req["host_id"] = host_id
     if limits is not None:
         req["limits"] = dataclasses.asdict(limits) if dataclasses.is_dataclass(limits) else dict(limits)
     path = "/sandboxes" if is_qafas else "/api/sandboxes"
@@ -593,10 +607,9 @@ def acquire(url: Optional[str] = None, cwd: Optional[str] = None, pi_session: Op
         limits=SandboxLimits(**resp["limits"]) if resp.get("limits") else None,
         create_info=resp.get("info"),
     )
-    # A microVM has no bind mount: the cwd travels as a tar, minus build output and
-    # credentials. Only when the caller actually passed a cwd (no cwd -> no workspace
-    # sent above -> nothing here to upload either).
-    if cwd is not None and sb.isolation == "remote" and upload_workspace:
+    # Without a bind mount the cwd travels as a tar, minus build output and credentials.
+    sb.workspace_mode = resp.get("workspace_mode") or ("upload" if sb.isolation == "remote" else "mount")
+    if cwd is not None and sb.workspace_mode == "upload" and upload_workspace:
         try:
             sb.upload_tar(cwd, pack_workspace(cwd))
         except Exception as e:

@@ -485,6 +485,8 @@ export class Sandbox extends SandboxClient {
 		public readonly isolation: string | undefined,
 		workspacePath: string,
 		clientId?: string,
+		/** `upload` means the sandbox holds a copy of the workspace, or needs one sent. */
+		public readonly workspaceMode?: "mount" | "upload",
 	) {
 		super(endpoint, token, piSession, workspacePath, clientId);
 	}
@@ -607,6 +609,7 @@ export interface AcquireResult {
 	size?: string; // v5: name or "custom"
 	limits?: SandboxLimits; // v5: ceilings actually applied
 	info?: SandboxInfo; // v5.1: the daemon's record right after create
+	workspaceMode: "mount" | "upload";
 }
 
 /** v2/v3 request knobs, on top of the required cwd/piSession. */
@@ -641,6 +644,8 @@ export interface AcquireOpts {
 	autoDeleteSecs?: number;
 	/** v3: wall clock from creation, any state → destroy. */
 	maxAgeSecs?: number;
+	/** The host (cluster) to place the sandbox on; control plane only. */
+	hostId?: string;
 	/** `X-Sbx-Client` for every request this sandbox's client makes. */
 	client?: string;
 	/** v5 (§3a "v5 sizes and limits"): named size, from the harness/API, never the model.
@@ -649,8 +654,8 @@ export interface AcquireOpts {
 	/** v5: custom ceilings; mutually exclusive with `size` (both → 400). */
 	limits?: SandboxLimits;
 	/**
-	 * Only applies when `cwd` is given. A microVM has no bind mount: when the resolved
-	 * tier is `remote`, the cwd is sent as a tar (minus build output and credentials,
+	 * Only applies when `cwd` is given. When the sandbox does not mount the host
+	 * (`workspace_mode: "upload"`), the cwd is sent as a tar (minus build output and credentials,
 	 * see `packWorkspace`) before acquire() returns. Default true; pass false to ship
 	 * it yourself. Omitting `cwd` already sends no workspace and uploads nothing.
 	 */
@@ -682,6 +687,7 @@ export async function acquire(baseUrl: string, cwd: string | undefined, piSessio
 	// the first request, not after it.
 	await trustHost(baseUrl, { caFingerprint: opts.caFingerprint, caFile: opts.caFile });
 	const { isQafas } = await detectTarget(baseUrl);
+	if (isQafas && opts.hostId) throw new Error(`hostId (--host) needs the control plane URL: ${baseUrl} is a worker`);
 
 	const req: CreateSandboxReq = {
 		template: opts.snapshot ?? opts.template ?? "base",
@@ -703,6 +709,7 @@ export async function acquire(baseUrl: string, cwd: string | undefined, piSessio
 		max_age_secs: opts.maxAgeSecs,
 		size: opts.size,
 		limits: opts.limits,
+		host_id: opts.hostId,
 	};
 	const url = isQafas ? `${baseUrl}/sandboxes` : `${baseUrl}/api/sandboxes`;
 	const token = isQafas ? (process.env.SBX_TOKEN ?? "") : controlPlaneToken(opts.apiKey);
@@ -719,11 +726,11 @@ export async function acquire(baseUrl: string, cwd: string | undefined, piSessio
 	// certificate. `tls_fingerprint` is the pin the control plane verified at registration.
 	await trustHost(resp.endpoint, { caFingerprint: opts.caFingerprint ?? resp.tls_fingerprint, caFile: opts.caFile });
 
-	const client = new Sandbox(resp.endpoint, resp.token, piSession, resp.id, resp.backend, resp.isolation, resp.workspace_path, opts.client ?? CLIENT_ID);
+	const workspaceMode = resp.workspace_mode || (resp.isolation === "remote" ? "upload" : "mount");
+	const client = new Sandbox(resp.endpoint, resp.token, piSession, resp.id, resp.backend, resp.isolation, resp.workspace_path, opts.client ?? CLIENT_ID, workspaceMode);
 	// Only when the caller actually passed a cwd: no cwd means no workspace was sent
-	// above, so there is nothing here to upload either. A microVM has no bind mount, so a
-	// `remote` tier sandbox needs this tar to see cwd's contents at all.
-	if (cwd && resp.isolation === "remote" && opts.uploadWorkspace !== false) {
+	// above, so there is nothing here to upload either.
+	if (cwd && workspaceMode === "upload" && opts.uploadWorkspace !== false) {
 		try {
 			const { tar } = await packWorkspace(cwd);
 			await client.uploadTar(cwd, tar);
@@ -746,6 +753,7 @@ export async function acquire(baseUrl: string, cwd: string | undefined, piSessio
 		size: resp.size,
 		limits: resp.limits,
 		info: resp.info,
+		workspaceMode,
 	};
 }
 

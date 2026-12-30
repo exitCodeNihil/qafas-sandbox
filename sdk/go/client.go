@@ -109,8 +109,10 @@ type AcquireOptions struct {
 	Size   string
 	Limits *SandboxLimits
 
-	// SkipWorkspaceUpload leaves a remote-tier cwd un-uploaded (default: it is tarred and uploaded).
+	// SkipWorkspaceUpload leaves an upload-mode cwd un-uploaded (default: it is tarred and uploaded).
 	SkipWorkspaceUpload bool
+
+	HostID string // the host (cluster) to run on; control plane only
 }
 
 // Acquire acquires a sandbox. url may point at the control plane (:7800) or straight at
@@ -118,7 +120,7 @@ type AcquireOptions struct {
 // http://127.0.0.1:7700. piSession "" defaults to "sbx-go-<pid>".
 //
 // cwd is optional and never defaulted to the current directory: pass it to mount
-// (native, vm) or upload (remote) a workspace at the same path; "" gives the sandbox its
+// or upload (the server's workspace_mode says which) a workspace at the same path; "" gives the sandbox its
 // own /home/agent with no workspace sent and nothing uploaded. Pass nil opts for defaults.
 func Acquire(ctx context.Context, url, cwd, piSession string, opts *AcquireOptions) (*Sandbox, error) {
 	if opts == nil {
@@ -145,6 +147,10 @@ func Acquire(ctx context.Context, url, cwd, piSession string, opts *AcquireOptio
 	worker, err := isWorker(ctx, url)
 	if err != nil {
 		return nil, err
+	}
+
+	if worker && o.HostID != "" {
+		return nil, fmt.Errorf("HostID needs the control plane URL: %s is a worker", url)
 	}
 
 	template := o.Template
@@ -192,6 +198,9 @@ func Acquire(ctx context.Context, url, cwd, piSession string, opts *AcquireOptio
 	if o.Limits != nil {
 		req["limits"] = o.Limits
 	}
+	if o.HostID != "" {
+		req["host_id"] = o.HostID
+	}
 
 	path, tok := "/api/sandboxes", o.Token
 	if worker {
@@ -215,6 +224,7 @@ func Acquire(ctx context.Context, url, cwd, piSession string, opts *AcquireOptio
 		Size          string            `json:"size"`
 		Limits        *SandboxLimits    `json:"limits"`
 		Info          *SandboxInfo      `json:"info"`
+		WorkspaceMode string            `json:"workspace_mode"`
 	}
 	if err := callJSON(ctx, "POST", url+path, map[string]string{"Authorization": "Bearer " + tok}, req, &resp); err != nil {
 		return nil, err
@@ -227,9 +237,15 @@ func Acquire(ctx context.Context, url, cwd, piSession string, opts *AcquireOptio
 		WorkspacePath: resp.WorkspacePath, Isolation: resp.Isolation, Tools: resp.Tools, MissingTools: resp.MissingTools,
 		Size: resp.Size, Limits: resp.Limits, CreateInfo: resp.Info,
 	}
-	// A microVM has no bind mount: the cwd travels as a tar, minus build output and
-	// credentials. Only when the caller passed a cwd.
-	if cwd != "" && sb.Isolation == "remote" && !o.SkipWorkspaceUpload {
+	// Without a bind mount the cwd travels as a tar, minus build output and credentials.
+	sb.WorkspaceMode = resp.WorkspaceMode
+	if sb.WorkspaceMode == "" {
+		sb.WorkspaceMode = "mount"
+		if sb.Isolation == "remote" {
+			sb.WorkspaceMode = "upload"
+		}
+	}
+	if cwd != "" && sb.WorkspaceMode == "upload" && !o.SkipWorkspaceUpload {
 		err := func() error {
 			b, err := PackWorkspace(cwd)
 			if err != nil {

@@ -35,6 +35,7 @@ public final class AcquireOptions {
     String size;
     SandboxLimits limits;
     boolean uploadWorkspace = true;
+    String hostId;
 
     private AcquireOptions() {}
 
@@ -68,7 +69,9 @@ public final class AcquireOptions {
         public Builder maxAgeSecs(int v) { o.maxAgeSecs = v; return this; }
         public Builder size(String v) { o.size = v; return this; }
         public Builder limits(SandboxLimits v) { o.limits = v; return this; }
-        /** On the remote tier a given cwd is tarred and uploaded unless this is false (default true). */
+        /** The host (cluster) to run on; control plane only. */
+        public Builder hostId(String v) { o.hostId = v; return this; }
+        /** When the server says upload, a given cwd is tarred and uploaded unless this is false (default true). */
         public Builder uploadWorkspace(boolean v) { o.uploadWorkspace = v; return this; }
 
         /** Single use: the builder hands out its own instance. */

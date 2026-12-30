@@ -434,6 +434,47 @@ async fn acquire_without_cwd_sends_no_workspace_and_uploads_nothing() {
 }
 
 #[tokio::test]
+async fn host_id_against_a_worker_is_refused() {
+    let fake = Fake::start(|_| vec![route("GET /healthz", fixed(200, json!({"ok": true, "backend": "podman"})))]).await;
+    let e = acquire(Some(&fake.url), None, Some("sess"), AcquireOptions::new().host_id("east")).await.unwrap_err();
+    assert!(e.to_string().contains("needs the control plane URL"), "{e}");
+    assert!(!fake.seen().iter().any(|p| p.starts_with("POST")), "{:?}", fake.seen());
+}
+
+#[tokio::test]
+async fn upload_follows_workspace_mode_and_host_id_is_sent() {
+    let local = std::env::temp_dir().join(format!("qafas-sdk-mode-{}", std::process::id()));
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(local.join("f.txt"), "x").unwrap();
+    let cwd = local.to_str().unwrap().to_owned();
+    for (mode, uploads) in [("upload", true), ("mount", false)] {
+        let tar_key = format!("PUT /sandboxes/sbx_1/agent/fs/tar?path={}", quote(&cwd));
+        let fake = Fake::start(|url| {
+            let mut reply = create_reply(url, "sbx_1", "vm");
+            reply["workspace_mode"] = mode.into();
+            vec![
+                cp_health(),
+                route("POST /api/sandboxes", Box::new(move |_| js(201, reply.clone()))),
+                route(&tar_key, fixed(204, Value::Null)),
+            ]
+        })
+        .await;
+        let sb =
+            acquire(Some(&fake.url), Some(&cwd), Some("sess"), AcquireOptions::new().host_id("east")).await.unwrap();
+        assert_eq!(sb.workspace_mode.as_deref(), Some(mode));
+        assert_eq!(fake.last("POST /api/sandboxes")["host_id"], "east");
+        assert_eq!(fake.seen().contains(&tar_key), uploads, "{mode}: {:?}", fake.seen());
+    }
+    assert_eq!(events_base("https://cp/hosts/east/sandboxes/s/agent"), "https://cp/hosts/east/sandboxes/s");
+    assert_eq!(events_base("http://w:7700/sandboxes/s/agent"), "http://w:7700");
+    assert_eq!(
+        events_base("https://lb/hosts/a/cp/hosts/east/sandboxes/s/agent"),
+        "https://lb/hosts/a/cp/hosts/east/sandboxes/s"
+    );
+    std::fs::remove_dir_all(local).unwrap();
+}
+
+#[tokio::test]
 async fn acquire_destroys_the_sandbox_and_fails_clearly_when_the_upload_fails() {
     let local = std::env::temp_dir().join(format!("qafas-sdk-up-{}", std::process::id()));
     std::fs::create_dir_all(&local).unwrap();

@@ -16,6 +16,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::pin::Pin;
@@ -665,8 +666,8 @@ impl ResolvesServerCert for ForHost {
 pub enum Claim {
     /// Refused before any byte reaches the upstream: `(reason, route)`.
     Deny(String, String),
-    /// Intercepted for the route at this index.
-    Tunnel(usize),
+    /// The route index and the approved addresses.
+    Tunnel(usize, Vec<IpAddr>),
 }
 
 pub struct Intercept {
@@ -873,7 +874,7 @@ impl Intercept {
         connect: bool,
         host: &str,
         port: u16,
-        ips: &[IpAddr],
+        ips: impl Future<Output = Vec<IpAddr>>,
     ) -> Option<Claim> {
         let host = host_norm(host);
         if !self.routes.iter().any(|r| r.binds(&host)) {
@@ -902,14 +903,12 @@ impl Intercept {
         let Some(i) = mine.iter().copied().find(|i| self.routes[*i].ports.contains(&port)) else {
             return Some(Claim::Deny(format!("port {port} is not a route port"), first));
         };
-        if ips.is_empty() {
-            return Some(Claim::Deny("dns resolution failed".into(), first));
-        }
         // Allowed by being a route host; the address rules still hold.
-        if let Err(why) = ctx.policy.check_addresses(ips) {
+        let ips = ips.await;
+        if let Err(why) = ctx.policy.check_addresses(&ips) {
             return Some(Claim::Deny(why, first));
         }
-        Some(Claim::Tunnel(i))
+        Some(Claim::Tunnel(i, ips))
     }
 
     /// A TLS server config that presents a leaf for `host` (signed by the CA,
@@ -970,11 +969,10 @@ pub async fn serve(
     claim: Claim,
     host: String,
     port: u16,
-    ips: Vec<IpAddr>,
     early: Vec<u8>,
 ) -> anyhow::Result<()> {
-    let route = match claim {
-        Claim::Tunnel(i) => i,
+    let (route, ips) = match claim {
+        Claim::Tunnel(i, ips) => (i, ips),
         Claim::Deny(reason, route) => {
             sock.write_all(FORBIDDEN).await?;
             let data = json!({"host": host, "port": port, "bytes": 0, "route": route, "reason": reason});
@@ -2298,11 +2296,20 @@ mod tests {
         let ic = ctx.intercept.clone().unwrap();
         let ip = [IP_HOST.parse().unwrap()];
         let peer: IpAddr = "127.0.0.1".parse().unwrap();
-        assert!(ic.claim(&ctx, peer, true, IP_HOST, 443, &ip).await.is_none(), "listed: the blind tunnel decides");
+        assert!(
+            ic.claim(&ctx, peer, true, IP_HOST, 443, async { ip.to_vec() }).await.is_none(),
+            "listed: the blind tunnel decides"
+        );
         assert!(ic.sandbox_env(Trust::Untrusted, "/tmp/qafas-ca").is_empty(), "no placeholder, no CA");
         let (ctx, _) = hook_ctx("claims2", Some(Trust::Trusted), &[]);
-        assert!(matches!(ic.claim(&ctx, peer, true, IP_HOST, 443, &ip).await, Some(Claim::Tunnel(0))));
-        assert!(ic.claim(&ctx, peer, true, "other.example", 443, &ip).await.is_none(), "not a route host");
+        assert!(matches!(
+            ic.claim(&ctx, peer, true, IP_HOST, 443, async { ip.to_vec() }).await,
+            Some(Claim::Tunnel(0, _))
+        ));
+        assert!(
+            ic.claim(&ctx, peer, true, "other.example", 443, async { panic!("resolved") }).await.is_none(),
+            "not a route host"
+        );
     }
 
     /// A shared proxy that cannot ask the daemon about its peer (an error, or
@@ -2325,10 +2332,10 @@ mod tests {
 
         let (ip, peer): ([IpAddr; 1], IpAddr) = ([IP_HOST.parse().unwrap()], "127.0.0.1".parse().unwrap());
         let (ctx, _) = with("lookup-hang", Arc::new(|_| Box::pin(futures_util::future::pending())));
-        let c = ctx.intercept.clone().unwrap().claim(&ctx, peer, true, IP_HOST, 443, &ip).await;
+        let c = ctx.intercept.clone().unwrap().claim(&ctx, peer, true, IP_HOST, 443, async { ip.to_vec() }).await;
         assert!(matches!(c, Some(Claim::Deny(r, _)) if r == "peer lookup failed"), "a timeout is a failure");
         let (ctx, _) = with("lookup-none", Arc::new(|_| Box::pin(async { Ok(None) })));
-        let c = ctx.intercept.clone().unwrap().claim(&ctx, peer, true, IP_HOST, 443, &ip).await;
+        let c = ctx.intercept.clone().unwrap().claim(&ctx, peer, true, IP_HOST, 443, async { ip.to_vec() }).await;
         assert!(c.is_none(), "an address nobody has: the ordinary policy decides");
     }
 

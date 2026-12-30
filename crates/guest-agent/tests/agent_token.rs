@@ -64,14 +64,21 @@ fn the_token_is_in_no_initial_environment_and_still_enforced() {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    // What a process in the sandbox can read: the initial block, byte for byte.
-    let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap();
-    let environ = String::from_utf8_lossy(&environ);
-    assert!(!environ.contains(TOKEN), "token value in /proc/{pid}/environ: {environ:?}");
-    assert!(!environ.contains("AGENT_TOKEN"), "token name left in /proc/{pid}/environ: {environ:?}");
+    // The agent is not dumpable, but root can still read its initial environment.
+    let root = nix::unistd::geteuid().is_root();
+    assert_eq!(std::fs::File::open(format!("/proc/{pid}/mem")).is_ok(), root);
+    match std::fs::read(format!("/proc/{pid}/environ")) {
+        Err(e) => assert!(!root && e.kind() == std::io::ErrorKind::PermissionDenied, "{e}"),
+        Ok(environ) => {
+            assert!(root, "/proc/{pid}/environ is readable by the agent's uid");
+            let environ = String::from_utf8_lossy(&environ);
+            assert!(!environ.contains(TOKEN), "token value in /proc/{pid}/environ: {environ:?}");
+            assert!(!environ.contains("AGENT_TOKEN"), "token name left in /proc/{pid}/environ: {environ:?}");
+        }
+    }
 
     // The memfd that carried it across the exec is closed again.
-    for e in std::fs::read_dir(format!("/proc/{pid}/fd")).unwrap().flatten() {
+    for e in std::fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten() {
         let link = std::fs::read_link(e.path()).unwrap_or_default();
         assert!(!link.to_string_lossy().starts_with("/memfd:"), "memfd still open: {link:?}");
     }

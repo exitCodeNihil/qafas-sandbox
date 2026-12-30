@@ -36,12 +36,12 @@ export default function OverviewPage() {
   const fanout = useQueries({
     queries: fanoutSessions.map((id) => ({
       queryKey: ["session-execs", id],
-      queryFn: () => api.get<Event[]>(`/api/sessions/${id}/events?types=exec.end&limit=200`),
+      queryFn: () => api.get<Event[]>(`/api/sessions/${encodeURIComponent(id)}/events?types=exec.end&limit=200`),
     })),
   });
   const singleExecs = useQuery({
     queryKey: ["session-execs", session],
-    queryFn: () => api.get<Event[]>(`/api/sessions/${session}/events?types=exec.end&limit=200`),
+    queryFn: () => api.get<Event[]>(`/api/sessions/${encodeURIComponent(session ?? "")}/events?types=exec.end&limit=200`),
     enabled: !!session,
   });
 
@@ -63,7 +63,7 @@ export default function OverviewPage() {
   // Live alert feed
   const alertsQuery = useQuery({
     queryKey: ["alerts", "feed", session],
-    queryFn: () => api.get<Event[]>(`/api/alerts?limit=20${session ? `&pi_session=${session}` : ""}`),
+    queryFn: () => api.get<Event[]>(`/api/alerts?limit=20${session ? `&pi_session=${encodeURIComponent(session)}` : ""}`),
     refetchInterval: 10_000,
   });
   const [liveAlerts, setLiveAlerts] = useState<Event[]>([]);

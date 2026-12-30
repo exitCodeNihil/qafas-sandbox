@@ -254,6 +254,11 @@ impl Store {
         self.map.lock().await.contains_key(name)
     }
 
+    /// Like `still_claimed`, but false when the name was deleted and claimed again.
+    pub async fn holds(&self, info: &SnapshotInfo) -> bool {
+        self.map.lock().await.get(&info.name).is_some_and(|i| i.created_at == info.created_at)
+    }
+
     pub async fn remove(&self, name: &str) -> bool {
         let prev = self.map.lock().await.remove(name);
         // Deleting a `building` row is the cancel: kill the export container the
@@ -459,7 +464,11 @@ fn sh(script: &str) -> anyhow::Result<String> {
 pub fn spawn_build(st: AppState, mut info: SnapshotInfo, source: SnapshotSource) {
     tokio::spawn(async move {
         st.emit("", &Corr::default(), EventType::SnapshotBuilding, json!({"name": info.name}));
-        let r = build(&st, &info.name, &source).await;
+        let on_cluster = st.pool.backend().name() == "kubernetes";
+        let r = match on_cluster {
+            true => build_on_cluster(&st, &mut info).await,
+            false => build(&st, &info.name, &source).await,
+        };
         match r {
             Ok((kind, mut bytes)) => {
                 // v4 §3a: a `vm` snapshot *is* a memory capture; an `image` one
@@ -468,7 +477,7 @@ pub fn spawn_build(st: AppState, mut info: SnapshotInfo, source: SnapshotSource)
                 // boots, which is what v3 did.
                 info.memory_snapshot = if kind == "vm" {
                     true
-                } else if info.memory_snapshot {
+                } else if info.memory_snapshot && !on_cluster {
                     let dir = st.snapshots.dir_of(&info.name);
                     let r = capture_memory(&st, dir.clone(), Some(crate::backend::SnapshotRef { dir })).await;
                     match r {
@@ -487,13 +496,15 @@ pub fn spawn_build(st: AppState, mut info: SnapshotInfo, source: SnapshotSource)
                 };
                 // v5.2: graded before it goes active, so no create sees it ungraded.
                 // A scan that cannot run leaves it ungraded, not unusable.
-                info.security = match crate::scan::scan(&st, &info.name).await {
-                    Ok(sec) => Some(sec),
-                    Err(e) => {
-                        tracing::warn!(snapshot = %info.name, error = %e, "template security scan failed; no grade");
-                        None
-                    }
-                };
+                if !on_cluster {
+                    info.security = match crate::scan::scan(&st, &info).await {
+                        Ok(sec) => Some(sec),
+                        Err(e) => {
+                            tracing::warn!(snapshot = %info.name, error = %e, "template security scan failed; no grade");
+                            None
+                        }
+                    };
+                }
                 info.state = SnapshotState::Active;
                 info.kind = kind;
                 info.bytes = bytes;
@@ -514,6 +525,21 @@ pub fn spawn_build(st: AppState, mut info: SnapshotInfo, source: SnapshotSource)
                 tracing::warn!(snapshot = %info.name, error = %e, "snapshot build failed");
             }
         }
+        if on_cluster {
+            if !st.snapshots.holds(&info).await {
+                tracing::warn!(snapshot = %info.name, "build of this template was deleted while running, discarded");
+                return;
+            }
+            // A `PUT` can arrive during the build.
+            info.warm = st.snapshots.get(&info.name).await.map_or(info.warm, |i| i.warm);
+            let ready = info.state == SnapshotState::Active;
+            let (name, image) = (info.name.clone(), st.pool.backend().template_image(&info));
+            st.snapshots.update(info).await;
+            if ready {
+                st.pool.spawn_refill(name, String::new(), image, None);
+            }
+            return;
+        }
         // A `DELETE` while this was building took the name out of the store, and
         // that is the only cancel there is. Writing the finished row now would
         // resurrect the template the client deleted and block its name.
@@ -526,6 +552,25 @@ pub fn spawn_build(st: AppState, mut info: SnapshotInfo, source: SnapshotSource)
         }
         st.snapshots.update(info).await;
     });
+}
+
+/// The nodes pull the image, so only the scan proves it can run, and a scan failure is an error.
+async fn build_on_cluster(st: &AppState, info: &mut SnapshotInfo) -> anyhow::Result<(String, u64)> {
+    let backend = st.pool.backend();
+    if info.source.image.is_none() {
+        let cancelled = async {
+            while st.snapshots.holds(info).await {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        };
+        backend.build_template(info, Box::pin(cancelled)).await.map_err(|e| anyhow::anyhow!("{e:#}"))?;
+    }
+    if !st.snapshots.holds(info).await {
+        anyhow::bail!("the template was deleted while it was building");
+    }
+    let sec = crate::scan::scan(st, info).await.map_err(|e| anyhow::anyhow!("{e:#}"))?;
+    info.security = Some(sec);
+    Ok(("image".to_string(), 0))
 }
 
 /// Returns `(kind, bytes)`.

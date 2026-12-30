@@ -64,6 +64,10 @@ func ConfigureTLS(caFile string, insecure bool, log *slog.Logger) error {
 // clientFor returns the HTTP client to talk to one host with. Plain-HTTP hosts keep
 // the shared client; HTTPS hosts get one per pinned fingerprint, cached.
 func clientFor(h *events.Host) *http.Client {
+	if IsTunnel(h) {
+		_, rt := Route(h)
+		return &http.Client{Timeout: httpClient.Timeout, Transport: rt}
+	}
 	if !strings.HasPrefix(h.URL, "https://") {
 		return httpClient
 	}
@@ -178,9 +182,14 @@ func PickHostForRequest(ctx context.Context, s *store.Store, req events.CreateSa
 	if err != nil {
 		return nil, "", err
 	}
+	if req.HostID != "" && !slices.ContainsFunc(hosts, func(h events.Host) bool { return h.ID == req.HostID }) {
+		return nil, "", &PlacementError{Status: http.StatusNotFound, Msg: fmt.Sprintf("unknown host %q", req.HostID)}
+	}
 	// A host that stopped heartbeating is not a candidate: "auto" prefers remote, so one
 	// dead remote host would otherwise 502 every request while a live vm host sits idle.
-	hosts = slices.DeleteFunc(hosts, func(h events.Host) bool { return HostState(h, time.Now()) != "live" })
+	hosts = slices.DeleteFunc(hosts, func(h events.Host) bool {
+		return HostState(h, time.Now()) != "live" || !Connected(h) || (req.HostID != "" && h.ID != req.HostID)
+	})
 
 	var matches []events.Host
 	var resolved string
@@ -359,6 +368,17 @@ type UpstreamError struct {
 
 func (e *UpstreamError) Error() string { return string(e.Body) }
 
+// maxReply bounds a worker reply held in memory; streamed proxies are not buffered.
+const maxReply = 32 << 20
+
+func readReply(r io.Reader) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r, maxReply+1))
+	if err == nil && len(b) > maxReply {
+		return nil, errors.New("reply is larger than 32 MiB")
+	}
+	return b, err
+}
+
 // Acquire forwards the create request to the chosen host's qafas. `client` is the
 // caller's X-Sbx-Client, passed on so the host log attributes the sandbox to the harness
 // that asked for it rather than to the control plane (docs/security.md M33).
@@ -367,12 +387,13 @@ func Acquire(ctx context.Context, host *events.Host, tokenSecret, client string,
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, host.URL+"/sandboxes", bytes.NewReader(body))
+	base, _ := Route(host)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/sandboxes", bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Authorization", "Bearer "+tokenSecret)
+	httpReq.Header.Set("Authorization", Bearer(host, tokenSecret))
 	if client == "" {
 		client = "controlplane"
 	}
@@ -387,7 +408,10 @@ func Acquire(ctx context.Context, host *events.Host, tokenSecret, client string,
 		return nil, fmt.Errorf("qafas %s: %w", host.ID, err)
 	}
 	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, err := readReply(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("qafas %s: %w", host.ID, err)
+	}
 	if resp.StatusCode != http.StatusCreated {
 		return nil, &UpstreamError{Status: resp.StatusCode, Body: respBody}
 	}
@@ -418,14 +442,15 @@ func do(ctx context.Context, host *events.Host, tokenSecret, method, path string
 	if body != nil {
 		reader = bytes.NewReader(body)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, host.URL+path, reader)
+	base, _ := Route(host)
+	req, err := http.NewRequestWithContext(ctx, method, base+path, reader)
 	if err != nil {
 		return 0, nil, err
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	req.Header.Set("Authorization", "Bearer "+tokenSecret)
+	req.Header.Set("Authorization", Bearer(host, tokenSecret))
 	for k, v := range extraHeaders {
 		if v != "" {
 			req.Header.Set(k, v)
@@ -444,7 +469,10 @@ func do(ctx context.Context, host *events.Host, tokenSecret, method, path string
 		return 0, nil, fmt.Errorf("qafas %s: %w", host.ID, err)
 	}
 	defer resp.Body.Close()
-	respBody, _ = io.ReadAll(resp.Body)
+	respBody, err = readReply(resp.Body)
+	if err != nil {
+		return 0, nil, fmt.Errorf("qafas %s: %w", host.ID, err)
+	}
 	return resp.StatusCode, respBody, nil
 }
 
@@ -474,10 +502,7 @@ func FetchMetrics(ctx context.Context, host *events.Host, tokenSecret string) (s
 	return do(ctx, host, tokenSecret, http.MethodGet, "/metrics", nil, 0, nil)
 }
 
-// TransportFor returns the RoundTripper that reaches host with the same TLS pinning as
-// every other forwarded request (nil means the default transport, fine for plain HTTP
-// hosts) — used by the /preview/{id}/{port}/{*rest} reverse proxy, which needs its own
-// http.Transport rather than the shared *http.Client the helpers above use.
+// TransportFor reaches a direct host with the same TLS pinning as other requests; nil is the default.
 func TransportFor(host *events.Host) http.RoundTripper {
 	if !strings.HasPrefix(host.URL, "https://") {
 		return nil

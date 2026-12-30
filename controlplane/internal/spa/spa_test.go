@@ -19,6 +19,9 @@ func TestFallbackNeverRedirects(t *testing.T) {
 	}
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("GET", "/assets/a.js", nil))
+	if got := rec.Header().Get("Content-Security-Policy"); got != "frame-ancestors 'none'" {
+		t.Fatalf("the dashboard must not be framed: %q", got)
+	}
 	if rec.Body.String() != "js" {
 		t.Fatalf("real file must be served: %q", rec.Body.String())
 	}

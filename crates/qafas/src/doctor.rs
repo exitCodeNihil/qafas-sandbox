@@ -99,6 +99,37 @@ pub fn vm_runtime_refusal(checks: &[Check], caps: &Caps) -> Option<String> {
     caps.vm.then(|| format!("vm runtime: {}", bad.detail))
 }
 
+/// The reason why `serve` must not start: the cluster does not answer.
+pub fn kubernetes_refusal(checks: &[Check]) -> Option<String> {
+    checks.iter().find(|c| c.name == "kubernetes" && !c.ok).map(|c| format!("kubernetes: {}", c.detail))
+}
+
+async fn kubernetes_checks(cfg: &Config) -> Vec<Check> {
+    let api = match crate::backend::kubernetes::Kubernetes::new(Arc::new(cfg.clone())) {
+        Ok(k) => k.check().await,
+        Err(e) => Err(e),
+    };
+    let runtime = match (cfg.vm_runtime.as_str(), classify_runtime(&cfg.vm_runtime)) {
+        ("", _) => "cluster default runtime: shared node kernel unless the default is sandboxed".to_string(),
+        (r, Isolation::SharedKernel) => format!("runtimeClassName {r}: shared node kernel, a container boundary"),
+        (r, Isolation::Sandboxed(k)) => format!("runtimeClassName {r}: sandboxed ({k})"),
+    };
+    let templates = cfg.kubernetes.as_ref().map(crate::backend::kubernetes::build::describe).unwrap_or_default();
+    vec![
+        match api {
+            Ok(detail) => check("kubernetes", true, detail),
+            Err(e) => check("kubernetes", false, format!("{e:#}")),
+        },
+        check("templates", templates.0, templates.1),
+        check("vm runtime", true, runtime),
+        check(
+            "pod process limit",
+            true,
+            "none per pod: a size's `pids` is not enforced; the kubelet's podPidsLimit applies",
+        ),
+    ]
+}
+
 pub async fn run_checks(cfg: &Config) -> Vec<Check> {
     let mut out = Vec::new();
 
@@ -155,10 +186,14 @@ pub async fn run_checks(cfg: &Config) -> Vec<Check> {
     }
 
     // --- vm
-    let (pod, detail) = podman_ok(cfg).await;
-    out.push(check("podman", pod, detail));
-    if pod {
-        out.extend(vm_runtime_check(cfg).await);
+    if cfg.on_kubernetes() {
+        out.extend(kubernetes_checks(cfg).await);
+    } else {
+        let (pod, detail) = podman_ok(cfg).await;
+        out.push(check("podman", pod, detail));
+        if pod {
+            out.extend(vm_runtime_check(cfg).await);
+        }
     }
 
     // --- remote
@@ -218,7 +253,7 @@ fn able(checks: &[Check]) -> Caps {
         } else {
             ok("bubblewrap") && native::linux::abi() >= 2 && ok("native user") && ok("bwrap sandbox")
         },
-        vm: ok("podman"),
+        vm: ok("podman") || ok("kubernetes"),
         remote: ok("firecracker") && ok("kvm"),
         native_browser: false,
     }
@@ -254,17 +289,23 @@ pub fn mem_mib() -> u64 {
 /// v4c §3a. The same checks, as the struct the host sends at registration and
 /// `GET /caps` returns. `supported` is what the host *could* serve; `Caps` (and
 /// so `tiers`) is what it *will*.
-pub fn host_caps(checks: &[Check]) -> proto::HostCaps {
+pub fn host_caps(cfg: &Config, checks: &[Check]) -> proto::HostCaps {
     let ok = |n: &str| checks.iter().any(|c| c.name == n && c.ok);
     let able = able(checks);
+    // A cluster declares its offer, whatever node the worker runs on.
+    let (cpus, mem_mib) = match cfg.kubernetes.as_ref().filter(|_| cfg.on_kubernetes()) {
+        Some(k) => (k.cpus as u32, k.mem_mib),
+        None => (std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(0), mem_mib()),
+    };
     proto::HostCaps {
         os: std::env::consts::OS.into(),
         arch: std::env::consts::ARCH.into(),
-        cpus: std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(0),
-        mem_mib: mem_mib(),
+        cpus,
+        mem_mib,
         kvm: ok("kvm"),
         firecracker: ok("firecracker"),
         podman: ok("podman"),
+        kubernetes: ok("kubernetes"),
         process_sandbox: able.native,
         bpftrace: ok("bpftrace"),
         hugepages_mib: meminfo_field("HugePages_Total") * meminfo_field("Hugepagesize") / 1024,
@@ -301,12 +342,15 @@ pub async fn run(cfg: Arc<Config>, json: bool) -> anyhow::Result<()> {
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "checks": checks,
-                "caps": host_caps(&checks),
+                "caps": host_caps(&cfg, &checks),
                 "configured": cfg.tiers,
                 "serving": caps.tiers(),
             }))?
         );
-        if caps.tiers().is_empty() || vm_runtime_refusal(&checks, &caps).is_some() || routes_refusal(&checks).is_some()
+        if caps.tiers().is_empty()
+            || kubernetes_refusal(&checks).is_some()
+            || vm_runtime_refusal(&checks, &caps).is_some()
+            || routes_refusal(&checks).is_some()
         {
             std::process::exit(1);
         }
@@ -333,7 +377,8 @@ pub async fn run(cfg: Arc<Config>, json: bool) -> anyhow::Result<()> {
         eprintln!("\nno tier is available; qafas cannot serve anything on this host");
         std::process::exit(1);
     }
-    if let Some(why) = vm_runtime_refusal(&checks, &caps).or_else(|| routes_refusal(&checks)) {
+    let refusal = kubernetes_refusal(&checks).or_else(|| vm_runtime_refusal(&checks, &caps));
+    if let Some(why) = refusal.or_else(|| routes_refusal(&checks)) {
         eprintln!("\nqafas serve would refuse to start: {why}");
         std::process::exit(1);
     }
@@ -401,7 +446,7 @@ mod tests {
             check("kvm", true, ""),
             check("bpftrace", false, ""),
         ];
-        let hc = host_caps(&checks);
+        let hc = host_caps(&cfg, &checks);
         let has = |t: &str| hc.supported.iter().any(|s| s == t);
         assert!(has("vm") && has("remote"), "config subtracts, capabilities do not: {:?}", hc.supported);
         assert_eq!(caps(&cfg, &checks).tiers(), ["remote"], "but only remote is served");
@@ -411,6 +456,24 @@ mod tests {
         assert!(hc.podman && hc.kvm && hc.firecracker && !hc.bpftrace);
         assert_eq!((hc.os.as_str(), hc.arch.as_str()), (std::env::consts::OS, std::env::consts::ARCH));
         assert!(hc.cpus > 0 && hc.mem_mib > 0, "this machine has a cpu and some memory");
+    }
+
+    /// A cluster that does not answer stops `serve`.
+    #[test]
+    fn a_reachable_cluster_serves_the_vm_tier() {
+        let cfg = Config::resolve(
+            toml::from_str("tiers = [\"vm\"]\n[kubernetes]\nnamespace = \"s\"\ncpus = 7.5\nmem_mib = 9000").unwrap(),
+        );
+        let up = vec![check("kubernetes", true, "")];
+        assert_eq!(caps(&cfg, &up).tiers(), ["vm"]);
+        let hc = host_caps(&cfg, &up);
+        assert_eq!((hc.kubernetes, hc.podman, hc.cpus, hc.mem_mib), (true, false, 7, 9000));
+        let other = host_caps(&Config { tiers: vec!["native".into()], ..cfg.clone() }, &[]);
+        assert_ne!(other.mem_mib, 9000, "a namespace alone does not make it a cluster's offer");
+        assert!(kubernetes_refusal(&up).is_none());
+        let down = vec![check("kubernetes", false, "no route")];
+        assert!(caps(&cfg, &down).tiers().is_empty());
+        assert!(kubernetes_refusal(&down).unwrap().contains("no route"));
     }
 
     /// gVisor and Kata read as sandboxed, whatever the engine calls them (a bare name, a shim name,

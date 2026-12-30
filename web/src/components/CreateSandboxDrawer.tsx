@@ -17,8 +17,8 @@ import { KeyValueEditor, type KVRow } from "./KeyValueEditor";
 import { CreateSnapshotDrawer } from "./CreateSnapshotDrawer";
 import { Notice } from "../ui";
 import { api, ApiError } from "../lib/api";
-import { RUNTIMES, SIZE_NAMES, DEFAULT_SIZE, DEFAULT_SIZES, NAME_RE, NAME_RE_HELP } from "../lib/types";
-import type { SnapshotInfo, Host, SandboxInfo, SizeName } from "../lib/types";
+import { RUNTIMES, SIZE_NAMES, DEFAULT_SIZE, DEFAULT_SIZES, NAME_RE, NAME_RE_HELP, runtimeLabelFor } from "../lib/types";
+import type { SnapshotInfo, Host, SandboxInfo, CreateSandboxResp, SizeName } from "../lib/types";
 import { formatMiB } from "../lib/format";
 
 const WORKSPACE_KEY = "sbx_last_workspace";
@@ -34,6 +34,9 @@ const WORKSPACE_HELP: Record<string, string> = {
   vm: "A directory on the Docker host to mount at the same path. Leave empty for an empty /home/agent inside the container.",
   native: "A directory on this machine the sandbox may write. Leave empty for a scratch directory.",
 };
+
+const KUBERNETES_WORKSPACE_HELP =
+  "Files are uploaded with the SDK; by default the path must be under /home, /Users or /workspace.";
 
 function rowsToObject(rows: KVRow[]): Record<string, string> | undefined {
   const entries = rows.filter((r) => r.key.trim()).map((r) => [r.key.trim(), r.value] as const);
@@ -64,8 +67,9 @@ function activeSnapshotGroups(rows: SnapshotInfo[]): { name: string; kind: strin
  * 403/409 naming the tier/runtime/host is a placement failure → Runtime;
  * 404/409 naming the snapshot/template is unresolved → Snapshot;
  * a plain 400 names the field it rejected. No 404-only special string. */
-function fieldForApiError(status: number, message: string): "runtime" | "snapshot" | "workspace" | "name" | "size" | null {
+function fieldForApiError(status: number, message: string): "host" | "runtime" | "snapshot" | "workspace" | "name" | "size" | null {
   const m = message.toLowerCase();
+  if (status === 404 && m.includes("unknown host")) return "host";
   if ((status === 403 || status === 409) && (m.includes("tier") || m.includes("runtime") || m.includes("host"))) return "runtime";
   if ((status === 404 || status === 409) && (m.includes("snapshot") || m.includes("template"))) return "snapshot";
   if (status === 400) {
@@ -136,6 +140,7 @@ export function CreateSandboxDrawer({
   const [dockerfile, setDockerfile] = useState("FROM node:22-bookworm\n");
   const [buildProgress, setBuildProgress] = useState<{ host: string; elapsedS: number } | null>(null);
   const [runtime, setRuntime] = useState("");
+  const [hostId, setHostId] = useState("");
   const [trust, setTrust] = useState<"trusted" | "untrusted">("trusted");
   const [size, setSize] = useState<SizeName | "custom">(DEFAULT_SIZE);
   const [customCpus, setCustomCpus] = useState<number | null>(DEFAULT_SIZES.medium.cpus);
@@ -195,6 +200,15 @@ export function CreateSandboxDrawer({
     return { value: g.name, label: `${g.name}  ·  ${parts.join("  ·  ")}` };
   });
 
+  const servingHosts = (hostsQuery.data ?? []).filter((h) => h.connected !== false && h.tiers?.includes(runtime));
+  const host = servingHosts.find((h) => h.id === hostId);
+  const candidates = host ? [host] : servingHosts;
+  const kubernetesOnly = candidates.length > 0 && candidates.every((h) => h.backend === "kubernetes");
+  const vmHosts = (hostsQuery.data ?? []).filter((h) => h.connected !== false && h.tiers?.includes("vm"));
+  const vmOnKubernetes = vmHosts.length > 0 && vmHosts.every((h) => h.backend === "kubernetes");
+  const label = (value: string) => runtimeLabelFor(value, vmOnKubernetes ? "kubernetes" : undefined);
+  const workspaceHidden = (runtime === "remote" || kubernetesOnly) && !advancedOpen;
+
   const submit = async () => {
     const nextErrors: Record<string, string> = {};
     if (name.trim() && !NAME_RE.test(name.trim())) nextErrors.name = NAME_RE_HELP;
@@ -237,7 +251,8 @@ export function CreateSandboxDrawer({
 
       const body = {
         template: templateToUse,
-        workspace: workspacePath.trim() ? { host_path: workspacePath.trim() } : undefined,
+        workspace: workspacePath.trim() && !(kubernetesOnly && workspaceHidden) ? { host_path: workspacePath.trim() } : undefined,
+        host_id: host?.id,
         pi_session: `dashboard-${crypto.randomUUID()}`,
         name: name.trim() || undefined,
         labels: rowsToObject(labels),
@@ -253,7 +268,7 @@ export function CreateSandboxDrawer({
         size: size === "custom" ? undefined : size,
         limits: size === "custom" ? { cpus: customCpus ?? DEFAULT_SIZES.medium.cpus, mem_mib: customMem ?? DEFAULT_SIZES.medium.mem_mib, disk_mib: customDisk ?? DEFAULT_SIZES.medium.disk_mib } : undefined,
       };
-      const res = await api.post<{ id: string }>("/api/sandboxes", body);
+      const res = await api.post<CreateSandboxResp>("/api/sandboxes", body);
       if (workspacePath.trim()) localStorage.setItem(WORKSPACE_KEY, workspacePath.trim());
       void qc.invalidateQueries({ queryKey: ["sandboxes"] });
       close();
@@ -312,7 +327,7 @@ export function CreateSandboxDrawer({
       ) : availableRuntimes.length === 1 ? (
         <div className="sbx-field-group">
           <span className="sbx-field-label">Runtime</span>
-          <span className="sbx-value">{`Runtime: ${availableRuntimes[0].label} (the only runtime in this fleet)`}</span>
+          <span className="sbx-value">{`Runtime: ${label(availableRuntimes[0].value)} (the only runtime in this fleet)`}</span>
         </div>
       ) : (
         <RadioList
@@ -322,9 +337,23 @@ export function CreateSandboxDrawer({
           status={errors.runtime ? { type: "error", message: errors.runtime } : undefined}
         >
           {availableRuntimes.map((r) => (
-            <RadioListItem key={r.value} value={r.value} label={r.label} description={r.description} />
+            <RadioListItem key={r.value} value={r.value} label={label(r.value)} description={r.description} />
           ))}
         </RadioList>
+      )}
+
+      {servingHosts.length > 0 && (
+        <Selector
+          label="Host"
+          isOptional
+          options={servingHosts.map((h) => ({ value: h.id, label: `${h.id}  ·  ${h.backend}` }))}
+          value={host?.id ?? ""}
+          onChange={(v) => setHostId(v ?? "")}
+          hasClear
+          placeholder="Automatic"
+          width="100%"
+          status={errors.host ? { type: "error", message: errors.host } : undefined}
+        />
       )}
 
       {runtime === "native" ? (
@@ -352,7 +381,7 @@ export function CreateSandboxDrawer({
                 status={errors.snapshot ? { type: "error", message: errors.snapshot } : undefined}
               />
               <span className="sbx-field-help">
-                Only active {RUNTIMES.find((r) => r.value === runtime)?.label ?? ""} templates are listed; base is the built-in image.{" "}
+                Only active {label(runtime)} templates are listed; base is the built-in image.{" "}
                 <button type="button" className="sbx-link" onClick={() => setSnapshotDrawerOpen(true)}>Build a template first</button>
               </span>
             </>
@@ -369,7 +398,7 @@ export function CreateSandboxDrawer({
                 status={errors.dockerfile ? { type: "error", message: errors.dockerfile } : undefined}
               />
               <span className="sbx-field-help">
-                Built as template &ldquo;{name.trim() || "<generated>"}-tpl&rdquo; on the {RUNTIMES.find((r) => r.value === runtime)?.label ?? ""} hosts; the sandbox is created once it is active.
+                Built as template &ldquo;{name.trim() || "<generated>"}-tpl&rdquo; on the {label(runtime)} hosts; the sandbox is created once it is active.
               </span>
             </>
           )}
@@ -414,7 +443,7 @@ export function CreateSandboxDrawer({
         {errors.size && <span className="sbx-field-help" style={{ color: "var(--color-error)" }}>{errors.size}</span>}
       </DrawerSection>
 
-      {runtime === "remote" && !advancedOpen ? (
+      {workspaceHidden ? (
         <div>
           <Button label="Advanced: set a workspace path" variant="ghost" size="sm" onClick={() => setAdvancedOpen(true)} />
         </div>
@@ -424,7 +453,7 @@ export function CreateSandboxDrawer({
           value={workspacePath}
           onChange={setWorkspacePath}
           placeholder="/Users/me/repo"
-          description={WORKSPACE_HELP[runtime] ?? WORKSPACE_HELP.native}
+          description={kubernetesOnly ? KUBERNETES_WORKSPACE_HELP : (WORKSPACE_HELP[runtime] ?? WORKSPACE_HELP.native)}
           isOptional
           status={errors.workspace ? { type: "error", message: errors.workspace } : undefined}
           width="100%"

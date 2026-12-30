@@ -10,7 +10,7 @@ import { SEVERITIES, SEVERITY_ABBR, alertsTotal, severityColor } from "../lib/se
 import { timeAgo, formatBytes } from "../lib/format";
 import { stateTone, timerLabel } from "../lib/sandboxActions";
 import { DataTable, StatusDot, Tag, Tags } from "../ui";
-import { runtimeLabel } from "../lib/types";
+import { runtimeLabelFor } from "../lib/types";
 import type { Severity, SandboxInfo } from "../lib/types";
 
 /**
@@ -201,8 +201,8 @@ export function sandboxColumns(): TableColumn<SandboxInfo>[] {
       width: proportional(1.3, { minWidth: 168 }),
       renderCell: (sb: SandboxInfo) =>
         sb.isolation ? (
-          <span className="sbx-truncate" style={{ fontSize: 12.5 }} title={`${runtimeLabel(sb.isolation)} · ${sb.isolation}`}>
-            {runtimeLabel(sb.isolation)} <Muted>· {sb.isolation}</Muted>
+          <span className="sbx-truncate" style={{ fontSize: 12.5 }} title={`${runtimeLabelFor(sb.isolation, sb.backend)} · ${sb.isolation}`}>
+            {runtimeLabelFor(sb.isolation, sb.backend)} <Muted>· {sb.isolation}</Muted>
           </span>
         ) : (
           <Muted>—</Muted>

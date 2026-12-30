@@ -305,6 +305,63 @@ func TestAcquireDestroysSandboxWhenUploadFails(t *testing.T) {
 	}
 }
 
+func TestUploadFollowsWorkspaceModeAndSendsHostID(t *testing.T) {
+	local := t.TempDir()
+	write(t, local, "f.txt", "x")
+	for _, c := range []struct {
+		iso, mode string
+		upload    bool
+	}{{"vm", "upload", true}, {"remote", "mount", false}, {"remote", "", true}, {"vm", "", false}} {
+		var body map[string]any
+		var f *fake
+		f = newFake(t, map[string]reply{
+			"GET /healthz": static(200, map[string]any{"ok": true}),
+			"POST /api/sandboxes": func(_ *http.Request, b []byte) (int, any) {
+				body = decode(t, b)
+				r := created(func() string { return f.URL }, "sbx_1", c.iso)
+				if c.mode != "" {
+					r["workspace_mode"] = c.mode
+				}
+				return 201, r
+			},
+			"PUT /sandboxes/sbx_1/agent/fs/tar": static(204, nil),
+		})
+		sb, err := Acquire(bg, f.URL, local, "sess", &AcquireOptions{HostID: "east"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "mount"
+		if c.upload {
+			want = "upload"
+		}
+		if sb.WorkspaceMode != want {
+			t.Errorf("%+v: WorkspaceMode = %q", c, sb.WorkspaceMode)
+		}
+		if body["host_id"] != "east" || contains(f.calls(), "PUT /sandboxes/sbx_1/agent/fs/tar") != c.upload {
+			t.Errorf("%+v: body = %v, calls = %v", c, body, f.calls())
+		}
+	}
+}
+
+func TestHostIDAgainstAWorkerIsRefused(t *testing.T) {
+	f := newFake(t, map[string]reply{"GET /healthz": static(200, map[string]any{"ok": true, "backend": "podman"})})
+	_, err := Acquire(bg, f.URL, "", "sess", &AcquireOptions{HostID: "east"})
+	if err == nil || !strings.Contains(err.Error(), "needs the control plane URL") || len(f.calls()) != 1 {
+		t.Fatalf("err = %v, calls = %v", err, f.calls())
+	}
+}
+
+func TestEventsBase(t *testing.T) {
+	for in, want := range map[string]string{
+		"http://w:7700/sandboxes/s/agent":         "http://w:7700",
+		"https://cp/hosts/east/sandboxes/s/agent": "https://cp/hosts/east/sandboxes/s",
+	} {
+		if got := eventsBase(in); got != want {
+			t.Errorf("eventsBase(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func contains(ss []string, s string) bool {
 	for _, x := range ss {
 		if x == s {

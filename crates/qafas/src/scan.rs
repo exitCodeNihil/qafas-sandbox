@@ -6,80 +6,85 @@
 //! template's grade. Never on the create path: after a build, once per image at
 //! start for `base`, and on `POST /snapshots/{name}/scan`.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::Mutex;
+
 use proto::{EventType, SecurityCheck, TemplateSecurity};
 use serde_json::json;
 
 use crate::api::AppState;
 use crate::events::{now_rfc3339, Corr};
-use crate::snapshots::{podman_image, BASE};
+use crate::snapshots::BASE;
 
 const SCRIPT: &str = include_str!("../../../images/probe/scan.sh");
 
-/// Scan sandboxes alive right now. They are in no pool and no live table, so a
-/// shutdown mid-scan (the `base` scan runs at every start) left the microVM
-/// running until the next start's sweep; `stop` tears them down instead.
-static SCANNING: std::sync::Mutex<Vec<crate::backend::Sandbox>> = std::sync::Mutex::new(Vec::new());
-/// Set by `stop`: a scan sandbox that finishes booting afterwards removes itself.
-static STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Scans between "create asked for" and "torn down": `stop` waits for these,
-/// because a microVM still booting is in `SCANNING` only once its create returns.
-static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[derive(Default)]
+pub struct Scans {
+    /// Live scan sandboxes, which are in no pool or live table, so `stop` must end them.
+    alive: Mutex<Vec<crate::backend::Sandbox>>,
+    /// After `stop`, a scan sandbox that finishes its boot removes itself.
+    stopped: AtomicBool,
+    /// `stop` waits for these, because a booting microVM is in `alive` only after create returns.
+    in_flight: AtomicUsize,
+}
 
-struct InFlight;
-impl InFlight {
-    fn new() -> Self {
-        IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        InFlight
+struct InFlight<'a>(&'a AtomicUsize);
+impl<'a> InFlight<'a> {
+    fn new(n: &'a AtomicUsize) -> Self {
+        n.fetch_add(1, SeqCst);
+        InFlight(n)
     }
 }
-impl Drop for InFlight {
+impl Drop for InFlight<'_> {
     fn drop(&mut self) {
-        IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.fetch_sub(1, SeqCst);
     }
 }
 
-/// Shutdown: destroys every scan sandbox still alive, then waits for any still
-/// booting, each of which removes itself once it is up.
-pub async fn stop(backend: &std::sync::Arc<dyn crate::backend::Backend>) {
-    STOPPED.store(true, std::sync::atomic::Ordering::SeqCst);
-    let alive = std::mem::take(&mut *SCANNING.lock().unwrap());
-    for sb in alive {
-        if let Err(e) = backend.destroy(&sb).await {
-            tracing::warn!(error = %e, sandbox_id = %sb.id, "scan sandbox not torn down at shutdown");
+impl Scans {
+    /// Destroys live scan sandboxes and waits for those still booting.
+    pub async fn stop(&self, backend: &std::sync::Arc<dyn crate::backend::Backend>) {
+        self.stopped.store(true, SeqCst);
+        let alive = std::mem::take(&mut *self.alive.lock().unwrap());
+        for sb in alive {
+            if let Err(e) = backend.destroy(&sb).await {
+                tracing::warn!(error = %e, sandbox_id = %sb.id, "scan sandbox not torn down at shutdown");
+            }
         }
-    }
-    // ponytail: polled, and bounded like the pool's drain; a microVM booting past
-    // it (nested virtualisation) is left to the next start's sweep.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) > 0 && std::time::Instant::now() < deadline {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // ponytail: polled for 15 s, the next sweep removes a later microVM; upgrade: a notification.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while self.in_flight.load(SeqCst) > 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     }
 }
 
 /// Scans `template` and records the result on it.
 pub async fn run(st: &AppState, template: &str) -> anyhow::Result<TemplateSecurity> {
-    let sec = scan(st, template).await?;
+    let row = st.snapshots.get(template).await.ok_or_else(|| anyhow::anyhow!("no template {template}"))?;
+    let sec = scan(st, &row).await?;
     st.snapshots.set_security(template, sec.clone()).await;
     Ok(sec)
 }
 
 /// Scans `template` and raises `template.insecure` when it grades `F`; the
 /// caller records the result (a build sets it on the row it is about to write).
-pub async fn scan(st: &AppState, template: &str) -> anyhow::Result<TemplateSecurity> {
+pub async fn scan(st: &AppState, row: &proto::SnapshotInfo) -> anyhow::Result<TemplateSecurity> {
+    let template = row.name.as_str();
     let backend = st.pool.backend().clone();
     let remote = match backend.name() {
-        "podman" => false,
+        "podman" | "kubernetes" => false,
         "firecracker" => true,
         other => anyhow::bail!("the {other} tier has no templates to scan"),
     };
     let (image, snapshot) = match (template == BASE, remote) {
         (true, false) => (st.templates.image_for(&[], &st.cfg.template_image), None),
-        (false, false) => (podman_image(template), None),
+        (false, false) => (backend.template_image(row), None),
         (true, true) => (String::new(), None),
         (false, true) => (String::new(), Some(crate::backend::SnapshotRef { dir: st.snapshots.dir_of(template) })),
     };
     let digest = digest(st, &image, remote, template).await;
-    let _in_flight = InFlight::new();
+    let _in_flight = InFlight::new(&st.scans.in_flight);
     let sb = backend
         .create(crate::backend::Spec {
             id: format!("{}scan", crate::pool::new_id()),
@@ -96,14 +101,19 @@ pub async fn scan(st: &AppState, template: &str) -> anyhow::Result<TemplateSecur
             trust: Default::default(),
         })
         .await?;
-    SCANNING.lock().unwrap().push(sb.clone());
-    let checks = match STOPPED.load(std::sync::atomic::Ordering::SeqCst) {
+    st.scans.alive.lock().unwrap().push(sb.clone());
+    let checks = match st.scans.stopped.load(SeqCst) {
         true => Err(anyhow::anyhow!("qafas is shutting down")),
         false => exec_scan(&sb).await,
     };
+    let pinned = match template {
+        BASE => Ok(None),
+        _ if checks.is_err() => Ok(None),
+        _ => backend.check_template(row, &sb).await,
+    };
     // Whoever takes it off the list tears it down: this scan, or `stop`.
     let mine = {
-        let mut g = SCANNING.lock().unwrap();
+        let mut g = st.scans.alive.lock().unwrap();
         let n = g.len();
         g.retain(|s| s.id != sb.id);
         g.len() < n
@@ -114,6 +124,7 @@ pub async fn scan(st: &AppState, template: &str) -> anyhow::Result<TemplateSecur
         }
     }
     let checks = checks?;
+    let digest = pinned?.unwrap_or(digest);
     let sec = TemplateSecurity {
         grade: proto::security_grade(&checks).to_string(),
         scanned_at: now_rfc3339(),
@@ -147,7 +158,8 @@ async fn exec_scan(sb: &crate::backend::Sandbox) -> anyhow::Result<Vec<SecurityC
     let call = crate::backend::guest_call(&sb.connector, sb.agent_token.as_deref(), "POST", "/exec", &body);
     let (status, text) = tokio::time::timeout(std::time::Duration::from_secs(150), call).await??;
     if !(200..300).contains(&status) {
-        anyhow::bail!("scan exec returned {status}");
+        let why = text.split("\r\n\r\n").nth(1).unwrap_or_default().chars().take(200).collect::<String>();
+        anyhow::bail!("the image cannot run commands ({status}: {why}); it needs /bin/bash, sh and coreutils");
     }
     let resp: proto::ExecResp = serde_json::from_str(text.split("\r\n\r\n").nth(1).unwrap_or_default())?;
     let checks = parse(&resp.stdout);
@@ -171,7 +183,11 @@ async fn digest(st: &AppState, image: &str, remote: bool, template: &str) -> Str
     if !remote {
         // The runtime's image id, through its socket (no CLI on a containerised
         // worker); unreadable, it keys on the daemon version and rescans per upgrade.
-        let id = crate::backend::podman::image_inspect(image).await.and_then(|i| i["Id"].as_str().map(String::from));
+        // ponytail: on Kubernetes no API names the image before a pod runs; upgrade: the scan pod's `imageID`.
+        let id = match st.pool.backend().name() {
+            "kubernetes" => None,
+            _ => crate::backend::podman::image_inspect(image).await.and_then(|i| i["Id"].as_str().map(String::from)),
+        };
         return format!("{image}@{}", id.unwrap_or_else(|| format!("qafas-{}", proto::VERSION)));
     }
     let file = match template {
@@ -186,7 +202,7 @@ async fn digest(st: &AppState, image: &str, remote: bool, template: &str) -> Str
 
 /// Daemon start: scan `base` unless the cached result is for these same bits.
 pub async fn ensure_base(st: &AppState) {
-    if !matches!(st.pool.backend().name(), "podman" | "firecracker") {
+    if !matches!(st.pool.backend().name(), "podman" | "kubernetes" | "firecracker") {
         return;
     }
     let remote = st.pool.backend().name() == "firecracker";

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"os"
 	"strings"
 
 	_ "modernc.org/sqlite"
@@ -51,6 +52,11 @@ var migrations = []string{
 	// InsertEvents/SweepRetention rather than SQL triggers — events are insert-only besides
 	// that one bulk delete, so there's no update path to trigger on.
 	`CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(id UNINDEXED, ts UNINDEXED, data);`,
+	`CREATE TABLE IF NOT EXISTS host_credentials(
+		host_id TEXT PRIMARY KEY, join_sha256 TEXT, join_expires_at TEXT,
+		host_token_sha256 TEXT, token TEXT, joined_at TEXT
+	);`,
+	`CREATE VIEW IF NOT EXISTS events_ok AS SELECT * FROM events WHERE json_valid(data);`,
 }
 
 // Open opens (creating if needed) the sqlite database at path, sets WAL + busy_timeout,
@@ -58,6 +64,9 @@ var migrations = []string{
 func Open(path string) (*Store, error) {
 	// _pragma params applied on every new connection (modernc driver requirement for WAL).
 	dsn := path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(on)"
+	if err := ownerOnly(path); err != nil {
+		return nil, err
+	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -69,6 +78,24 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// ownerOnly creates the database file 0600 (SQLite gives -wal and -shm the same mode) and tightens old ones.
+func ownerOnly(path string) error {
+	if path == ":memory:" || strings.HasPrefix(path, "file:") {
+		return nil
+	}
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return err
+	}
+	f.Close()
+	for _, p := range []string{path, path + "-wal", path + "-shm"} {
+		if err := os.Chmod(p, 0o600); err != nil && !os.IsNotExist(err) {
+			slog.Default().Warn("cannot restrict the database file mode", "path", p, "err", err)
+		}
+	}
+	return nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -127,6 +154,16 @@ func (s *Store) migrate() error {
 			return fmt.Errorf("migrate: %w", err)
 		}
 	}
+	if err := addColumnIfMissing(s.db, "host_credentials", "allowed_tiers", `TEXT NOT NULL DEFAULT '["vm"]'`); err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
+	var unreadable int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM events WHERE json_valid(data) IS NOT 1`).Scan(&unreadable); err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
+	if unreadable > 0 {
+		slog.Default().Warn("events with unreadable data are skipped", "count", unreadable)
+	}
 	if err := backfillEventsFTS(s.db); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
@@ -182,6 +219,10 @@ func addColumnIfMissing(db *sql.DB, table, column, decl string) error {
 // ---- hosts
 
 func (s *Store) UpsertHost(ctx context.Context, h events.HostRegister) error {
+	return upsertHost(ctx, s.db, h)
+}
+
+func upsertHost(ctx context.Context, x execer, h events.HostRegister) error {
 	tiersJSON, err := json.Marshal(h.Tiers)
 	if err != nil {
 		return err
@@ -194,7 +235,7 @@ func (s *Store) UpsertHost(ctx context.Context, h events.HostRegister) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `
+	_, err = x.ExecContext(ctx, `
 		INSERT INTO hosts(id,url,backend,capacity,pool,last_seen,tiers,tls_fingerprint,policy,caps) VALUES(?,?,?,?,'{}',strftime('%Y-%m-%dT%H:%M:%fZ','now'),?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET url=excluded.url, backend=excluded.backend, capacity=excluded.capacity,
 			last_seen=strftime('%Y-%m-%dT%H:%M:%fZ','now'), tiers=excluded.tiers, tls_fingerprint=excluded.tls_fingerprint, policy=excluded.policy, caps=excluded.caps`,
@@ -351,53 +392,60 @@ func upsertSandboxTx(ctx context.Context, tx *sql.Tx, hostID string, sb events.S
 			auto_archive_secs=COALESCE(excluded.auto_archive_secs, sandboxes.auto_archive_secs),
 			auto_delete_secs=COALESCE(excluded.auto_delete_secs, sandboxes.auto_delete_secs),
 			max_age_secs=COALESCE(excluded.max_age_secs, sandboxes.max_age_secs),
-			api_key_id=CASE WHEN excluded.api_key_id != '' THEN excluded.api_key_id ELSE sandboxes.api_key_id END,
 			idle_secs=excluded.idle_secs, running_secs=excluded.running_secs,
 			size=CASE WHEN excluded.size != '' THEN excluded.size ELSE sandboxes.size END,
 			limits=CASE WHEN excluded.limits != '{}' THEN excluded.limits ELSE sandboxes.limits END,
 			usage=excluded.usage,
-			enforcement=CASE WHEN excluded.enforcement != '' THEN excluded.enforcement ELSE sandboxes.enforcement END`,
+			enforcement=CASE WHEN excluded.enforcement != '' THEN excluded.enforcement ELSE sandboxes.enforcement END
+		WHERE sandboxes.host_id = excluded.host_id OR NOT EXISTS(SELECT 1 FROM host_credentials
+			WHERE host_token_sha256 IS NOT NULL AND host_id IN (sandboxes.host_id, excluded.host_id))`,
 		args...)
 	return err
 }
 
+const hostSelect = `SELECT hosts.id,hosts.url,hosts.backend,hosts.capacity,hosts.pool,hosts.last_seen,hosts.tiers,
+	hosts.tls_fingerprint,hosts.policy,hosts.caps,c.host_token_sha256 IS NOT NULL,COALESCE(c.token,'')
+	FROM hosts LEFT JOIN host_credentials c ON c.host_id = hosts.id`
+
+func scanHost(row interface{ Scan(...any) error }) (events.Host, error) {
+	var h events.Host
+	var poolJSON, tiersJSON, policyJSON, capsJSON string
+	if err := row.Scan(&h.ID, &h.URL, &h.Backend, &h.Capacity, &poolJSON, &h.LastSeen, &tiersJSON, &h.TLSFingerprint, &policyJSON, &capsJSON,
+		&h.Joined, &h.WorkerToken); err != nil {
+		return h, err
+	}
+	h.Pool = decodePool(h.ID, poolJSON)
+	_ = json.Unmarshal([]byte(tiersJSON), &h.Tiers)
+	h.Policy = json.RawMessage(policyJSON)
+	_ = json.Unmarshal([]byte(capsJSON), &h.Caps)
+	return h, nil
+}
+
 func (s *Store) ListHosts(ctx context.Context) ([]events.Host, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,url,backend,capacity,pool,last_seen,tiers,tls_fingerprint,policy,caps FROM hosts ORDER BY id`)
+	rows, err := s.db.QueryContext(ctx, hostSelect+` ORDER BY hosts.id`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []events.Host
+	out := []events.Host{}
 	for rows.Next() {
-		var h events.Host
-		var poolJSON, tiersJSON, policyJSON, capsJSON string
-		if err := rows.Scan(&h.ID, &h.URL, &h.Backend, &h.Capacity, &poolJSON, &h.LastSeen, &tiersJSON, &h.TLSFingerprint, &policyJSON, &capsJSON); err != nil {
+		h, err := scanHost(rows)
+		if err != nil {
 			return nil, err
 		}
-		h.Pool = decodePool(h.ID, poolJSON)
-		_ = json.Unmarshal([]byte(tiersJSON), &h.Tiers)
-		h.Policy = json.RawMessage(policyJSON)
-		_ = json.Unmarshal([]byte(capsJSON), &h.Caps)
 		out = append(out, h)
 	}
 	return out, rows.Err()
 }
 
 func (s *Store) GetHost(ctx context.Context, id string) (*events.Host, error) {
-	var h events.Host
-	var poolJSON, tiersJSON, policyJSON, capsJSON string
-	err := s.db.QueryRowContext(ctx, `SELECT id,url,backend,capacity,pool,last_seen,tiers,tls_fingerprint,policy,caps FROM hosts WHERE id=?`, id).
-		Scan(&h.ID, &h.URL, &h.Backend, &h.Capacity, &poolJSON, &h.LastSeen, &tiersJSON, &h.TLSFingerprint, &policyJSON, &capsJSON)
+	h, err := scanHost(s.db.QueryRowContext(ctx, hostSelect+` WHERE hosts.id=?`, id))
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	h.Pool = decodePool(h.ID, poolJSON)
-	_ = json.Unmarshal([]byte(tiersJSON), &h.Tiers)
-	h.Policy = json.RawMessage(policyJSON)
-	_ = json.Unmarshal([]byte(capsJSON), &h.Caps)
 	return &h, nil
 }
 
@@ -647,7 +695,7 @@ func (s *Store) ListEventsForSandbox(ctx context.Context, sandboxID, after strin
 		limit = 500
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id,ts,host_id,sandbox_id,pi_session,tool_call_id,type,data FROM events
+		SELECT id,ts,host_id,sandbox_id,pi_session,tool_call_id,type,data FROM events_ok
 		WHERE sandbox_id=? AND id>? ORDER BY id ASC LIMIT ?`, sandboxID, after, limit)
 	if err != nil {
 		return nil, err
@@ -660,7 +708,7 @@ func (s *Store) ListEgressEvents(ctx context.Context, limit int, piSession, sand
 	if limit <= 0 {
 		limit = 500
 	}
-	q := `SELECT id,ts,host_id,sandbox_id,pi_session,tool_call_id,type,data FROM events
+	q := `SELECT id,ts,host_id,sandbox_id,pi_session,tool_call_id,type,data FROM events_ok
 		WHERE type IN ('egress.allow','egress.deny')`
 	args := []any{}
 	if piSession != "" {
@@ -682,7 +730,7 @@ func (s *Store) ListEgressEvents(ctx context.Context, limit int, piSession, sand
 }
 
 func scanEvents(rows *sql.Rows) ([]events.Event, error) {
-	var out []events.Event
+	out := []events.Event{}
 	for rows.Next() {
 		var e events.Event
 		var data string

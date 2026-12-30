@@ -59,7 +59,7 @@ export const RUNTIMES: { value: "remote" | "vm" | "native"; label: string; descr
   {
     value: "vm",
     label: "Docker container",
-    description: "A podman container on a Docker host or the dev machine. Image and Dockerfile templates.",
+    description: "A container on a Docker host or the dev machine, or a pod on a Kubernetes cluster. Image and Dockerfile templates.",
   },
   {
     value: "native",
@@ -73,10 +73,22 @@ export function runtimeLabel(isolation?: string | null): string {
   return RUNTIMES.find((r) => r.value === isolation)?.label ?? isolation ?? "—";
 }
 
+export function runtimeLabelFor(isolation?: string | null, backend?: string): string {
+  return backend === "kubernetes" && isolation === "vm" ? "Kubernetes pod" : runtimeLabel(isolation);
+}
+
+export type Backend = "podman" | "firecracker" | "kubernetes";
+
+export type CreateSandboxResp = {
+  id: string;
+  backend: Backend;
+  workspace_mode?: "mount" | "upload";
+};
+
 export type SandboxInfo = {
   id: string;
   host_id: string;
-  backend: "podman" | "firecracker";
+  backend: Backend;
   template: string;
   state: SandboxState;
   workspace_path: string;
@@ -151,6 +163,7 @@ export type SandboxState = "creating" | "ready" | "busy" | "paused" | "stopped" 
 export type HostCaps = { // v4c
   os: string; arch: string; cpus: number; mem_mib: number;
   kvm: boolean; firecracker: boolean; podman: boolean; process_sandbox: boolean; bpftrace: boolean;
+  kubernetes: boolean;
   hugepages_mib: number; supported: string[];
 };
 export type SnapshotInfo = {
@@ -184,7 +197,7 @@ export type PreviewInfo = {
 export type Host = {
   id: string;
   url: string;
-  backend: "podman" | "firecracker";
+  backend: Backend;
   capacity: number;
   pool: Record<string, { warm: number; target: number }>;
   last_seen: string;
@@ -192,7 +205,20 @@ export type Host = {
   policy?: HostPolicy; // v2
   caps?: HostCaps; // v4c
   committed?: HostCommitted; // v5
+  connection?: "direct" | "tunnel";
+  connected?: boolean;
+  joined?: boolean;
 };
+
+/** `GET /api/hosts/join-tokens` row. */
+export type JoinToken = {
+  host_id: string;
+  expires_at: string;
+  tiers?: string[];
+};
+
+/** `POST /api/hosts/join-tokens` reply — the only time `join_token` is returned. */
+export type JoinTokenCreated = JoinToken & { join_token: string };
 
 export type PolicyRule = { rule: string; severity: Severity; description: string };
 export type HostPolicy = {

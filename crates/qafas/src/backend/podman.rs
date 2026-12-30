@@ -36,7 +36,7 @@ pub struct Podman {
     /// route onto the sandbox network (rootful podman on Linux). `None`: dial
     /// the published loopback port, which gvproxy makes work on macOS.
     relay: std::sync::Mutex<Option<SocketAddr>>,
-    /// Container name → current address on the sandbox network, for `Relay`.
+    /// Container name → current address on the sandbox network.
     table: super::RelayTable,
     /// Held across a libpod create under rootless `keep-id` (`create`).
     creating: tokio::sync::Mutex<()>,
@@ -443,27 +443,8 @@ impl Podman {
 
     /// The sandbox's environment, the same on both runtimes.
     fn sandbox_env(&self, spec: &Spec, agent_token: &str) -> Value {
-        // By address, not by name: the sandbox network has no resolver (D7).
         let proxy = format!("http://{}:{}", self.proxy_ip.lock().unwrap(), proto::EGRESS_PROXY_PORT);
-        json!({
-            "HTTP_PROXY": proxy, "HTTPS_PROXY": proxy,
-            "http_proxy": proxy, "https_proxy": proxy,
-            "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost",
-            "SBX_ID": spec.id,
-            "SBX_HOST_HOME": std::env::var("HOME").unwrap_or_default(),
-            "SBX_HOST_ID": self.cfg.host_id,
-            "SBX_CHROME_NO_SANDBOX": "1",
-            "HOME": "/home/agent",
-            // The in-guest rule set needs to know which directory is the
-            // workspace; without it every path looks like an escape.
-            "SBX_WORKSPACE": spec.workspace_path,
-            "SBX_MAX_UPLOAD_MB": self.cfg.max_upload_mb.to_string(),
-            // The published port is on the host's loopback, so reachability
-            // is not the boundary here: this secret is (protocol §2). It
-            // lives in the container environment, so it survives stop/start,
-            // and it is in `PROTECTED_ENV`, so no exec can read or set it.
-            "SBX_AGENT_TOKEN": agent_token,
-        })
+        super::sandbox_env(&self.cfg, spec, &proxy, agent_token)
     }
 
     fn spec(&self, spec: &Spec, host_port: u16, agent_token: &str) -> Value {
@@ -737,6 +718,10 @@ impl Backend for Podman {
         }
     }
 
+    fn peer_ip(&self, sb: &Sandbox) -> Option<IpAddr> {
+        self.table.lock().unwrap().get(&format!("sbx-{}", sb.id)).copied().or(sb.peer_ip)
+    }
+
     fn create(&self, spec: Spec) -> BoxFut<'_, anyhow::Result<Sandbox>> {
         Box::pin(async move {
             let started = Instant::now();
@@ -774,17 +759,18 @@ impl Backend for Podman {
                 let peer_ip: Option<IpAddr> =
                     info["NetworkSettings"]["Networks"][NETWORK]["IPAddress"].as_str().and_then(|s| s.parse().ok());
 
+                if let Some(ip) = peer_ip {
+                    self.table.lock().unwrap().insert(name.clone(), ip);
+                }
+
                 let relay = *self.relay.lock().unwrap();
                 let connector = match (relay, peer_ip) {
-                    (Some(via), Some(ip)) => {
-                        self.table.lock().unwrap().insert(name.clone(), ip);
-                        Connector::Relay {
-                            via,
-                            name: name.clone(),
-                            port: proto::GUEST_AGENT_PORT,
-                            table: self.table.clone(),
-                        }
-                    }
+                    (Some(via), Some(_)) => Connector::Relay {
+                        via,
+                        name: name.clone(),
+                        port: proto::GUEST_AGENT_PORT,
+                        table: self.table.clone(),
+                    },
                     _ => {
                         let port = port.ok_or_else(|| anyhow::anyhow!("no published port for {name}, and no relay"))?;
                         Connector::Tcp(SocketAddr::from(([127, 0, 0, 1], port)))
@@ -893,18 +879,19 @@ impl Backend for Podman {
             // holds still points here. Say so loudly if podman ever disagrees:
             // silently serving a different port would look like a hung sandbox.
             let info = self.json("GET", &format!("{api}/containers/{name}/json"), None).await?;
+            // Each start gives a new address on the sandbox network.
+            let ip: Option<IpAddr> =
+                info["NetworkSettings"]["Networks"][NETWORK]["IPAddress"].as_str().and_then(|s| s.parse().ok());
+            if let Some(ip) = ip {
+                self.table.lock().unwrap().insert(name.clone(), ip);
+            }
             match &connector {
                 Connector::Tcp(a) => match Self::published_port(&info) {
                     Some(p) if p == a.port() => {}
                     other => anyhow::bail!("{name} came back on port {other:?}, not {}", a.port()),
                 },
-                // The address on the sandbox network is handed out per start: refresh it.
-                Connector::Relay { name: n, .. } => {
-                    let ip = info["NetworkSettings"]["Networks"][NETWORK]["IPAddress"]
-                        .as_str()
-                        .and_then(|s| s.parse().ok())
-                        .ok_or_else(|| anyhow::anyhow!("{name} came back with no address on {NETWORK}"))?;
-                    self.table.lock().unwrap().insert(n.clone(), ip);
+                Connector::Relay { .. } if ip.is_none() => {
+                    anyhow::bail!("{name} came back with no address on {NETWORK}")
                 }
                 _ => {}
             }
@@ -1138,7 +1125,7 @@ impl Podman {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The proxy's address has to be the same one after every daemon restart,
@@ -1169,6 +1156,10 @@ mod tests {
             table: Default::default(),
             creating: Default::default(),
         }
+    }
+
+    pub(crate) fn podman_at(sock: String, relay: Option<SocketAddr>) -> Podman {
+        Podman { sock, relay: std::sync::Mutex::new(relay), ..podman() }
     }
 
     fn docker() -> Podman {
@@ -1292,6 +1283,11 @@ mod tests {
     fn the_container_spec_carries_the_agent_token() {
         let s = podman().spec(&spec_for(), 41000, "s3cret");
         assert_eq!(s["env"]["SBX_AGENT_TOKEN"], "s3cret");
+        for (name, want) in [("SBX_NO_SECCOMP", "0"), ("SBX_SCRATCH", ""), ("SBX_BOOT_FD", ""), ("TMPDIR", "/tmp")] {
+            assert_eq!(s["env"][name], want, "never the image's");
+            let docker = docker().spec(&spec_for(), 41000, "t");
+            assert!(docker["Env"].as_array().unwrap().contains(&json!(format!("{name}={want}"))), "{name}");
+        }
         // And nothing inside can read it back: it is a protected name, so an
         // exec can neither see it in its own environment nor override it.
         assert!(!agent_core::spawn::env_allowed("SBX_AGENT_TOKEN"));
@@ -1412,11 +1408,11 @@ mod tests {
         assert!(with_runtime("", true).spec(&bare, 41000, "t")["HostConfig"].get("Runtime").is_none());
     }
 
-    type Seen = Arc<std::sync::Mutex<Vec<(String, String, Value)>>>;
+    pub(crate) type Seen = Arc<std::sync::Mutex<Vec<(String, String, Value)>>>;
 
     /// A fake engine socket: `reply(method, path)` answers, every request is recorded with its JSON
     /// body. `podman_api` makes `/_ping` carry the header `detect` tells podman from Docker by.
-    async fn fake_engine(
+    pub(crate) async fn fake_engine(
         podman_api: bool,
         reply: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static,
     ) -> (String, Seen) {

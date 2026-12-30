@@ -6,8 +6,7 @@
 //! by the next daemon start. With the
 //! table, start re-adopts them and the sweep only reaps what has no owner.
 //!
-//! Never the agent token: a record is a plain file under the state dir, and the
-//! only tier that mints one (podman) is not re-adopted anyway.
+//! Never store the agent token here, because a record is a plain file.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -100,7 +99,7 @@ impl From<&Live> for LiveRecord {
             max_age_secs: l.max_age_secs,
             ttl_secs: l.ttl_secs,
             last_activity_ms: l.last_activity.load(std::sync::atomic::Ordering::Relaxed),
-            peer_ip: l.sb.peer_ip,
+            peer_ip: l.backend.peer_ip(&l.sb),
             // A property of *why* the daemon stopped it, which a `Live` does not
             // know: `shutdown` sets it on the record it writes, nobody else.
             resume_on_start: false,
@@ -183,29 +182,29 @@ pub fn archive_dir(cfg: &Config, id: &str) -> PathBuf {
 
 /// Which records the next start can take back, and which are only litter.
 ///
-/// A record is adoptable when it is a microVM that is *meant* to have no
-/// process (`stopped`, `archived`) and the files a restore needs are still
-/// there. Everything else — a `ready` record (its VM died with the daemon), a
-/// container, a record whose jail was swept by hand — is dropped: the caller
-/// forgets it and reports it destroyed.
+/// Adopts stopped or archived microVMs and pods with files, and non-ephemeral pods after a crash.
 ///
-/// `exists` is a parameter so the whole decision is testable off a real host.
 pub fn plan(
     cfg: &Config,
     records: Vec<LiveRecord>,
     exists: impl Fn(&Path) -> bool,
+    has_claim: impl Fn(&str) -> bool,
 ) -> (Vec<LiveRecord>, Vec<LiveRecord>) {
     let (mut adopt, mut gone) = (Vec::new(), Vec::new());
     for r in records {
-        let keep = r.backend == "firecracker"
-            && match r.state {
-                SandboxState::Stopped => {
-                    let root = jail_root(cfg, &r.id);
-                    exists(&root.join("snap/vmstate")) && exists(&root.join("rootfs.ext4"))
-                }
-                SandboxState::Archived => exists(&archive_dir(cfg, &r.id).join("vmstate")),
-                _ => false,
-            };
+        let keep = match (r.backend.as_str(), r.state) {
+            ("firecracker", SandboxState::Stopped) => {
+                let root = jail_root(cfg, &r.id);
+                exists(&root.join("snap/vmstate")) && exists(&root.join("rootfs.ext4"))
+            }
+            ("firecracker", SandboxState::Archived) => exists(&archive_dir(cfg, &r.id).join("vmstate")),
+            ("kubernetes", SandboxState::Stopped) => has_claim(&r.id),
+            // `adopt` makes a crashed pod `stopped`.
+            ("kubernetes", SandboxState::Ready | SandboxState::Busy) => {
+                r.auto_delete_secs != Some(0) && has_claim(&r.id)
+            }
+            _ => false,
+        };
         if keep {
             adopt.push(r);
         } else {
@@ -301,16 +300,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&c.state_dir);
     }
 
-    /// §3 of the lifecycle doc: only a microVM that is meant to have no process
-    /// and still has its files comes back.
+    /// Only a microVM or pod with its files, meant to have no process, comes back.
     #[test]
-    fn only_stopped_and_archived_microvms_with_their_files_are_adopted() {
+    fn only_stopped_and_archived_sandboxes_with_their_files_are_adopted() {
         let c = cfg("plan");
         let stopped = rec("sbx_stop", "firecracker", SandboxState::Stopped);
         let no_vmstate = rec("sbx_nofiles", "firecracker", SandboxState::Stopped);
         let archived = rec("sbx_arch", "firecracker", SandboxState::Archived);
         let ready = rec("sbx_ready", "firecracker", SandboxState::Ready);
         let container = rec("sbx_pod", "podman", SandboxState::Stopped);
+        let pod = rec("sbx_k8s", "kubernetes", SandboxState::Stopped);
+        let no_claim = rec("sbx_k8s_noclaim", "kubernetes", SandboxState::Stopped);
+        let pod_ran = rec("sbx_k8s_ready", "kubernetes", SandboxState::Ready);
+        let ephemeral =
+            LiveRecord { auto_delete_secs: Some(0), ..rec("sbx_k8s_eph", "kubernetes", SandboxState::Busy) };
 
         let have = [
             jail_root(&c, "sbx_stop").join("snap/vmstate"),
@@ -323,10 +326,12 @@ mod tests {
         ];
         let exists = |p: &Path| have.iter().any(|h| h == p);
 
-        let (adopt, gone) = plan(&c, vec![stopped, no_vmstate, archived, ready, container], exists);
+        let has_claim = |id: &str| id != "sbx_k8s_noclaim";
+        let records = vec![stopped, no_vmstate, archived, ready, container, pod, no_claim, pod_ran, ephemeral];
+        let (adopt, gone) = plan(&c, records, exists, has_claim);
         let ids = |v: &[LiveRecord]| v.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
-        assert_eq!(ids(&adopt), ["sbx_stop", "sbx_arch"], "adopted");
-        assert_eq!(ids(&gone), ["sbx_nofiles", "sbx_ready", "sbx_pod"], "dropped");
+        assert_eq!(ids(&adopt), ["sbx_stop", "sbx_arch", "sbx_k8s", "sbx_k8s_ready"], "adopted");
+        assert_eq!(ids(&gone), ["sbx_nofiles", "sbx_ready", "sbx_pod", "sbx_k8s_noclaim", "sbx_k8s_eph"], "dropped");
     }
 
     #[test]

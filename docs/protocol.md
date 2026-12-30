@@ -2,7 +2,7 @@
 
 This is the contract between the pieces of Qafas Sandbox: the event format, the guest-agent API, the `qafas` daemon API, the control plane API, and the tokens, egress policy and headers they share. It is a reference. Use the contents list to find an endpoint, a field, an event type or a rule.
 
-Data path: `pi extension → qafas → guest-agent`. The Go control plane is never on the data path; it registers hosts, mints scoped tokens, ingests events, serves the UI.
+Data path: `pi extension → qafas → guest-agent`. The Go control plane is not on the data path; it registers hosts, mints scoped tokens, ingests events, serves the UI. v5.5: the one exception is a host that connects by tunnel, such as a Kubernetes cluster: the control plane relays its clients' requests (§4c, D36).
 
 ## Versions and changes
 
@@ -10,7 +10,9 @@ Data path: `pi extension → qafas → guest-agent`. The Go control plane is nev
 - **v2 additions** (marked v2) were frozen 2026-09-08 for phase 2.
 - **v5 additions** (sizes, limits, usage; marked v5, §3a "v5 sizes and limits") were frozen 2026-09-15.
 - **v5.4 additions** (marked v5.4): `routes` in the egress policy file (§6: credential injection and per-request rules, D34), the `via`/`duration_ms`/`route`/`method`/`path`/`injected` fields on `egress.*` events, `egress_allow` honoured on every tier (the proxy container asks `GET /internal/egress/peer`), the IPv4-inside-IPv6 address rule (§6), `POST /ca` on the guest agent, `entropy` on `POST /restored`, and the `503` a `remote` guest's `/healthz` answers until its kernel feed is live (§2, §3a). All additive.
-- A tag such as v2, v4c, v5.1, v5.3 or v5.4 marks the version that added a row, field or rule. The v3 material is §3a, §4a and §4b.
+- **v5.5 additions** (marked v5.5: Kubernetes, and hosts that join by tunnel, D35 and D36): the `kubernetes` backend of the `vm` tier (§3b); `host_id` on create, `workspace_mode` on the reply, `HostCaps.kubernetes`, `Host.connection`/`connected`/`joined` and the `tunnel://` host URL; join tokens, per-host credentials, the tunnel and the relay (§4c); `GET /sandboxes/{id}/events/ws`; `version` on the control plane's `/healthz`; stop/start and templates on Kubernetes (§3b). Sandbox previews move to a listener of their own (`SBX_PREVIEW_LISTEN`, default `:7801`; §3a Preview, D37). The wire changes are additive. Changes in behaviour that apply to every host: the egress proxy resolves only listed names (§6), event `data` must be a JSON object (§1), empty lists such as `GET /api/hosts` are `[]`, not `null`, preview URLs point at the preview listener, and on the podman, Docker and Kubernetes backends an image's `ENV` no longer changes how the guest agent runs (§2).
+- A client older than v5.5 does not read `workspace_mode`, so on a Kubernetes sandbox it sends no files and the sandbox sees an empty directory. Upgrade SDKs, the CLI and the pi extension before you use a Kubernetes host.
+- A tag such as v2, v4c, v5.1, v5.3, v5.4 or v5.5 marks the version that added a row, field or rule. The v3 material is §3a, §4a and §4b.
 - v1 bodies stay valid: every v2–v5 field has a default.
 
 Source of truth is `crates/proto/src/lib.rs`. `sdk/ts/src/types.ts` and `controlplane/internal/events/types.go` mirror it field-for-field.
@@ -34,10 +36,12 @@ To change the contract, change this file first, then all three files, in the sam
   - [Workspace is optional on every tier](#workspace-is-optional-on-every-tier)
   - [Sessions](#sessions-persistent-shells-guest-agent-reached-through-sandboxesidagent)
   - [Preview](#preview-signed-access-to-a-port-inside-the-sandbox)
+- [3b. v5.5: the Kubernetes backend and the tunnel worker](#3b-v55-the-kubernetes-backend-and-the-tunnel-worker)
 - [4. Control plane HTTP API](#4-control-plane-http-api)
   - [4a. v3 routes (admin)](#4a-v3-routes-admin)
   - [4b. API keys (v3, control plane only)](#4b-api-keys-v3-control-plane-only)
   - [Host transport (v2)](#host-transport-v2)
+  - [4c. v5.5: hosts that join by tunnel](#4c-v55-hosts-that-join-by-tunnel)
 - [5. Tokens](#5-tokens)
 - [6. Egress policy file](#6-egress-policy-file-policyegressjson)
 - [7. Correlation headers](#7-correlation-headers)
@@ -89,6 +93,8 @@ Envelope rules:
 - `id` is a ULID (sortable). `ts` RFC 3339 UTC with milliseconds.
 - `data` is free JSON per type in the POC (no per-type structs).
 - `pi_session` and `tool_call_id` come from request headers `X-Pi-Session` and `X-Tool-Call-Id`; qafas copies them onto every event it emits for that request. Empty string when absent.
+- v5.5: `data` is a JSON object. `POST /sandboxes/{id}/events` answers `400` for anything else. qafas drops a guest event whose `data` is not an object, or that is larger than 64 KiB; an oversized `security.alert` is kept, cut down to `rule`, `severity`, `msg` and `evidence.dropped_bytes`. The control plane's rules for ingest are in §4c.
+- v5.5: `sandbox.destroyed` has the reason `host_removed` when a worker destroys its sandboxes because the control plane removed it (§4c). When a sandbox dies under the daemon (reason `died`), v5.5 adds `detail` where the backend knows it: on Kubernetes, the pod's or container's termination reason, such as `Evicted` or `OOMKilled`. A Kubernetes sandbox that keeps its files after its pod dies gets `sandbox.stopped` with the same `reason` and `detail`, not `sandbox.destroyed` (§3b).
 
 ### 1.1 Detection rules (`security.alert.rule`)
 
@@ -138,9 +144,10 @@ The control plane exposes every session as an OTLP trace: `GET /api/sessions/{id
 
 ## 2. guest-agent HTTP API
 
-- **Transport.** Listens on vsock port `7777` when `/dev/vsock` exists (a Firecracker microVM; v4: the TCP listener is then never bound, so nothing inside the guest can reach the root-owned agent), otherwise on TCP `0.0.0.0:7777` (podman, where the agent already runs as uid 1000).
-- **Reachability.** Only through qafas (podman: published loopback port; firecracker: vsock UDS inside the jailer chroot).
-- **Agent token (v4).** On podman the published loopback port additionally requires `X-Sbx-Agent-Token`, a per-sandbox secret only qafas knows. It is handed to the container as `SBX_AGENT_TOKEN`, demanded on every route but `/healthz`, and stripped again before a request is proxied into a dev server. Where reachability is the boundary (vsock, the native tier's `0700` unix socket) there is no token and no header.
+- **Transport.** Listens on vsock port `7777` when `/dev/vsock` exists (a Firecracker microVM; v4: the TCP listener is then never bound, so nothing inside the guest can reach the root-owned agent), otherwise on TCP `0.0.0.0:7777` (podman and, v5.5, Kubernetes, where the agent already runs as uid 1000).
+- **Reachability.** Only through qafas (podman: published loopback port; firecracker: vsock UDS inside the jailer chroot; v5.5, Kubernetes: the pod's port 7777, which NetworkPolicy opens to the worker pod only).
+- **Agent token (v4).** On podman the published loopback port additionally requires `X-Sbx-Agent-Token`, a per-sandbox secret only qafas knows. It is handed to the container as `SBX_AGENT_TOKEN`, demanded on every route but `/healthz`, and stripped again before a request is proxied into a dev server. v5.5: Kubernetes pods require it too (§5 says how it is made).
+- **Agent environment (v5.5).** On the podman, Docker and Kubernetes backends the daemon sets `SBX_NO_SECCOMP=0`, `TMPDIR=/tmp`, `SBX_SCRATCH`, `SBX_BOOT_FD` and `SBX_CA_SPKI` itself (the last three empty), so an image's `ENV` cannot set what the guest agent reads. Where reachability is the boundary (vsock, the native tier's `0700` unix socket) there is no token and no header.
 - **Upload cap.** `/fs/write` and `/fs/tar` bodies are capped at `SBX_MAX_UPLOAD_MB` (default 512), which qafas also enforces before forwarding (`413`).
 - **Streaming (v4).** Both are streamed: the tar is extracted as it arrives and a file is written as it arrives, so guest memory use is constant whatever the size. A rejected tar member aborts the request with `400` and leaves the members already written (as before).
 
@@ -208,6 +215,7 @@ Listens on `SBX_LISTEN` (default `127.0.0.1:7700`). Every request needs `Authori
 | `DELETE /sandboxes/{id}` | — | `204` |
 | `ANY /sandboxes/{id}/agent/{*rest}` | forwarded verbatim (HTTP and WebSocket upgrade) | guest-agent's response |
 | `GET /events/ws` | WebSocket | one Event per text frame, live |
+| v5.5 `GET /sandboxes/{id}/events/ws` | WebSocket; admin token or that sandbox's token (another sandbox's token: `403`) | the events of one sandbox, one per text frame, live |
 | `GET /pool` | — | `200 {"<template>\|<host_path>": {"warm":2,"target":2}}` |
 | `GET /healthz` | — | `200 {"ok":true,"backend":"podman","host_id":"mac-local","tls_fingerprint":"<hex>"}` |
 | `POST /sandboxes/{id}/events` | `{"type":"browser.navigate","data":{"url":"…"}}` (`ClientEvent`, from the pi extension; scoped token ok) | `204` |
@@ -245,8 +253,15 @@ A `native` sandbox's `endpoint` is served in-process by qafas with the identical
 
 - Every request may carry `X-Sbx-Client` (`pi/0.83`, `sdk-ts/0.1`); qafas logs it and never trusts it.
 - v4: a scoped (per-sandbox) token sees only its own sandbox on `GET /sandboxes` and `/events/ws`. `/pool`, `/policy` and `/snapshots` need the admin token. `?token=` is honoured only on WebSocket upgrades.
-- v2: qafas also serves `GET /metrics` (Prometheus text). v4: it is unauthenticated only when the daemon's listener is bound to loopback; otherwise bearer `SBX_TOKEN` is required whoever the peer is, because a port forwarder in front of a worker rewrites the peer address.
+- v2: qafas also serves `GET /metrics` (Prometheus text). v4: it is unauthenticated only when the daemon's listener is bound to loopback; otherwise bearer `SBX_TOKEN` is required whoever the peer is, because a port forwarder in front of a worker rewrites the peer address. v5.5: with `SBX_TUNNEL` on, the token is always required, because the tunnel carries remote requests to a loopback listener.
 - v2: `GET /sandboxes/{id}/processes` returns the live process tree `[{pid,ppid,uid,argv,started_at,rss_kb}]`.
+
+### v5.5 create and reply fields
+
+- Request: `host_id` places the sandbox on that host. Only the control plane reads it (§4, Placement); a worker ignores it.
+- Reply: `workspace_mode` is `"mount"` or `"upload"`. `mount`: the sandbox sees the host's directory. `upload`: the sandbox has its own filesystem, and the client sends the working directory as a tar (`PUT /fs/tar`) after create. Nothing is copied back unless the client downloads it.
+- A reply without `workspace_mode` comes from an older worker. The client then uses the old rule: `upload` when `isolation` is `remote`, else `mount`.
+- `backend` (`SandboxInfo`, the create reply, `HostRegister`, `/healthz`) has the new value `kubernetes`. The tier is still `vm`, and so is `SnapshotInfo.runtime`.
 
 ### v5 create and reply fields
 
@@ -309,6 +324,7 @@ Other rules:
 - `pause`/`resume`/`archive` stay remote-only; `native`/`vm` answer `409 {"error":"pause needs the remote tier"}` (the verb named).
 - `DELETE` works from every state.
 - The scoped token survives stop/start; the `endpoint` is unchanged.
+- v5.5: a Kubernetes host has `stop` and `start` only with a storage class (§3b, Disks). `stop` deletes the pod and keeps the volume claim; `start` makes a new pod on it. Processes, `/tmp` and `/dev/shm` are gone; the workspace and `/home/agent` remain. Without a storage class, `stop` and `start` answer `409 {"error":"stop needs a storage class on this cluster: set SBX_K8S_STORAGE_CLASS"}` (the verb named), and `auto_stop_secs` resolves to `0` there, whatever the request says, so the idle TTL (`ttl_secs`) ends an idle sandbox.
 
 #### Transparent start (v4, D23)
 
@@ -324,6 +340,7 @@ Any proxied sandbox request (`/exec`, `/exec/ws`, `/fs/*`, `/agent/*`, `/proxy/*
 - An orderly shutdown (SIGTERM, which is how systemd stops the daemon on a restart or a host reboot) leaves stopped and archived `remote` sandboxes in place and **parks** every running one. A parked sandbox is stopped (memory snapshot into its jail, event `sandbox.stopped {"reason":"daemon_shutdown"}`) and marked to resume. At the next start it is restored and reported `ready` again (event `sandbox.started {"reason":"daemon_restart"}`). A park or resume that fails leaves it `stopped`, where transparent start applies.
 - The park budget is 45 s for all sandboxes together.
 - Only a crash (SIGKILL, power loss) loses running sandboxes; `vm`/`native` sandboxes are destroyed on any restart.
+- v5.5: a Kubernetes `vm` sandbox with a volume claim follows the `remote` rules instead (§3b, Lifetime).
 
 #### Timers
 
@@ -340,7 +357,7 @@ Evaluated every 5 s by qafas (all optional on `POST /sandboxes`, seconds; v4: ev
 
 #### Events and create fields
 
-Events: `sandbox.stopped|started|paused|resumed|archived` with `{"reason": "api"|"use"|"auto_stop"|"auto_archive"|"auto_delete"|"max_age"}`. `sandbox.destroyed` already carries `reason`. `SandboxInfo` gains `name`, `labels`, `state_changed_at` and the four timers.
+Events: `sandbox.stopped|started|paused|resumed|archived` with `{"reason": "api"|"use"|"auto_stop"|"auto_archive"|"auto_delete"|"max_age"}`. A daemon restart adds `daemon_shutdown` and `daemon_restart` (above); v5.5 adds the stop reason `died`, with `detail` (§3b). `sandbox.destroyed` already carries `reason`. `SandboxInfo` gains `name`, `labels`, `state_changed_at` and the four timers.
 
 `POST /sandboxes` also accepts `name` (unique among the host's live sandboxes, else `409`; the id when absent), `labels`, and `env` (added to every exec; `PROTECTED_ENV` names dropped).
 
@@ -373,6 +390,7 @@ Notes on the table:
 - podman (`vm`): image → `podman pull` + tag; dockerfile → `podman build`; sandbox_id → `podman commit`. All `kind: image`.
 - firecracker (`remote`): image/dockerfile → a rootfs ext4 built with the host's podman (what `images/build-rootfs.sh` does), `kind: image`. sandbox_id → pause + full snapshot of that VM (`kind: vm`).
 - native: `501`.
+- v5.5, Kubernetes (`vm`): image → used as it is, the nodes pull it; dockerfile → a BuildKit Job pushes it to a registry; sandbox_id → `409` (Kubernetes has no commit). All `kind: image`, `memory_snapshot: false`, `bytes: 0` (§3b, Templates).
 
 Creating from a `vm` snapshot is a restore: the guest gets `POST /restored {id, ip, gw, proxy, now}` and re-plants canaries, reconfigures eth0, sets the clock and hostname; randomness is renewed. v5.4: `POST /restored` also takes `entropy`, base64 of 32 bytes the daemon draws for that restore only; the guest writes them to `/dev/urandom` and issues `RNDRESEEDCRNG` before it re-plants canaries (a missing field means the old behaviour). The guest kernel's VMGenID driver, where the guest kernel has one, reseeds the kernel pool on restore but never user space, so every guest-minted ULID (event ids, session ids, canary tokens) takes its random part from `getrandom(2)` on each call and keeps nothing in user memory. Restoring one snapshot many times is what makes this sub-100 ms. The sandbox id, canary tokens and network identity are the per-restore state and are all replaced.
 
@@ -409,6 +427,7 @@ Per template the pool target is `max(warm, recent)`.
 - `recent` is 1 while the template was acquired within `SBX_POOL_RECENT_SECS` (default 3600), and 0 otherwise.
 - At most `SBX_POOL_RECENT_MAX`, default 4, templates hold a recency slot; the least recently used loses it.
 - `base` targets `SBX_POOL_SIZE`.
+- v5.5: a running pod cannot change size, so a Kubernetes warm pool serves the default size (`medium`) only. Any other size starts cold.
 - `GET /pool` keys are template names and each entry carries `warm`, `target` and `restore: bool`.
 - `SnapshotInfo.warm_ready` mirrors `warm` from the pool.
 
@@ -477,6 +496,7 @@ Enforcement is set at create and re-applied when a pooled sandbox is handed out,
 | `remote` | an in-guest cgroup v2 leaf the root guest agent creates (`PUT /limits`) and spawns every exec into, plus the overlay tmpfs remounted to `disk_mib` and a host `cpu.max` on the VM's own cgroup (jailer `--cgroup-version 2`) |
 | `native` on Linux | a cgroup v2 leaf under `/sys/fs/cgroup/sbx/<id>` and `bwrap --size` for `/tmp` |
 | `native` on macOS | qafas's watchdog (see below) |
+| v5.5 `vm` on Kubernetes | the pod's `resources` (memory request = limit; CPU limit, request a percentage of it). `pids` is not enforced per pod: the kubelet's `podPidsLimit` applies. Over `disk_mib` on the work volume, the kubelet evicts a pod without a volume claim; a claim's size is the provisioner's to enforce (§3b) |
 
 Notes on the table:
 
@@ -502,6 +522,7 @@ Notes on the table:
 - `vm` runs in the container's own `/home/agent` (no bind mount).
 - `remote` runs in `/home/agent` until a tar is uploaded.
 - A `host_path` is mounted at the identical path only on `native`/`vm`.
+- v5.5: on Kubernetes nothing is mounted. `workspace_mode` is `upload`, and the directory must be under a workspace root (§3b).
 
 ### Sessions (persistent shells; guest-agent, reached through `/sandboxes/{id}/agent/…`)
 
@@ -530,12 +551,131 @@ Correlation and limits:
 | `ANY /preview/{id}/{port}/{*rest}` | no bearer token: `?sbx_preview=<token>` on the first request (sets cookie `sbx_preview_<id>_<port>`) or `X-Sbx-Preview: <token>`; HTTP and WebSocket proxied to the guest's `127.0.0.1:{port}` via guest-agent `ANY /proxy/{port}/{*rest}` |
 
 - Token: `hmac_token` over `preview:<id>:<port>` with the host's token secret; revoked with the sandbox.
-- The control plane's `POST /api/sandboxes/{id}/preview` returns a URL on the control plane (`/preview/{id}/{port}/`) which forwards to the host, so one hostname serves every sandbox.
+- The control plane's `POST /api/sandboxes/{id}/preview` returns a URL on the control plane (`<preview base>/preview/{id}/{port}/`, below) which forwards to the host, so one hostname serves every sandbox.
 - Event: `preview.created {"port"}`.
+
+**v5.5, the preview origin (D37).** A preview serves whatever the sandbox serves, so it must not share the dashboard's origin.
+
+- The control plane serves previews on a second listener: `SBX_PREVIEW_LISTEN` (flag `-preview-listen`, default `:7801`). It serves `ANY /preview/{id}/{port}/{*rest}` and nothing else. It uses the same TLS pair as the main listener.
+- `<preview base>` is `SBX_PREVIEW_URL` (flag `-preview-url`), else the scheme and host of `<public base>` with the preview listener's port. `<public base>` is `SBX_PUBLIC_URL`, else the scheme and host of the request.
+- The main listener serves no preview. It answers `/preview/{id}/{port}/…` with `307` to the same path and query on `<preview base>`.
+- One exception: a request with `Service-Worker: script` there gets a script that unregisters the worker. This removes a service worker that a sandbox page registered on the dashboard's origin under an older version.
+- `SBX_PREVIEW_URL` is `http(s)://host[:port]` only: no path, query, fragment or userinfo.
+- The control plane refuses to start when the two listeners have the same port, or when `SBX_PREVIEW_URL` is the dashboard's origin: the origin of `SBX_PUBLIC_URL`, or the main port on `localhost`, a loopback address or the host of `SBX_LISTEN`.
+- Behind a proxy that terminates TLS, set `SBX_PREVIEW_URL`.
+- It does not forward `Authorization` to the worker.
+- From a preview reply it removes `Clear-Site-Data`, `Strict-Transport-Security`, `Nel`, `Report-To`, `Reporting-Endpoints`, `Service-Worker-Allowed`, `Alt-Svc` and `Accept-CH`. It rewrites `Set-Cookie` from the parsed cookie, without `Domain`, and narrows a `Path` to `/preview/{id}/{port}/`. A cookie it cannot parse is dropped. On an `https` preview base the preview token cookie is `Secure`.
+- The dashboard's **Open** and **Copy URL** append `?sbx_preview=<token>`.
+- Dashboard pages send `Content-Security-Policy: frame-ancestors 'none'`.
+- All previews share one origin.
+
+## 3b. v5.5: the Kubernetes backend and the tunnel worker
+
+With `SBX_K8S_NAMESPACE` set and the `vm` tier configured, the `vm` tier is pods (D35). The worker is itself a pod. It creates sandbox pods over the Kubernetes API, in one namespace only, and runs the egress proxy in its own process. The HTTP API is the one in §3 and §3a.
+
+A sandbox pod:
+
+- is named `sbx-<id>` with `_` turned into `-`, and labelled `qafas.dev/role=sandbox`, `qafas.dev/host=<host_id>` and `qafas.dev/sandbox=<id>`;
+- has no service account token, no service links and no resolver (`dnsPolicy: None`, nameserver `127.0.0.1`);
+- runs as uid and gid 1000, non-root, with seccomp `RuntimeDefault`, all capabilities dropped, no privilege escalation and a read-only root; Pod Security `restricted` admits it;
+- has an init container that copies the guest agent out of the base image into a volume, makes the workspace directories (a file or link left where a directory must be is replaced) and checks the NetworkPolicy. The main container runs that guest agent, so any image with what the agent needs can be the template image;
+- has `/tmp` in memory (`disk_mib`, at most half of `mem_mib`) and `/dev/shm` in memory (a quarter of `mem_mib`, at most 512 MiB), and one disk-backed volume (an `emptyDir`, size limit `disk_mib`) for the workspace roots and `/home/agent`.
+
+What differs from podman:
+
+| Subject | On Kubernetes |
+|---|---|
+| Workspace | uploaded, never mounted. It must be under a workspace root, else `409 {"error":"<path> is not under a workspace root of this cluster (…)"}` |
+| Stop, start | with a storage class only (Disks, below) |
+| Pause, resume, archive | `409` |
+| Templates | from an image or a Dockerfile; never from a sandbox (below) |
+| Warm pool | default size only (§3a) |
+| `pids` | not enforced per pod |
+| Capacity | what the operator declares (`SBX_K8S_CPUS`, `SBX_K8S_MEM_MIB`), not what the node has. It is also the size ceiling |
+| Network | the pod reaches the worker's port 3128 only, by NetworkPolicy. The policy file, `egress_allow` and routes (§6) work as on the other tiers |
+
+Network check:
+
+- At start, the worker runs a probe pod with the sandbox labels. It must reach the worker's port 3128, and must not reach port 3127, a canary that the worker also listens on. If the probe fails, `serve` exits with the reason.
+- Each sandbox pod checks the same in its init container before the main container starts. It tries the proxy first, and the canary must stay blocked between two answers of the proxy, three times in a row. A pod that still reaches the canary fails the create with `NetworkPolicy is not enforced for this pod`. A pod that is stopped and started is checked again.
+- A create fails if the pod's image cannot be pulled, or if no node can take the pod for 30 s.
+
+Disks, with `SBX_K8S_STORAGE_CLASS` set:
+
+- Every sandbox, a warm one too, has a volume claim with the pod's name (`ReadWriteOnce`, size `disk_mib`). It holds the workspace roots and `/home/agent`. The template scan and the network probe have none.
+- The annotation `qafas.dev/pod` on the claim keeps the image and the size, so that `start` can make the pod again. The sandbox keeps its id, token and endpoint.
+- A `base` sandbox starts on the worker's current base image. A sandbox of another image or template starts on the one it was made with.
+- `qafas.dev/pod-mac` is an HMAC of that annotation under the worker's `SBX_TOKEN`. A claim without a valid one is not used: it is refused and kept. That is so for a claim whose annotation was changed, one written under another `SBX_TOKEN`, and one written by a build that did not sign it.
+- The size read back from a claim is held to the host's ceilings.
+- `DELETE` removes the pod and the claim.
+- The size holds only as far as the storage provisioner enforces it.
+
+Without a storage class the same volume is an `emptyDir`, and the kubelet evicts a pod that goes over `disk_mib`.
+
+Lifetime:
+
+- At start, and then every 5 s, the worker lists its pods and claims. It deletes those that no sandbox owns.
+- A sandbox whose pod ended or vanished becomes `stopped` when it has a claim and `auto_delete_secs` is not `0`: its files are kept (`sandbox.stopped {"reason":"died","detail":…}`), and `start` or the next use makes a new pod. Else it is destroyed.
+- Without a storage class, a worker restart destroys its sandboxes.
+- With one, an orderly shutdown parks every running sandbox (its pod is deleted) and the next start brings it back. A stopped sandbox stays stopped. A sandbox with `auto_delete_secs: 0` is destroyed. The park budget is 45 s for all; a sandbox that cannot be parked in it is destroyed, claim included. The worker waits up to 30 s for parked sandboxes at start, then resumes the rest behind the API.
+- After a crash, stopped sandboxes stay stopped. One that was `ready` or `busy`, with a claim and `auto_delete_secs` not `0`, comes back `stopped` (`sandbox.stopped {"reason":"daemon_restart"}`). The rest are destroyed.
+- The records are on the worker's state volume. A worker with a new state volume deletes every claim that has its host id.
+- If the storage class is removed from the settings, existing claims are left in the cluster and nothing deletes them.
+
+Templates:
+
+| Source | What happens |
+|---|---|
+| `image` | the image is used as it is. The nodes pull it, with `SBX_K8S_IMAGE_PULL_SECRET` when set |
+| `dockerfile` | a BuildKit Job builds it and pushes it to a registry |
+| `sandbox_id` | `409`. Through the control plane, the `202` reply carries the host's row in state `error` |
+
+- Before a template goes `active`, the worker runs a pod of it and the security scan. A template that cannot be pulled, admitted or scanned is `error`.
+- An image that declares a writable mount the pod did not ask for (`VOLUME`) fails, and the error names the path.
+- Sandboxes then run the template by the digest that pod resolved (`<repo>@sha256:…`), kept in `security.image_digest`. A moved tag changes nothing. When the node reports no digest in the image's own repository, sandboxes run it by its tag, and the worker logs a warning.
+- An image needs `/bin/bash`, `sh`, `base64`, coreutils, `grep`, `sed` and `find`. It needs no user of its own: the pod runs as uid 1000. The guest agent comes from the base image of the running release.
+- Templates can be warm, at the default size.
+
+A Dockerfile build:
+
+- needs `SBX_K8S_BUILD_NAMESPACE` and `SBX_K8S_BUILD_REGISTRY`, else `409 {"error":"this cluster does not build Dockerfile templates: …"}`;
+- takes a Dockerfile of at most 90 KiB. The build context holds the Dockerfile only, so `COPY` and `ADD` of local files fail;
+- is one Job `qafas-build-<tag>` with rootless BuildKit, at most 2 CPUs, 4 GiB and 25 GiB of ephemeral storage, and 30 minutes. No cache is kept between builds;
+- pushes `<SBX_K8S_BUILD_REGISTRY>/<name>:<16 hex>`; the nodes pull it from `SBX_K8S_BUILD_REGISTRY_PULL`, else from the same registry. A new build has a new tag;
+- reports a failure with the end of the build log in `error`;
+- is cancelled when the template is deleted. Deleting a built template leaves its image in the registry.
+
+### Worker settings (v5.5)
+
+Environment variables, or the same names in `qafas.toml`: `tunnel`, `tunnel_idle` and `join_token` at the top level, the `SBX_K8S_*` values in lower case without the prefix under `[kubernetes]`. An unknown key under `[kubernetes]` is an error.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SBX_K8S_NAMESPACE` | empty | namespace for sandbox pods. Set: the `vm` tier is pods |
+| `SBX_K8S_CPUS`, `SBX_K8S_MEM_MIB` | none, required | capacity this cluster offers |
+| `SBX_K8S_POD_IP` | none, required | the worker pod's address (downward API); sandboxes use it as their proxy |
+| `SBX_K8S_CPU_REQUEST_PERCENT` | 100 | CPU request as a percentage of the CPU limit, 1 to 100. Memory request always equals its limit |
+| `SBX_K8S_WORKSPACE_ROOTS` | `/home,/Users,/workspace` | directories a workspace may be under |
+| `SBX_K8S_IMAGE_PULL_SECRET` | empty | pull secret for sandbox pods |
+| `SBX_K8S_API_URL`, `SBX_K8S_TOKEN_FILE`, `SBX_K8S_CA_FILE` | the in-cluster service account | the Kubernetes API |
+| `SBX_K8S_STORAGE_CLASS` | empty | storage class of the sandboxes' volume claims; empty: no stop/start |
+| `SBX_K8S_BUILD_NAMESPACE`, `SBX_K8S_BUILD_REGISTRY` | empty | namespace of the build Jobs, and the registry and path they push to. Both are needed for Dockerfile templates |
+| `SBX_K8S_BUILD_REGISTRY_PULL` | the push registry | the same registry as the nodes reach it |
+| `SBX_K8S_BUILD_REGISTRY_INSECURE` | off | the push registry is plain HTTP |
+| `SBX_K8S_BUILD_PUSH_SECRET` | empty | a `kubernetes.io/dockerconfigjson` Secret in the build namespace, to push, to pull `FROM` images and the BuildKit image |
+| `SBX_K8S_BUILD_IMAGE` | `moby/buildkit:v0.26.3-rootless` | the BuildKit image |
+| `SBX_VM_RUNTIME` | empty | `runtimeClassName` of sandbox pods |
+| `SBX_TUNNEL` | off | `1`: reach the control plane by tunnel (§4c). With the Kubernetes backend the API then listens on `127.0.0.1` |
+| `SBX_TUNNEL_IDLE` | 4 | idle tunnel streams kept open |
+| `SBX_JOIN_TOKEN` | empty | one-time join token (§4c). Needs `SBX_TUNNEL=1` and `SBX_CP_URL` |
+
+On Kubernetes, `serve` also refuses a `SBX_TOKEN` shorter than 32 characters, and a `SBX_HOST_ID` that cannot be a pod label (at most 63 of `a-z`, `0-9`, `.`, `_`, `-`, with a letter or digit at both ends).
+
+`qafas ready` exits 0 when `http://127.0.0.1:<port>/healthz` answers `200` within 2 s, else 1. It is for a readiness probe in an image without a shell. It uses plain HTTP, so it fails with `SBX_TLS`.
 
 ## 4. Control plane HTTP API
 
-Listens on `SBX_LISTEN` (default `:7800`). Two tokens: `SBX_HOST_TOKEN` for qafas hosts, `SBX_ADMIN_TOKEN` for the UI and pi. The "Auth" column below says which one a route takes.
+Listens on `SBX_LISTEN` (default `:7800`); v5.5: previews are on a second listener, `SBX_PREVIEW_LISTEN` (default `:7801`, §3a Preview). Two tokens: `SBX_HOST_TOKEN` for qafas hosts, `SBX_ADMIN_TOKEN` for the UI and pi. v5.5: a joined host has its own host token (§4c). The "Auth" column below says which one a route takes.
 
 ### Hosts and ingest
 
@@ -545,9 +685,16 @@ Listens on `SBX_LISTEN` (default `:7800`). Two tokens: `SBX_HOST_TOKEN` for qafa
 | `PUT /api/hosts/{id}/heartbeat` | host | `{"pool":{…},"sandboxes":[SandboxInfo]}` → `204` |
 | `POST /api/events` | host | `[Event]` (≤1 s batches) → `204` |
 | `GET /api/hosts` | admin | `[Host]` |
-| `GET /healthz` | — | `200` |
+| `GET /healthz` | — | `200`; v5.5: `{"ok":true,"version":"…"}` |
 
-`Host`: `{id, url, backend, capacity, pool, last_seen, tiers (v2), tls_fingerprint (v2), policy (v2), caps (v4c), committed: {cpus, mem_mib} (v5)}`.
+`Host`: `{id, url, backend, capacity, pool, last_seen, tiers (v2), tls_fingerprint (v2), policy (v2), caps (v4c), committed: {cpus, mem_mib} (v5), connection, connected, joined (v5.5)}`.
+
+v5.5 fields:
+
+- `connection`: `"direct"` or `"tunnel"`. A tunnel host registers the URL `tunnel://<host_id>`.
+- `connected`: a tunnel host has at least one tunnel stream, idle or in use; a direct host has a recent heartbeat.
+- `joined`: the host has its own credentials (§4c).
+- `caps.kubernetes`: the `vm` tier of this host is pods. `caps.cpus` (whole CPUs) and `caps.mem_mib` are then the declared capacity.
 
 ### Sandboxes and events
 
@@ -578,6 +725,12 @@ v4:
 - Forwards with the concrete tier and passes the daemon's status and body through unchanged (no more `502` wrapping).
 - Stores the daemon's resolved timers.
 - `tls_fingerprint` is the host's, taken from the host row, so pi pins what the control plane pinned.
+
+v5.5:
+
+- `host_id` places the sandbox on that host. An id that no host has → `404 {"error":"unknown host \"x\""}`. The other placement rules still apply to that host: if it cannot serve the request (tier, template, capacity, offline), the create fails as it would with no other host.
+- A host that is not `connected` is not a candidate.
+- For a tunnel host, the reply's `endpoint` (and `info.endpoint`) is the relay address `<public base>/hosts/{host_id}/sandboxes/{id}/agent`, and `tls_fingerprint` is `""`. `<public base>` is `SBX_PUBLIC_URL`, else the scheme and host of the request. `GET /api/sandboxes`, `GET /api/sandboxes/{id}`, `GET /api/sessions/{id}` and `POST /api/sandboxes/{id}/start` return the same endpoint.
 
 v5:
 
@@ -638,8 +791,8 @@ Control plane metrics (v4):
 |---|---|
 | `POST /api/sandboxes/{id}/{stop,start,pause,resume,archive}` | the sandbox's host; row state updated from the reply |
 | `POST /api/sandboxes/{id}/exec` | host's `POST /sandboxes/{id}/agent/exec`; details below |
-| `POST /api/sandboxes/{id}/preview` | host; `url` rewritten to `<control plane>/preview/{id}/{port}/` |
-| `ANY /preview/{id}/{port}/{*rest}` | host's `/preview/...` (HTTP + WebSocket) |
+| `POST /api/sandboxes/{id}/preview` | host; `url` rewritten to `<preview base>/preview/{id}/{port}/` (v5.5, §3a Preview) |
+| `ANY /preview/{id}/{port}/{*rest}` | v5.5: on the preview listener: host's `/preview/...` (HTTP + WebSocket); on the main listener: `307` to it |
 | `POST /api/snapshots` | every host serving `vm` or `remote`; `202 [SnapshotInfo]` |
 | `GET /api/snapshots`, `GET /api/snapshots/{name}` | aggregated from hosts, `host_id` set |
 | `DELETE /api/snapshots/{name}` | every host that has it |
@@ -714,6 +867,99 @@ Clients: SDKs and the pi extension read `SBX_API_KEY` first and fall back to `SB
 
 An `https://` host is verified with `SBX_CA_FILE` when set, else against the `tls_fingerprint` it registered with (trust on first use, bounded by `SBX_HOST_TOKEN`). `SBX_TLS_INSECURE=1` skips verification and is logged loudly.
 
+v5.5: none of this applies to a tunnel host. The worker dials the control plane, and it verifies the control plane's certificate (`SBX_CA_FILE` on the worker, else the system roots).
+
+v5.5: the control plane reads at most 32 MiB of a worker reply that it buffers. Streamed proxies (exec, preview, the relay) are not buffered.
+
+### 4c. v5.5: hosts that join by tunnel
+
+A host that the control plane cannot dial connects outwards (D36). It joins once with a one-time token, gets credentials of its own, and keeps a few idle streams open to the control plane.
+
+#### Routes
+
+| Route | Auth | Request → Response |
+|---|---|---|
+| `POST /api/hosts/join-tokens` | admin | `{"host_id","tiers"?}` → `201 {"host_id","join_token":"qjt_<48 hex>","expires_at","tiers"}` |
+| `GET /api/hosts/join-tokens` | admin | `200 [{"host_id","expires_at","tiers"}]`, unused and not expired |
+| `DELETE /api/hosts/join-tokens/{id}` | admin | `204`; removes a pending token only, never a joined host |
+| `POST /api/hosts/join` | none (the join token is the credential) | `{"host_id","join_token"}` → `200 {"host_id","host_token":"qht_<48 hex>","token":"<48 hex>"}` |
+| `DELETE /api/hosts/{id}` | admin | `204`; removes the host and its credentials, closes its tunnel streams, marks its sandboxes destroyed |
+| `GET /api/hosts/{id}/tunnel` | host | upgrade to `qafas-tunnel/1`, below |
+| `ANY /hosts/{id}/sandboxes/{sid}[/{rest}]` | none at the control plane; the worker checks the sandbox token | the relay, below |
+
+Join tokens:
+
+- `host_id` is 1 to 63 of `a-z`, `0-9`, `.`, `_`, `-`, with a letter or digit at both ends, else `400`.
+- `tiers` is what the host may offer, from `native`, `vm` and `remote`; the default is `["vm"]`. Another value → `400`.
+- A host of that id that is already registered or joined → `409`. A new token for an id replaces its pending one.
+- A token lasts `SBX_JOIN_TTL_SECS` (control plane, default 3600) and works once. Only its SHA-256 is stored.
+- A wrong, used or expired token → `401 {"error":"invalid join token"}`.
+
+#### Host auth
+
+- A host bearer is the shared `SBX_HOST_TOKEN` or one joined host's `host_token`.
+- A joined host's token works for its own id only. `register` must name that id in `host_id` and give the URL `tunnel://<id>`; `heartbeat` and `tunnel` must have that id in the path. Else `403`.
+- The shared token is refused (`403`) for an id that has joined.
+- A joined host is offered only the tiers its join token allowed, whatever it registers.
+- The control plane calls a joined host's worker with that host's `token`, and every other worker with `SBX_TOKEN_SECRET`.
+
+#### The worker's side
+
+- `serve` exchanges `SBX_JOIN_TOKEN` at its first start and keeps the result in `<state_dir>/join.json` (mode `0600`). The file then wins over `SBX_HOST_TOKEN` and `SBX_TOKEN`.
+- The file records the SHA-256 of the join token. A different `SBX_JOIN_TOKEN` makes the worker join again.
+- A file that belongs to another `SBX_HOST_ID` stops the start.
+- A `401` or `403` on a joined host means it was removed. The worker logs it and retries every 30 s. After at least three refusals over at least 60 s it destroys its sandboxes (reason `host_removed`) and empties the warm pool. It fills the pool again if the control plane accepts it.
+
+#### Events and heartbeats from hosts
+
+For every host:
+
+- `data` must be a JSON object. Missing or `null` becomes `{}`; anything else → `400`.
+- A request body of `register`, `heartbeat`, `events` or `join` is at most 16 MiB (`413`).
+- An event that names a sandbox of another host is dropped when either host has joined.
+- With the shared token, an event's `host_id` may not be a joined host's (`403`).
+
+For a joined host also:
+
+- `host_id` of every event is replaced with the host's own.
+- An event is dropped unless its `id` is an upper-case ULID, its `ts` ends in `Z`, and both times are within 10 minutes of the control plane's clock. Keep the host's clock synchronised. Events that a worker spooled for longer than that are dropped.
+- Only the first 5000 events of a batch are taken.
+- In the metrics, an unknown event type, alert rule or severity counts as `other`.
+- A heartbeat cannot set `api_key_id`, or a `created_at` in the future.
+
+Dropped events count in `sbxcp_events_dropped_total`. A worker drops a batch that the control plane answers `400`, splits one that it answers `413`, and keeps any other failed batch to send again.
+
+#### The tunnel
+
+```
+worker → cp   GET /api/hosts/{host_id}/tunnel HTTP/1.1
+              Authorization: Bearer <host token>
+              Connection: Upgrade
+              Upgrade: qafas-tunnel/1
+cp → worker   HTTP/1.1 101 Switching Protocols  (+ Connection: Upgrade, Upgrade: qafas-tunnel/1)
+              ... the stream is parked; no bytes either way ...
+cp → worker   "GO\n"        when the control plane needs a connection
+worker → cp   "OK\n"        within 5 s, else the control plane closes it and takes another
+              then plain HTTP/1.1 on the stream: the control plane is the client, the worker's API the server
+```
+
+- Without the `Upgrade` header the route answers `426`; over HTTP/2 it answers `505`.
+- The worker keeps `SBX_TUNNEL_IDLE` (4) streams parked. It opens a replacement when one gets `GO`, and replaces a parked stream after 25 to 35 s. It waits 1 to 10 s after a failure and 30 s after a `401` or `403`.
+- The control plane parks at most 16 streams per host and takes the newest first.
+- A request to a host with no stream at all fails at once: `502 {"error":"host x is not connected"}`. When all its streams are in use, the request waits up to 10 s. With 64 requests already waiting → `503 {"error":"host x has too many requests waiting"}`.
+- Exec, preview, snapshots, metrics and WebSockets use the same streams.
+- The stream is a raw upgraded connection, not WebSocket frames. A proxy between the worker and the control plane must pass the `qafas-tunnel/1` upgrade.
+
+#### The relay
+
+`ANY /hosts/{id}/sandboxes/{sid}` and `…/{rest}` go to the worker's `/sandboxes/{sid}/{rest}`, with the client's headers and query, WebSocket upgrades included.
+
+- Only for a tunnel host, else `404`. A path segment that is `.`, `..`, or holds `/`, `\` or NUL after decoding → `400`.
+- The control plane checks no credential here. The worker checks the sandbox's token (or its admin token), as in §3.
+- Reply headers are an allowlist: `Content-Type`, `Content-Length`, `Content-Encoding`, `Transfer-Encoding`, `Cache-Control`, `Etag`, `Last-Modified`, `Date`, `Content-Disposition`, `Content-Range`, `Accept-Ranges`, `Upgrade`, `Connection` and `Sec-Websocket-*`. Every other header from the worker is removed, cookies included. The relay adds `Content-Security-Policy: sandbox` and `X-Content-Type-Options: nosniff`.
+- The control plane rewrites three `2xx` JSON replies, because the worker knows only its in-cluster address: `url` of `POST …/preview` becomes `<preview base>/preview/{sid}/{port}/` (§3a Preview); `endpoint` of `GET /sandboxes/{sid}` and of `POST …/start` becomes the relay endpoint. A reply to one of these that is not JSON, or is over 1 MiB → `502 {"error":"host x sent an unusable reply"}`.
+- An SDK that gets a relay endpoint reads events from `GET …/sandboxes/{sid}/events/ws`, because the relay does not forward the worker's `/events/ws`.
+
 ## 5. Tokens
 
 - Admin: static `SBX_TOKEN` (qafas) and `SBX_ADMIN_TOKEN` (control plane). Compared in constant time.
@@ -732,6 +978,12 @@ Verify:
 
 Implemented once in `proto::hmac_token` and once in Go (~15 lines).
 
+v5.5:
+
+- Join token: `qjt_` + 48 hex. One use, `SBX_JOIN_TTL_SECS` (§4c).
+- Joined host: `host_token` (`qht_` + 48 hex; worker → control plane) and `token` (48 hex; control plane → worker admin bearer, and the key for that worker's sandbox tokens). The control plane stores the SHA-256 of the host token, and `token` as it is.
+- Kubernetes agent token: `hex(HMAC-SHA256(SBX_TOKEN, "agent:" + sandbox id))`, sent as `X-Sbx-Agent-Token` (§2).
+
 ## 6. Egress policy file (`policy/egress.json`)
 
 ```json
@@ -749,6 +1001,13 @@ Always denied regardless of `allow`: loopback, RFC1918, link-local (`169.254.0.0
 - An allowed name whose address falls inside one of these ranges is let through even though it is private — the internal package mirror of an air-gapped network.
 - Only RFC1918 and IPv6 unique-local can be opened this way. Loopback, link-local (so `169.254.169.254`), CGNAT `100.64.0.0/10`, unspecified and multicast stay denied whatever the list says, and `deny_cidrs_extra` still wins.
 - A create request's `egress_allow` adds names only, never ranges. v5.4: honoured on every tier (the proxy asks the daemon which sandbox a peer address belongs to).
+
+**v5.5, the proxy on every tier:**
+
+- A name is checked against `allow`, `egress_allow` and the routes before any DNS lookup. An unlisted name is refused without a query.
+- A client has 10 s to send its request head.
+- One peer address may hold 256 open connections; more get `503`.
+- On Kubernetes, the worker pod's address and the Kubernetes API's addresses are refused, whatever `allow_private_cidrs` says.
 
 ### Routes (v5.4, D34)
 

@@ -30,7 +30,8 @@ try {
 ```
 
 - `runtime` is `"process" | "docker" | "firecracker"` (the wire's `native | vm | remote`, which `isolation` also takes). Omit it and the control plane picks, Firecracker first.
-- Pass a `cwd` as the second argument to start from a local directory: it is mounted at the same path (`native`, `vm`) or tarred and uploaded (`remote`).
+- Pass a `cwd` as the second argument to start from a local directory: it is mounted at the same path, or tarred and uploaded when the create reply says `workspace_mode: "upload"` (`remote`, Kubernetes; an older worker without the field: `remote` only).
+- `hostId` picks the host (cluster) to run on, through the control plane.
 - `acquire()` / `withSandbox()` are the same path with a callback that always destroys.
 
 ## Connecting
@@ -65,6 +66,7 @@ Point the client at the control plane (`:7800`), which places the sandbox and ha
 ```bash
 sbx doctor                                    # what the target is, which tiers are up
 sbx run [--isolation vm] [--size mini] -- 'pytest -q'     # create, run in the current directory, destroy
+                                              # run, shell and mcp take --host <id> to pick a host (cluster)
 sbx shell [<sandbox_id>] [--keep]             # an interactive shell; --keep leaves it running; an id rejoins
 sbx ls                                        # every sandbox the control plane knows
 sbx events <sandbox_id> [--follow]            # process, file and network timeline

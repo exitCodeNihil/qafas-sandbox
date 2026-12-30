@@ -130,7 +130,11 @@ function getSandbox(flags: Record<string, string>): Promise<AcquireResult> {
 			template: flags.template,
 			snapshot: flags.snapshot,
 			size: flags.size,
+			hostId: flags.host,
 			limits: flags.limits ? (parseLimits(flags.limits) as unknown as SandboxLimits) : undefined,
+		}).then((r) => {
+			if (r.workspaceMode === "upload") process.stderr.write("# folder uploaded as a copy: changes are not copied back\n");
+			return r;
 		});
 	}
 	return acquired;
