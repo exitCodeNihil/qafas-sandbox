@@ -14,11 +14,13 @@ controlplane:
     repository: controlplane
   # URL that clients and workers reach (SBX_PUBLIC_URL); empty = not set
   publicUrl: ""
-  # URL of the preview port as browsers reach it (SBX_PREVIEW_URL); empty = the request's host on port 7801
+  # Preview URL for browsers (SBX_PREVIEW_URL); empty = port 7801 on the publicUrl or request host
   previewUrl: ""
+  # Extra env entries for the control plane, for example SBX_RETENTION_DAYS
+  extraEnv: []
   persistence:
-    # SQLite database volume; install-time only, cannot change later
-    size: 1Gi
+    # SQLite database volume; set at install, because an existing claim keeps its size
+    size: 20Gi
     # Empty = the cluster default class
     storageClass: ""
   service:
@@ -28,7 +30,11 @@ controlplane:
     nodePort: ""
     # nodePort of the preview port (7801); only with NodePort or LoadBalancer
     previewNodePort: ""
-  resources: {}
+  # Requests keep the pod out of BestEffort, which a node evicts first; set limits for your fleet
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
   nodeSelector: {}
   tolerations: []
 
@@ -49,13 +55,13 @@ worker:
   # One-time join token for a cluster without the control plane; leave empty for the home cluster
   joinToken: ""
   capacity:
-    # CPUs this cluster offers to sandboxes
+    # CPUs for sandboxes; a whole number, 1 or more
     cpus: 4
     # Memory this cluster offers to sandboxes, MiB
     memMib: 8192
   # Warm sandboxes kept ready
   poolSize: 2
-  # Idle outbound tunnel connections to the control plane
+  # Idle outbound tunnel connections, 1 to 16
   tunnelIdle: 4
   # Empty = <registry>/sbx-base:<tag>
   templateImage: ""
@@ -66,7 +72,11 @@ worker:
     size: 10Gi
     # Empty = the cluster default class
     storageClass: ""
-  resources: {}
+  # Requests keep the pod out of BestEffort, which a node evicts first; set limits for your fleet
+  resources:
+    requests:
+      cpu: 200m
+      memory: 256Mi
   nodeSelector: {}
   tolerations: []
 

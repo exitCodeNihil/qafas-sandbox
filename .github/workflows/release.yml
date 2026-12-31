@@ -412,6 +412,9 @@ jobs:
     needs: prepare
     if: ${{ !inputs.sdks_only }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
     env: { V: "${{ needs.prepare.outputs.version }}", TAG: "${{ needs.prepare.outputs.tag }}" }
     steps:
       - uses: actions/checkout@v4

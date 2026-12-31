@@ -30,6 +30,7 @@ spec:
         runAsUser: 65532
         runAsGroup: 65532
         fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -69,6 +70,15 @@ spec:
             - name: SBX_PREVIEW_URL
               value: {{ . | quote }}
             {{- end }}
+            {{- with .Values.controlplane.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            failureThreshold: 120
           readinessProbe:
             httpGet:
               path: /healthz
@@ -124,7 +134,9 @@ spec:
   {{- end }}
   resources:
     requests:
-      storage: {{ .Values.controlplane.persistence.size }}
+      {{- /* Most storage classes cannot resize, so an existing claim keeps its size. */}}
+      {{- $old := lookup "v1" "PersistentVolumeClaim" .Release.Namespace (include "qafas.cpData" .) }}
+      storage: {{ if $old }}{{ $old.spec.resources.requests.storage }}{{ else }}{{ .Values.controlplane.persistence.size }}{{ end }}
 ---
 apiVersion: v1
 kind: Service

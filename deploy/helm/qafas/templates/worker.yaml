@@ -57,6 +57,8 @@ spec:
         runAsUser: 65532
         runAsGroup: 65532
         fsGroup: 65532
+        # Without this the kubelet adds group access to each file, and the worker refuses a 0660 key
+        fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -112,7 +114,7 @@ spec:
                 fieldRef:
                   fieldPath: status.podIP
             - name: SBX_K8S_CPUS
-              value: {{ .Values.worker.capacity.cpus | int64 | quote }}
+              value: {{ .Values.worker.capacity.cpus | toString | quote }}
             - name: SBX_K8S_MEM_MIB
               value: {{ .Values.worker.capacity.memMib | int64 | quote }}
             - name: SBX_K8S_STORAGE_CLASS

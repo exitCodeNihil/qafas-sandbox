@@ -14,30 +14,36 @@ helm install qafas https://github.com/exitcodenihil/qafas-sandbox/releases/downl
 
 From a checkout, use `helm install qafas deploy/helm/qafas -n qafas --create-namespace`.
 
+The chart needs Helm 3.14 or later to upgrade with `--reset-then-reuse-values`.
+
 ## Install on one cluster (control plane and worker)
 
 ```sh
 helm install qafas oci://ghcr.io/exitcodenihil/charts/qafas -n qafas --create-namespace
-kubectl -n qafas port-forward svc/qafas-controlplane 7800:7800
+kubectl -n qafas port-forward svc/qafas-controlplane 7800:7800 7801:7801     # 7801: sandbox previews
 ```
 
 The dashboard is at http://127.0.0.1:7800. The admin token is in the `qafas-tokens` Secret (`admin` key); `NOTES.txt` shows the command.
 
+Do not scale the worker StatefulSet above one replica. One worker serves one host id and holds a Lease for it; a second one only waits.
+
 The cluster's network plugin must enforce NetworkPolicy. The worker checks this at start and exits if sandboxes can reach it.
 
-Sandbox previews are served on port 7801. The control plane Service exposes it as `qafas-controlplane` port 7801. Set `controlplane.previewUrl` to the URL browsers use for that port when it is not the request's host on 7801 (for example behind a proxy or a NodePort). `controlplane.service.previewNodePort` sets the NodePort for it.
+Sandbox previews are served on port 7801. The control plane Service exposes it as `qafas-controlplane` port 7801. Set `controlplane.previewUrl` to the URL browsers use for that port when it is not port 7801 on the host of `controlplane.publicUrl`, or of the request when that is empty (for example behind a proxy or a NodePort). `controlplane.service.previewNodePort` sets the NodePort for it.
 
 ## Add a cluster with the worker only
 
 Create the join token in the dashboard (Hosts, Add cluster), then on the new cluster:
 
 ```sh
-helm install qafas-east oci://ghcr.io/exitcodenihil/charts/qafas -n qafas --create-namespace \
+helm install qafas-worker oci://ghcr.io/exitcodenihil/charts/qafas -n qafas --create-namespace \
   --set controlplane.enabled=false \
   --set worker.hostId=east \
   --set worker.controlPlaneUrl=https://qafas.example.com \
   --set worker.joinToken=qjt_...
 ```
+
+Use the release name `qafas-worker`, as the dashboard's command does. The StatefulSet is then `qafas-worker-worker`, and `helm upgrade` and `helm uninstall` name `qafas-worker`.
 
 The worker dials out to the control plane, so the new cluster needs no inbound route. The join token works once and expires after one hour. A worker-only install creates no tokens Secret, because the join token replaces the shared tokens.
 
@@ -56,13 +62,16 @@ The worker dials out to the control plane, so the new cluster needs no inbound r
 | `controlplane.previewUrl` | `""` | URL browsers use for the preview port 7801 |
 | `controlplane.service.type` | `ClusterIP` | Service type |
 | `controlplane.service.nodePort`, `previewNodePort` | `""` | NodePorts, with NodePort or LoadBalancer |
+| `controlplane.extraEnv`, `worker.extraEnv` | `[]` | More environment variables for the control plane or the worker |
+| `controlplane.persistence.size` | `20Gi` | Database volume of a new install; an existing claim keeps its size |
+| `controlplane.resources`, `worker.resources` | requests only | `100m`/`256Mi` and `200m`/`256Mi`; set limits for your fleet |
 | `worker.enabled` | `true` | Install the worker |
 | `worker.hostId` | release name | Host id in the dashboard |
 | `worker.controlPlaneUrl` | `""` | Control plane URL (required without the control plane); a trailing `/` is removed |
 | `worker.joinToken` | `""` | One-time token for a worker-only cluster |
 | `worker.caSecret.name`, `key` | `""`, `ca.crt` | Private CA for the control plane URL, mounted at `/etc/qafas/ca` |
-| `worker.capacity.cpus`, `memMib` | `4`, `8192` | Capacity offered to sandboxes |
-| `worker.poolSize`, `tunnelIdle` | `2`, `4` | Warm sandboxes; idle outbound tunnel connections |
+| `worker.capacity.cpus`, `memMib` | `4`, `8192` | Capacity offered to sandboxes; `cpus` is a whole number of 1 or more |
+| `worker.poolSize`, `tunnelIdle` | `2`, `4` | Warm sandboxes; idle outbound tunnel connections (1 to 16) |
 | `sandbox.namespace` | `<release namespace>-sandboxes` | Namespace for sandbox pods; must be a dedicated namespace, not the release namespace |
 | `sandbox.storageClass` | `""` | PVC per sandbox; enables stop and start (without it, stop is not supported) |
 | `sandbox.runtimeClass` | `""` | runtimeClassName for sandbox pods |
@@ -77,6 +86,10 @@ See `values.yaml` for every value.
 
 ## Notes
 
+- Both pods set `fsGroupChangePolicy: OnRootMismatch` and have a start-up probe of up to 10 minutes.
+- The worker's Role in the sandbox namespace includes `get`, `create` and `update` on `leases`.
+- `build.admissionPolicy` also refuses a probe with a `host` of its own and lifecycle hooks in the build namespace.
+- `helm template` cannot read an existing claim. To upgrade a control plane with a smaller claim from a GitOps tool, set `controlplane.persistence.size` to that size.
 - Changing `worker.joinToken` restarts the worker. Changing any `tokens.*` value restarts the control plane and the worker.
 - `worker.persistence.*` and `controlplane.persistence.*` are install-time only: an upgrade cannot resize or re-class the PVCs.
 - The sandbox namespace must be a dedicated namespace. The chart refuses to render when it equals the release namespace, because the deny-all policy would cut off the control plane and the worker.

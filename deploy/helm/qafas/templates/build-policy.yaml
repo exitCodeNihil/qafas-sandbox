@@ -40,6 +40,13 @@ spec:
       message: "build containers may not be privileged, add capabilities or change the proc mount"
     - expression: "variables.containers.all(c, !has(c.ports) || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0))"
       message: "build containers may not use host ports"
+    - expression: >-
+        variables.containers.all(c,
+        (!has(c.livenessProbe) || ((!has(c.livenessProbe.httpGet) || !has(c.livenessProbe.httpGet.host)) && (!has(c.livenessProbe.tcpSocket) || !has(c.livenessProbe.tcpSocket.host))))
+        && (!has(c.readinessProbe) || ((!has(c.readinessProbe.httpGet) || !has(c.readinessProbe.httpGet.host)) && (!has(c.readinessProbe.tcpSocket) || !has(c.readinessProbe.tcpSocket.host))))
+        && (!has(c.startupProbe) || ((!has(c.startupProbe.httpGet) || !has(c.startupProbe.httpGet.host)) && (!has(c.startupProbe.tcpSocket) || !has(c.startupProbe.tcpSocket.host))))
+        && !has(c.lifecycle))
+      message: "build containers may not set a probe host or lifecycle hooks"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

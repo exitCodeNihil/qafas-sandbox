@@ -7,3 +7,12 @@
 {{- fail "the build namespace must be a dedicated namespace, not the release or the sandbox namespace" }}
 {{- end }}
 {{- end }}
+{{- if and .Values.worker.enabled (gt (int .Values.worker.tunnelIdle) 16) }}
+{{- fail "worker.tunnelIdle must be 16 or less: the control plane keeps at most 16 idle streams for each host" }}
+{{- end }}
+{{- if and .Values.worker.enabled (lt (int .Values.worker.tunnelIdle) 1) }}
+{{- fail "worker.tunnelIdle must be 1 or more" }}
+{{- end }}
+{{- if and .Values.worker.enabled (or (ne (toString .Values.worker.capacity.cpus) (toString (int64 .Values.worker.capacity.cpus))) (lt (int64 .Values.worker.capacity.cpus) 1)) }}
+{{- fail "worker.capacity.cpus must be a whole number of 1 or more: placement counts whole CPUs" }}
+{{- end }}
