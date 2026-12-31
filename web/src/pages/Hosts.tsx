@@ -14,6 +14,7 @@ import { api, ApiError } from "../lib/api";
 import { runtimeLabelFor } from "../lib/types";
 import type { Host, HostCaps, JoinToken } from "../lib/types";
 import { formatMiB, ttlLabel } from "../lib/format";
+import { useHealth } from "../lib/useHealth";
 
 const UNINSTALL_CMD = "helm uninstall qafas-worker --namespace qafas";
 
@@ -33,6 +34,55 @@ function capsChips(caps?: HostCaps): string[] {
   return chips;
 }
 
+const majorMinor = (v: string) => v.replace(/^v/, "").split(".").slice(0, 2).join(".");
+
+function BackendCell({ host }: { host: Host }) {
+  const server = useHealth().data?.version;
+  const differs = !!host.version && !!server && majorMinor(host.version) !== majorMinor(server);
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 4, alignItems: "flex-start" }}>
+      <Muted>{host.backend}</Muted>
+      {host.version &&
+        (differs ? (
+          <Tag tone="warning" title={`The control plane runs ${server}; upgrade them to the same minor version.`}>{`v${host.version}`}</Tag>
+        ) : (
+          <Muted>{`v${host.version}`}</Muted>
+        ))}
+    </div>
+  );
+}
+
+function ConnectionCell({ host }: { host: Host }) {
+  const skew = host.clock_skew_secs;
+  const streams = host.tunnel_streams;
+  const status = (
+    <StatusDot
+      tone={host.connected ? "ready" : "muted"}
+      muted={!host.connected}
+      label={host.connected ? "connected" : "not connected"}
+    />
+  );
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 4, alignItems: "flex-start" }}>
+      {streams ? (
+        <Tooltip content={`Tunnel streams: ${streams.parked} parked, ${streams.active} active`}>
+          <span>{status}</span>
+        </Tooltip>
+      ) : (
+        status
+      )}
+      <Muted>{host.connection}</Muted>
+      {skew !== undefined && Math.abs(skew) > 300 && (
+        <Tooltip content="Events from this host may be mis-timed. Check NTP on the host and the control plane.">
+          <span>
+            <Tag tone="warning">{`clock off by ${Math.abs(skew)} s`}</Tag>
+          </span>
+        </Tooltip>
+      )}
+    </div>
+  );
+}
+
 const columns = [
   {
     key: "id",
@@ -45,21 +95,12 @@ const columns = [
       </span>
     ),
   },
-  { key: "backend", header: "Backend", width: pixel(110), renderCell: (h: Host) => <Muted>{h.backend}</Muted> },
+  { key: "backend", header: "Backend", width: pixel(110), renderCell: (h: Host) => <BackendCell host={h} /> },
   {
     key: "connection",
     header: "Connection",
     width: pixel(150),
-    renderCell: (h: Host) =>
-      h.connection ? (
-        <StatusDot
-          tone={h.connected ? "ready" : "muted"}
-          muted={!h.connected}
-          label={`${h.connection} · ${h.connected ? "connected" : "offline"}`}
-        />
-      ) : (
-        <Muted>—</Muted>
-      ),
+    renderCell: (h: Host) => (h.connection ? <ConnectionCell host={h} /> : <Muted>—</Muted>),
   },
   {
     key: "tiers",
@@ -289,11 +330,19 @@ export default function HostsPage() {
                   ),
                 },
                 {
+                  key: "state",
+                  header: "State",
+                  width: proportional(1),
+                  renderCell: (t: JoinToken) => (
+                    <Muted>{t.state === "joined" ? "joined, not registered yet" : "waiting for the cluster"}</Muted>
+                  ),
+                },
+                {
                   key: "expires_at",
                   header: "Expires in",
                   width: pixel(120),
                   renderCell: (t: JoinToken) => (
-                    <Muted>{ttlLabel((Date.parse(t.expires_at) - tokens.dataUpdatedAt) / 1000)}</Muted>
+                    <Muted>{t.state === "joined" ? "—" : ttlLabel((Date.parse(t.expires_at) - tokens.dataUpdatedAt) / 1000)}</Muted>
                   ),
                 },
                 {

@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
+	"sync"
 
 	_ "modernc.org/sqlite"
 
@@ -18,8 +20,9 @@ import (
 )
 
 type Store struct {
-	db   *sql.DB
-	path string
+	db      *sql.DB
+	path    string
+	waiting sync.Map // reservations that await a worker reply
 }
 
 // migrations is forward-only: append, never edit past entries.
@@ -57,6 +60,10 @@ var migrations = []string{
 		host_token_sha256 TEXT, token TEXT, joined_at TEXT
 	);`,
 	`CREATE VIEW IF NOT EXISTS events_ok AS SELECT * FROM events WHERE json_valid(data);`,
+	`CREATE TABLE IF NOT EXISTS reservations(
+		id TEXT PRIMARY KEY, host_id TEXT, api_key_id TEXT, cpus REAL, mem_mib INT, created_at TEXT
+	);`,
+	`CREATE TABLE IF NOT EXISTS removed_hosts(host_token_sha256 TEXT PRIMARY KEY, host_id TEXT, removed_at TEXT);`,
 }
 
 // Open opens (creating if needed) the sqlite database at path, sets WAL + busy_timeout,
@@ -157,17 +164,61 @@ func (s *Store) migrate() error {
 	if err := addColumnIfMissing(s.db, "host_credentials", "allowed_tiers", `TEXT NOT NULL DEFAULT '["vm"]'`); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
+	for _, c := range []struct{ table, col, decl string }{
+		{"hosts", "version", "TEXT NOT NULL DEFAULT ''"},
+		{"hosts", "clock_skew_secs", "INTEGER"},
+		{"events", "origin_id", "TEXT"},
+		{"reservations", "pi_session", "TEXT NOT NULL DEFAULT ''"},
+		{"reservations", "name", "TEXT NOT NULL DEFAULT ''"},
+		{"reservations", "labels", "TEXT NOT NULL DEFAULT '{}'"},
+		{"reservations", "size", "TEXT NOT NULL DEFAULT ''"},
+		{"reservations", "limits", "TEXT NOT NULL DEFAULT '{}'"},
+	} {
+		if err := addColumnIfMissing(s.db, c.table, c.col, c.decl); err != nil {
+			return fmt.Errorf("migrate: %w", err)
+		}
+	}
+	for _, index := range indexes {
+		if _, err := s.db.Exec(`CREATE ` + index); err != nil {
+			return fmt.Errorf("migrate: %w", err)
+		}
+	}
+	if err := s.repairOnce(); err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
+	return nil
+}
+
+// Create these after the columns that they name.
+var indexes = []string{
+	`INDEX IF NOT EXISTS sandboxes_host_state ON sandboxes(host_id, state, isolation)`,
+	`INDEX IF NOT EXISTS sandboxes_state ON sandboxes(state, host_id)`,
+	`INDEX IF NOT EXISTS sandboxes_key_state ON sandboxes(api_key_id, state)`,
+	`INDEX IF NOT EXISTS sandboxes_key_created ON sandboxes(api_key_id, created_at)`,
+	`INDEX IF NOT EXISTS sandboxes_session ON sandboxes(pi_session, created_at)`,
+	`INDEX IF NOT EXISTS sandboxes_destroyed ON sandboxes(COALESCE(destroyed_at, created_at)) WHERE state='destroyed'`,
+	`INDEX IF NOT EXISTS events_ts ON events(ts)`,
+	`UNIQUE INDEX IF NOT EXISTS events_origin ON events(host_id, origin_id) WHERE origin_id IS NOT NULL`,
+}
+
+// repairOnce runs full-table steps one time, so a large database still starts.
+func (s *Store) repairOnce() error {
+	var version int
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version >= 1 {
+		return err
+	}
 	var unreadable int
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM events WHERE json_valid(data) IS NOT 1`).Scan(&unreadable); err != nil {
-		return fmt.Errorf("migrate: %w", err)
+		return err
 	}
 	if unreadable > 0 {
 		slog.Default().Warn("events with unreadable data are skipped", "count", unreadable)
 	}
 	if err := backfillEventsFTS(s.db); err != nil {
-		return fmt.Errorf("migrate: %w", err)
+		return err
 	}
-	return nil
+	_, err := s.db.Exec(`PRAGMA user_version=1`)
+	return err
 }
 
 // backfillEventsFTS runs once, the first time an existing (pre-FTS5) database opens against
@@ -236,10 +287,10 @@ func upsertHost(ctx context.Context, x execer, h events.HostRegister) error {
 		return err
 	}
 	_, err = x.ExecContext(ctx, `
-		INSERT INTO hosts(id,url,backend,capacity,pool,last_seen,tiers,tls_fingerprint,policy,caps) VALUES(?,?,?,?,'{}',strftime('%Y-%m-%dT%H:%M:%fZ','now'),?,?,?,?)
+		INSERT INTO hosts(id,url,backend,capacity,pool,last_seen,tiers,tls_fingerprint,policy,caps,version) VALUES(?,?,?,?,'{}',strftime('%Y-%m-%dT%H:%M:%fZ','now'),?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET url=excluded.url, backend=excluded.backend, capacity=excluded.capacity,
-			last_seen=strftime('%Y-%m-%dT%H:%M:%fZ','now'), tiers=excluded.tiers, tls_fingerprint=excluded.tls_fingerprint, policy=excluded.policy, caps=excluded.caps`,
-		h.HostID, h.URL, h.Backend, h.Capacity, string(tiersJSON), h.TLSFingerprint, policy, string(capsJSON))
+			last_seen=strftime('%Y-%m-%dT%H:%M:%fZ','now'), tiers=excluded.tiers, tls_fingerprint=excluded.tls_fingerprint, policy=excluded.policy, caps=excluded.caps, version=excluded.version`,
+		h.HostID, h.URL, h.Backend, h.Capacity, string(tiersJSON), h.TLSFingerprint, policy, string(capsJSON), h.Version)
 	return err
 }
 
@@ -254,14 +305,18 @@ func (s *Store) Heartbeat(ctx context.Context, hostID string, hb events.Heartbea
 	}
 	defer tx.Rollback()
 
-	res, err := tx.ExecContext(ctx, `UPDATE hosts SET pool=?, last_seen=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?`, string(poolJSON), hostID)
+	res, err := tx.ExecContext(ctx, `UPDATE hosts SET pool=?, clock_skew_secs=?, last_seen=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?`, string(poolJSON), hb.ClockSkew, hostID)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return fmt.Errorf("unknown host %q", hostID)
 	}
-	for _, sb := range hb.Sandboxes {
+	sandboxes := slices.Clone(hb.Sandboxes)
+	if err := s.adopt(ctx, tx, hostID, sandboxes); err != nil {
+		return err
+	}
+	for _, sb := range sandboxes {
 		if err := upsertSandboxTx(ctx, tx, hostID, sb); err != nil {
 			return err
 		}
@@ -271,20 +326,24 @@ func (s *Store) Heartbeat(ctx context.Context, hostID string, hb events.Heartbea
 	// hear it (host restart, dropped event batch). Reconcile. v3: paused/stopped/
 	// archived are live states too (the sandbox still exists, just not running) —
 	// they only flip to destroyed when the host stops reporting them at all.
-	live := make([]any, 0, len(hb.Sandboxes)+1)
-	q := `UPDATE sandboxes SET state='destroyed', destroyed_at=COALESCE(destroyed_at, strftime('%Y-%m-%dT%H:%M:%fZ','now')), state_changed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
-	      WHERE host_id=? AND state IN ('creating','ready','busy','paused','stopped','archived')`
-	live = append(live, hostID)
-	if len(hb.Sandboxes) > 0 {
-		q += ` AND id NOT IN (` + placeholders(len(hb.Sandboxes)) + `)`
-		for _, sb := range hb.Sandboxes {
-			live = append(live, sb.ID)
-		}
+	live := []any{hostID}
+	for _, sb := range hb.Sandboxes {
+		live = append(live, sb.ID)
 	}
+	q := reconcileSQL(len(hb.Sandboxes))
 	if _, err := tx.ExecContext(ctx, q, live...); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+func reconcileSQL(reported int) string {
+	q := `UPDATE sandboxes SET state='destroyed', destroyed_at=COALESCE(destroyed_at, strftime('%Y-%m-%dT%H:%M:%fZ','now')), state_changed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+	      WHERE host_id=? AND state IN (` + liveSandboxStates + `)`
+	if reported > 0 {
+		q += ` AND id NOT IN (` + placeholders(reported) + `)`
+	}
+	return q
 }
 
 // sandboxInsertCols/Placeholders are shared by CreateSandbox and the heartbeat upsert:
@@ -404,14 +463,14 @@ func upsertSandboxTx(ctx context.Context, tx *sql.Tx, hostID string, sb events.S
 }
 
 const hostSelect = `SELECT hosts.id,hosts.url,hosts.backend,hosts.capacity,hosts.pool,hosts.last_seen,hosts.tiers,
-	hosts.tls_fingerprint,hosts.policy,hosts.caps,c.host_token_sha256 IS NOT NULL,COALESCE(c.token,'')
+	hosts.tls_fingerprint,hosts.policy,hosts.caps,c.host_token_sha256 IS NOT NULL,COALESCE(c.token,''),hosts.version,hosts.clock_skew_secs
 	FROM hosts LEFT JOIN host_credentials c ON c.host_id = hosts.id`
 
 func scanHost(row interface{ Scan(...any) error }) (events.Host, error) {
 	var h events.Host
 	var poolJSON, tiersJSON, policyJSON, capsJSON string
 	if err := row.Scan(&h.ID, &h.URL, &h.Backend, &h.Capacity, &poolJSON, &h.LastSeen, &tiersJSON, &h.TLSFingerprint, &policyJSON, &capsJSON,
-		&h.Joined, &h.WorkerToken); err != nil {
+		&h.Joined, &h.WorkerToken, &h.Version, &h.ClockSkewSecs); err != nil {
 		return h, err
 	}
 	h.Pool = decodePool(h.ID, poolJSON)
@@ -551,13 +610,27 @@ func scanSandboxes(rows *sql.Rows) ([]events.SandboxInfo, error) {
 }
 
 // CommittedByHost is Sigma Limits (cpus, mem_mib) of each host's live sandboxes
-// (creating|ready|busy|paused — the states that hold a slot; docs/protocol.md §3a v5),
-// for GET /api/hosts' Host.committed, GET /metrics' sbxcp_host_committed_* gauges, and
-// registry.PickHostForRequest's fit filter.
+// (creating|ready|busy|paused — the states that hold a slot; docs/protocol.md §3a v5)
+// and creates in flight, for GET /api/hosts' Host.committed, GET /metrics'
+// sbxcp_host_committed_* gauges, and registry.PickHostForRequest's fit filter.
 func (s *Store) CommittedByHost(ctx context.Context) (map[string]events.HostCommitted, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT host_id, COALESCE(SUM(json_extract(limits,'$.cpus')),0), COALESCE(SUM(json_extract(limits,'$.mem_mib')),0)
-		FROM sandboxes WHERE state IN ('creating','ready','busy','paused') GROUP BY host_id`)
+	return committedByHost(ctx, s.db)
+}
+
+const committedSQL = `
+	SELECT host_id, COALESCE(SUM(cpus),0), COALESCE(SUM(mem_mib),0) FROM (
+		SELECT host_id, json_extract(limits,'$.cpus') AS cpus, json_extract(limits,'$.mem_mib') AS mem_mib
+		FROM sandboxes WHERE state IN ('creating','ready','busy','paused')
+		UNION ALL SELECT host_id, cpus, mem_mib FROM reservations WHERE ` + freshReservation + `
+	) GROUP BY host_id`
+
+type querier interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func committedByHost(ctx context.Context, q querier) (map[string]events.HostCommitted, error) {
+	rows, err := q.QueryContext(ctx, committedSQL)
 	if err != nil {
 		return nil, err
 	}
@@ -570,6 +643,31 @@ func (s *Store) CommittedByHost(ctx context.Context) (map[string]events.HostComm
 			return nil, err
 		}
 		out[hostID] = c
+	}
+	return out, rows.Err()
+}
+
+const countSandboxesSQL = `SELECT host_id, isolation, state, COUNT(*) FROM sandboxes GROUP BY host_id, state, isolation`
+
+type SandboxCount struct {
+	HostID, Isolation, State string
+	N                        int
+}
+
+// CountSandboxes avoids loading every row at each metrics scrape.
+func (s *Store) CountSandboxes(ctx context.Context) ([]SandboxCount, error) {
+	rows, err := s.db.QueryContext(ctx, countSandboxesSQL)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SandboxCount
+	for rows.Next() {
+		var c SandboxCount
+		if err := rows.Scan(&c.HostID, &c.Isolation, &c.State, &c.N); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
 	}
 	return out, rows.Err()
 }
@@ -606,62 +704,71 @@ func (s *Store) SetSandboxState(ctx context.Context, id, state string) error {
 
 // ---- events
 
-// InsertEvents inserts a batch in one transaction and updates sandbox state from
-// sandbox.ready|destroyed events.
 func (s *Store) InsertEvents(ctx context.Context, evs []events.Event) error {
+	_, err := s.InsertNewEvents(ctx, evs)
+	return err
+}
+
+// InsertNewEvents returns the new events; a restamped event (Origin differs from ID) changes no state.
+func (s *Store) InsertNewEvents(ctx context.Context, evs []events.Event) (added []events.Event, err error) {
 	if len(evs) == 0 {
-		return nil
+		return nil, nil
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback()
 
-	stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO events(id,ts,host_id,sandbox_id,pi_session,tool_call_id,type,data) VALUES(?,?,?,?,?,?,?,?)`)
+	stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO events(id,ts,host_id,sandbox_id,pi_session,tool_call_id,type,data,origin_id) VALUES(?,?,?,?,?,?,?,?,NULLIF(?,''))`)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer stmt.Close()
 	ftsStmt, err := tx.PrepareContext(ctx, `INSERT INTO events_fts(id,ts,data) VALUES(?,?,?)`)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer ftsStmt.Close()
 
 	for _, e := range evs {
-		res, err := stmt.ExecContext(ctx, e.ID, e.TS, e.HostID, e.SandboxID, e.PiSession, e.ToolCallID, e.Type, string(e.Data))
+		res, err := stmt.ExecContext(ctx, e.ID, e.TS, e.HostID, e.SandboxID, e.PiSession, e.ToolCallID, e.Type, string(e.Data), e.Origin)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		// events_fts has no UNIQUE constraint (FTS5 virtual tables can't declare one), so
 		// only index rows the INSERT OR IGNORE above actually inserted — otherwise a
 		// retried batch would duplicate this event in search results.
-		if n, _ := res.RowsAffected(); n > 0 {
-			if _, err := ftsStmt.ExecContext(ctx, e.ID, e.TS, string(e.Data)); err != nil {
-				return err
-			}
+		if n, _ := res.RowsAffected(); n == 0 {
+			continue
+		}
+		if _, err := ftsStmt.ExecContext(ctx, e.ID, e.TS, string(e.Data)); err != nil {
+			return nil, err
+		}
+		added = append(added, e)
+		if e.Origin != "" && e.Origin != e.ID {
+			continue
 		}
 		switch e.Type {
 		case events.SandboxReady, events.SandboxStarted, events.SandboxResumed:
 			if err := UpdateSandboxState(ctx, tx, e.SandboxID, "ready"); err != nil {
-				return err
+				return nil, err
 			}
 		case events.SandboxDestroyed:
 			if err := UpdateSandboxState(ctx, tx, e.SandboxID, "destroyed"); err != nil {
-				return err
+				return nil, err
 			}
 		case events.SandboxStopped:
 			if err := UpdateSandboxState(ctx, tx, e.SandboxID, "stopped"); err != nil {
-				return err
+				return nil, err
 			}
 		case events.SandboxPaused:
 			if err := UpdateSandboxState(ctx, tx, e.SandboxID, "paused"); err != nil {
-				return err
+				return nil, err
 			}
 		case events.SandboxArchived:
 			if err := UpdateSandboxState(ctx, tx, e.SandboxID, "archived"); err != nil {
-				return err
+				return nil, err
 			}
 		case events.SandboxUsageEvent:
 			// v5.1 (docs/protocol.md §3a): the guest agent pushes this every ~2s while an
@@ -673,11 +780,11 @@ func (s *Store) InsertEvents(ctx context.Context, evs []events.Event) error {
 				continue
 			}
 			if err := updateSandboxUsage(ctx, tx, e.SandboxID, usage); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
-	return tx.Commit()
+	return added, tx.Commit()
 }
 
 // updateSandboxUsage stores usage as the sandbox row's usage column.

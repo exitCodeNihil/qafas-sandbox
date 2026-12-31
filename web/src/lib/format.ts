@@ -73,7 +73,9 @@ export function summarizeEvent(e: Event): string {
     case "exec.start":
       return String(d.cmd ?? "exec");
     case "exec.end":
-      return `exit ${d.exit ?? "?"} · ${d.duration_ms ?? "?"}ms`;
+      return d.exit == null && d.error
+        ? `did not finish: ${String(d.error)}`
+        : `exit ${d.exit ?? "?"} · ${d.duration_ms ?? "?"}ms`;
     case "file.read":
     case "file.write":
     case "file.edit":

@@ -168,6 +168,7 @@ type Event struct {
 	ToolCallID string          `json:"tool_call_id"`
 	Type       string          `json:"type"`
 	Data       json.RawMessage `json:"data"`
+	Origin     string          `json:"-"` // the joined host's own event id
 }
 
 // ClientEvent is the body of POST /sandboxes/{id}/events.
@@ -597,13 +598,16 @@ type HostRegister struct {
 	// when the host serves plain HTTP. Trust on first use, bounded by SBX_HOST_TOKEN.
 	TLSFingerprint string `json:"tls_fingerprint,omitempty"`
 	// v2: what the host enforces and watches ({egress, rules, watch}); opaque, shown on the Policy page.
-	Policy json.RawMessage `json:"policy,omitempty"`
-	Caps   HostCaps        `json:"caps"` // v4c
+	Policy  json.RawMessage `json:"policy,omitempty"`
+	Caps    HostCaps        `json:"caps"`
+	Version string          `json:"version,omitempty"`
 }
 
 type Heartbeat struct {
 	Pool      PoolStats     `json:"pool"`
 	Sandboxes []SandboxInfo `json:"sandboxes"`
+	Now       string        `json:"now,omitempty"` // the worker's clock, RFC 3339
+	ClockSkew *int64        `json:"-"`             // worker minus control plane, set at receipt
 }
 
 type Host struct {
@@ -622,6 +626,14 @@ type Host struct {
 	Connected      bool            `json:"connected"`
 	Joined         bool            `json:"joined"`
 	WorkerToken    string          `json:"-"` // bearer towards a joined host
+	Version        string          `json:"version,omitempty"`
+	ClockSkewSecs  *int64          `json:"clock_skew_secs,omitempty"`
+	TunnelStreams  *TunnelStreams  `json:"tunnel_streams,omitempty"` // tunnel hosts only
+}
+
+type TunnelStreams struct {
+	Parked int `json:"parked"`
+	Active int `json:"active"`
 }
 
 // ---- egress

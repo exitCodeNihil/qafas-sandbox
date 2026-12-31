@@ -44,6 +44,12 @@ type SpanEvent struct {
 // SpanKind values (opentelemetry-proto): 1 = INTERNAL.
 const KindInternal = 1
 
+// 2 is STATUS_CODE_ERROR.
+type SpanStatus struct {
+	Code    int    `json:"code"`
+	Message string `json:"message,omitempty"`
+}
+
 type Span struct {
 	TraceID           string      `json:"traceId"`
 	SpanID            string      `json:"spanId"`
@@ -54,6 +60,7 @@ type Span struct {
 	EndTimeUnixNano   string      `json:"endTimeUnixNano,omitempty"`
 	Attributes        []KeyValue  `json:"attributes,omitempty"`
 	Events            []SpanEvent `json:"events,omitempty"`
+	Status            *SpanStatus `json:"status,omitempty"`
 
 	Completed bool `json:"-"` // has both start and end; used by the OTLP pusher (internal/otlp)
 }
@@ -219,15 +226,23 @@ func BuildSpans(piSession string, evs []events.Event) []Span {
 				continue // exec.end without a matching exec.start in this event set
 			}
 			var data struct {
-				DurationMs int64 `json:"duration_ms"`
-				Exit       int   `json:"exit"`
+				DurationMs int64  `json:"duration_ms"`
+				Exit       *int   `json:"exit"` // null: the command did not finish
+				Error      string `json:"error"`
 			}
 			_ = json.Unmarshal(e.Data, &data)
 			if n, ok := unixNano(e.TS); ok {
 				sp.EndTimeUnixNano = strconv.FormatInt(n, 10)
 				sp.Completed = true
 			}
-			sp.Attributes = append(sp.Attributes, intAttr("sbx.exit", int64(data.Exit)), intAttr("sbx.duration_ms", data.DurationMs))
+			sp.Attributes = append(sp.Attributes, intAttr("sbx.duration_ms", data.DurationMs))
+			if data.Exit != nil {
+				sp.Attributes = append(sp.Attributes, intAttr("sbx.exit", int64(*data.Exit)))
+			}
+			if data.Error != "" {
+				sp.Attributes = append(sp.Attributes, strAttr("sbx.error", data.Error))
+				sp.Status = &SpanStatus{Code: 2, Message: data.Error}
+			}
 
 		case events.ProcessStart:
 			var p struct {
@@ -277,8 +292,9 @@ func BuildSpans(piSession string, evs []events.Event) []Span {
 
 		case events.ProcessExit:
 			var p struct {
-				PID  int `json:"pid"`
-				Exit int `json:"exit"`
+				PID    int    `json:"pid"`
+				Exit   *int   `json:"exit"` // null for a signal
+				Signal string `json:"signal"`
 			}
 			_ = json.Unmarshal(e.Data, &p)
 			pk := procKey{e.SandboxID, strconv.Itoa(p.PID)}
@@ -287,7 +303,12 @@ func BuildSpans(piSession string, evs []events.Event) []Span {
 					sp.EndTimeUnixNano = strconv.FormatInt(n, 10)
 					sp.Completed = true
 				}
-				sp.Attributes = append(sp.Attributes, intAttr("sbx.exit", int64(p.Exit)))
+				if p.Exit != nil {
+					sp.Attributes = append(sp.Attributes, intAttr("sbx.exit", int64(*p.Exit)))
+				}
+				if p.Signal != "" {
+					sp.Attributes = append(sp.Attributes, strAttr("sbx.signal", p.Signal))
+				}
 			}
 
 		case events.FileAccess, events.NetConnect, events.EgressAllow, events.EgressDeny, events.SecurityAlert,

@@ -1,15 +1,13 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useToast } from "@astryxdesign/core/Toast";
-import { api, ApiError } from "./api";
+import { api } from "./api";
 import type { LifecycleVerb } from "./sandboxActions";
 import type { SandboxInfo } from "./types";
 
 /**
  * Lifecycle mutations shared by the Sandboxes table row menu and the
  * sandbox detail header — one place that knows how to call the verb,
- * invalidate the right queries, and turn a v3-route 404 (the connected
- * control plane doesn't serve it yet) into a readable toast instead of an
- * uncaught rejection.
+ * invalidate the right queries, and show a failure as a toast.
  */
 export function useSandboxActions() {
   const qc = useQueryClient();
@@ -21,11 +19,7 @@ export function useSandboxActions() {
   };
 
   const report = (err: unknown, verb: string) => {
-    if (err instanceof ApiError && err.status === 404) {
-      toast({ body: `${verb}: needs a v3 host — the connected control plane doesn't serve this route yet.`, type: "error" });
-    } else {
-      toast({ body: err instanceof Error ? `${verb}: ${err.message}` : `${verb} failed`, type: "error" });
-    }
+    toast({ body: err instanceof Error ? `${verb}: ${err.message}` : `${verb} failed`, type: "error" });
   };
 
   const runVerb = async (sb: SandboxInfo, verb: LifecycleVerb) => {

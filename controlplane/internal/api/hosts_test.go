@@ -325,19 +325,10 @@ func TestJoinTokens(t *testing.T) {
 	for range 10 {
 		go func() { codes <- joinReq(mux, "c1", fresh).Code }()
 	}
-	won := 0
 	for range 10 {
-		if c := <-codes; c == http.StatusOK {
-			won++
-		} else if c != http.StatusUnauthorized {
-			t.Fatalf("concurrent join: %d", c)
+		if c := <-codes; c != http.StatusOK {
+			t.Fatalf("a join is repeatable until the host registers: %d", c)
 		}
-	}
-	if won != 1 {
-		t.Fatalf("a token is single use, %d joins succeeded", won)
-	}
-	if rec := doReq(mux, "POST", "/api/hosts/join-tokens", testAdmin, map[string]string{"host_id": "c1"}); rec.Code != http.StatusConflict {
-		t.Fatalf("joined id: %d", rec.Code)
 	}
 	register(mux, "legacy", "http://127.0.0.1:1", testHost)
 	if rec := doReq(mux, "POST", "/api/hosts/join-tokens", testAdmin, map[string]string{"host_id": "legacy"}); rec.Code != http.StatusConflict {
@@ -357,8 +348,9 @@ func TestJoinTokens(t *testing.T) {
 	if rec := joinReq(mux, "c4", expired); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("expired token: %d", rec.Code)
 	}
-	if list := doReq(mux, "GET", "/api/hosts/join-tokens", testAdmin, nil).Body.String(); strings.TrimSpace(list) != "[]" {
-		t.Fatalf("used and expired tokens are not listed: %s", list)
+	list = doReq(mux, "GET", "/api/hosts/join-tokens", testAdmin, nil).Body.String()
+	if strings.Count(list, `"host_id"`) != 1 || !strings.Contains(list, `"state":"joined"`) {
+		t.Fatalf("expired tokens are not listed, a host that never registered is: %s", list)
 	}
 }
 
@@ -625,7 +617,7 @@ func TestTunnelDeadStreams(t *testing.T) {
 	if h := getHost(t, mux, "dead"); h.Connected {
 		t.Fatal("connected with no stream")
 	}
-	if rec := doReq(mux, "POST", "/api/sandboxes", testAdmin, events.CreateSandboxReq{HostID: "dead"}); rec.Code != http.StatusConflict {
+	if rec := doReq(mux, "POST", "/api/sandboxes", testAdmin, events.CreateSandboxReq{HostID: "dead"}); rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("placement on an unconnected host: %d %s", rec.Code, rec.Body.String())
 	}
 	start := time.Now()
@@ -682,7 +674,7 @@ func TestDeleteHost(t *testing.T) {
 	if _, err := br.ReadByte(); err != io.EOF {
 		t.Fatalf("the parked stream must be closed: %v", err)
 	}
-	if register(mux, "gone", "tunnel://gone", token) != http.StatusUnauthorized || heartbeat(mux, "gone", token) != http.StatusUnauthorized {
+	if register(mux, "gone", "tunnel://gone", token) != http.StatusGone || heartbeat(mux, "gone", token) != http.StatusGone {
 		t.Fatal("the token must be revoked")
 	}
 	if body := doReq(mux, "GET", "/api/hosts", testAdmin, nil).Body.String(); strings.Contains(body, "gone") {

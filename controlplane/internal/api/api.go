@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -52,6 +54,9 @@ type API struct {
 	overcommitCPU float64
 	overcommitMem float64
 	joinTTL       time.Duration
+	createWait    time.Duration // how long a create request waits for the worker
+	warnedMu      sync.Mutex
+	warned        map[string]time.Time
 	previewPort   string
 	previewBase   string // SBX_PREVIEW_URL
 }
@@ -63,6 +68,7 @@ func New(s *store.Store, hub *events.Hub, adminToken, hostToken, tokenSecret str
 	return &API{
 		store: s, hub: hub, adminToken: adminToken, hostToken: hostToken, tokenSecret: tokenSecret, log: log, metrics: metrics.New(),
 		sizes: events.DefaultSizes(), overcommitCPU: 1.0, overcommitMem: 1.0, joinTTL: time.Hour, previewPort: "7801",
+		createWait: createReplyWait, warned: map[string]time.Time{},
 	}
 }
 
@@ -181,6 +187,17 @@ func (a *API) hostAuth(next http.HandlerFunc) http.HandlerFunc {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
+		if token != "" && id == "" {
+			removed, err := a.store.HostRemoved(r.Context(), token)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err)
+				return
+			}
+			if removed {
+				writeErr(w, http.StatusGone, errors.New("host removed"))
+				return
+			}
+		}
 		if token == "" || id == "" {
 			unauthorized(w)
 			return
@@ -220,9 +237,8 @@ func (a *API) handleHealthz(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleHostRegister(w http.ResponseWriter, r *http.Request) {
-	limitBody(w, r)
 	var req events.HostRegister
-	if !decodeJSON(w, r, &req) {
+	if !decodeLimited(w, r, &req, maxBulkBody) {
 		return
 	}
 	token := ""
@@ -233,6 +249,7 @@ func (a *API) handleHostRegister(w http.ResponseWriter, r *http.Request) {
 		}
 		token = bearerToken(r)
 	}
+	req.Version = req.Version[:min(len(req.Version), 64)]
 	if err := a.store.RegisterHost(r.Context(), req, token); errors.Is(err, store.ErrHostCredentials) {
 		forbidden(w)
 		return
@@ -240,7 +257,38 @@ func (a *API) handleHostRegister(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	if req.Version != "" && majorMinor(req.Version) != majorMinor(events.Version) {
+		a.log.Warn("worker version differs from the control plane", "host_id", req.HostID, "worker", req.Version, "controlplane", events.Version)
+	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func majorMinor(version string) string {
+	parts := strings.SplitN(strings.TrimPrefix(version, "v"), ".", 3)
+	return strings.Join(parts[:min(len(parts), 2)], ".")
+}
+
+const maxClockSkew = 300
+
+// clockSkew is the worker clock minus ours; nil if the worker does not send it.
+func (a *API) clockSkew(hostID, workerNow string) *int64 {
+	t, err := time.Parse(time.RFC3339Nano, workerNow)
+	if err != nil {
+		return nil
+	}
+	secs := int64(math.Round(time.Until(t).Seconds()))
+	if secs > maxClockSkew || secs < -maxClockSkew {
+		a.warnedMu.Lock()
+		due := time.Since(a.warned[hostID]) >= time.Hour
+		if due {
+			a.warned[hostID] = time.Now()
+		}
+		a.warnedMu.Unlock()
+		if due {
+			a.log.Warn("host clock differs from the control plane; synchronise it", "host_id", hostID, "skew_secs", secs)
+		}
+	}
+	return &secs
 }
 
 func (a *API) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
@@ -248,9 +296,8 @@ func (a *API) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	if !a.hostMayAct(w, r, id) {
 		return
 	}
-	limitBody(w, r)
 	var hb events.Heartbeat
-	if !decodeJSON(w, r, &hb) {
+	if !decodeLimited(w, r, &hb, maxBulkBody) {
 		return
 	}
 	if joinedID(r) != "" {
@@ -264,6 +311,7 @@ func (a *API) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	hb.ClockSkew = a.clockSkew(id, hb.Now)
 	if err := a.store.Heartbeat(r.Context(), id, hb); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -276,11 +324,61 @@ const (
 	joinedSkew     = 10 * time.Minute
 )
 
-// A joined host must not date events in the past or future, because they sort wrongly.
-func fresh(e events.Event, now time.Time) bool {
+// readmit gives a late or early event a new id, so a host cannot put it among other hosts' events.
+func readmit(e *events.Event, now time.Time) bool {
 	idTime, ok := events.ULIDTime(e.ID)
 	ts, err := time.Parse(time.RFC3339Nano, e.TS)
-	return ok && err == nil && strings.HasSuffix(e.TS, "Z") && idTime.Sub(now).Abs() <= joinedSkew && ts.Sub(now).Abs() <= joinedSkew
+	if !ok || err != nil || !strings.HasSuffix(e.TS, "Z") {
+		return false
+	}
+	e.Origin = e.ID
+	if idTime.Sub(now).Abs() > joinedSkew || ts.Sub(now).Abs() > joinedSkew {
+		e.ID = events.NewULID()
+		if ts.After(now) {
+			e.TS = now.UTC().Format("2006-01-02T15:04:05.000Z")
+		}
+	}
+	return true
+}
+
+// restamp keeps the arrival order of a joined host's batch.
+func restamp(evs []events.Event, hostID string, now time.Time) []events.Event {
+	out := evs[:0]
+	var renewed []int
+	var ids []string
+	for _, e := range evs {
+		if !readmit(&e, now) {
+			continue
+		}
+		e.HostID = hostID
+		if e.ID != e.Origin {
+			renewed, ids = append(renewed, len(out)), append(ids, e.ID)
+		}
+		out = append(out, e)
+	}
+	slices.Sort(ids)
+	for n, i := range renewed {
+		out[i].ID = ids[n]
+	}
+	return out
+}
+
+// The shared token can name any host, so countDropped labels an unknown name "other".
+func (a *API) countDropped(ctx context.Context, joined string, dropped map[string]int) {
+	if len(dropped) == 0 {
+		return
+	}
+	hosts, err := a.store.ListHosts(ctx)
+	if err != nil {
+		a.log.Warn("list hosts failed", "err", err)
+	}
+	for host, n := range dropped {
+		if host != joined && !slices.ContainsFunc(hosts, func(h events.Host) bool { return h.ID == host }) {
+			host = "other"
+		}
+		a.metrics.ObserveDropped(host, n)
+		a.log.Warn("events dropped", "host_id", host, "count", n)
+	}
 }
 
 // objectData replaces missing data with {} and refuses a non-object.
@@ -316,22 +414,22 @@ func boundedLabels(e events.Event) events.Event {
 }
 
 func (a *API) handleIngestEvents(w http.ResponseWriter, r *http.Request) {
-	limitBody(w, r)
 	var evs []events.Event
-	if !decodeJSON(w, r, &evs) {
+	if !decodeLimited(w, r, &evs, maxBulkBody) {
 		return
 	}
 	if err := objectData(evs); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	id, received := joinedID(r), len(evs)
+	id := joinedID(r)
+	dropped := map[string]int{}
 	if id != "" {
-		now := time.Now()
+		received := len(evs)
 		// Truncate, because the worker sends a refused batch again forever.
-		evs = slices.DeleteFunc(evs[:min(len(evs), maxJoinedBatch)], func(e events.Event) bool { return !fresh(e, now) })
-		for i := range evs {
-			evs[i].HostID = id
+		evs = restamp(evs[:min(len(evs), maxJoinedBatch)], id, time.Now())
+		if n := received - len(evs); n > 0 {
+			dropped[id] = n
 		}
 	} else {
 		checked := map[string]bool{}
@@ -344,22 +442,32 @@ func (a *API) handleIngestEvents(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	evs, err := a.store.OwnedEvents(r.Context(), evs)
+	owned, err := a.store.OwnedEvents(r.Context(), evs)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	if n := received - len(evs); n > 0 {
-		a.metrics.ObserveDropped(n)
-		a.log.Warn("events dropped", "host_id", id, "count", n)
+	if len(owned) < len(evs) {
+		for _, e := range evs {
+			dropped[e.HostID]++
+		}
+		for _, e := range owned {
+			dropped[e.HostID]--
+		}
+		maps.DeleteFunc(dropped, func(_ string, n int) bool { return n == 0 })
 	}
-	if err := a.store.InsertEvents(r.Context(), evs); err != nil {
+	a.countDropped(r.Context(), id, dropped)
+	evs, err = a.store.InsertNewEvents(r.Context(), owned)
+	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
 	for _, e := range evs {
 		a.hub.Publish(e)
 		if id != "" {
+			if e.ID != e.Origin {
+				a.metrics.ObserveRestamped(id)
+			}
 			e = boundedLabels(e)
 		}
 		a.metrics.ObserveEvent(e) // v4: sbxcp_events_total/sbxcp_alerts_total
@@ -470,41 +578,131 @@ func (a *API) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	host, tier, err := registry.PickHostForRequest(ctx, a.store, req, allowedTiers, a.tokenSecret, limits, a.overcommitCPU, a.overcommitMem)
-	if err != nil {
-		var pe *registry.PlacementError
-		if errors.As(err, &pe) {
-			writeErr(w, pe.Status, pe)
+	var host *events.Host
+	var tier, reservation string
+	for attempt := 0; ; attempt++ {
+		host, tier, err = registry.PickHostForRequest(ctx, a.store, req, allowedTiers, a.tokenSecret, limits, a.overcommitCPU, a.overcommitMem)
+		if err != nil {
+			a.placementError(w, r, req.HostID, err)
 			return
 		}
-		writeErr(w, http.StatusServiceUnavailable, err)
-		return
-	}
-	req.Isolation = tier // forward the concrete tier, not "auto" (docs/protocol.md §4 v4)
-	resp, err := registry.Acquire(ctx, host, a.tokenSecret, r.Header.Get("X-Sbx-Client"), req)
-	if err != nil {
-		var ue *registry.UpstreamError
-		if errors.As(err, &ue) {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(ue.Status)
-			_, _ = w.Write(ue.Body)
-			return
+		pending := events.SandboxInfo{ApiKeyID: apiKeyID, PiSession: req.PiSession, Name: nameOrDefault(req.Name, ""),
+			Labels: req.Labels, Size: sizeName, Limits: &limits}
+		reservation, err = a.store.Reserve(ctx, host.ID, pending, func(live, lastHour int, committed events.HostCommitted) error {
+			if keyLimits != nil {
+				if err := overQuota(*keyLimits, live, lastHour); err != nil {
+					return err
+				}
+			}
+			if _, _, fits := registry.Room(*host, committed, limits, a.overcommitCPU, a.overcommitMem); !fits {
+				return errHostFull
+			}
+			return nil
+		})
+		// Another create can take the room after placement, so place again.
+		if errors.Is(err, errHostFull) && attempt < 32 {
+			continue
 		}
-		hostError(w, host.ID, err)
-		return
+		break
 	}
-	sb := sandboxInfoFromCreate(resp, req, host.ID, apiKeyID, sizeName, limits)
-	if err := a.store.CreateSandbox(ctx, sb, host.ID); err != nil {
+	var over *quotaError
+	switch {
+	case errors.As(err, &over):
+		limitErr(w, over.limit, over.n)
+		return
+	case errors.Is(err, errHostFull):
+		writeErr(w, http.StatusServiceUnavailable, errors.New(registry.NoRoom))
+		return
+	case err != nil:
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	if registry.IsTunnel(host) {
-		resp.Endpoint, resp.TLSFingerprint = tunnelEndpoint(r, host.ID, resp.ID), ""
-		if resp.Info != nil {
-			resp.Info.Endpoint = resp.Endpoint
-		}
+	req.Isolation = tier // forward the concrete tier, not "auto" (docs/protocol.md §4 v4)
+
+	// The worker call outlives the request, so the sandbox gets an owner row if the client leaves.
+	type outcome struct {
+		resp *events.CreateSandboxResp
+		err  error
 	}
-	writeJSON(w, http.StatusCreated, resp)
+	result := make(chan outcome, 1)
+	done, client := context.WithoutCancel(ctx), r.Header.Get("X-Sbx-Client")
+	go func() {
+		ctx, cancel := context.WithTimeout(done, registry.CreateTimeout)
+		defer cancel()
+		resp, err := registry.Acquire(ctx, host, a.tokenSecret, client, req)
+		if err == nil {
+			err = a.store.CommitSandbox(done, reservation, sandboxInfoFromCreate(resp, req, host.ID, apiKeyID, sizeName, limits), host.ID)
+		}
+		if err != nil {
+			a.log.Warn("sandbox create failed", "host_id", host.ID, "api_key_id", apiKeyID, "pi_session", req.PiSession, "err", err)
+			if errors.Is(err, registry.ErrUnanswered) {
+				a.store.Abandon(reservation)
+			} else if err := a.store.Release(done, reservation); err != nil {
+				a.log.Warn("reservation release failed", "id", reservation, "err", err)
+			}
+		}
+		result <- outcome{resp, err}
+	}()
+	select {
+	case o := <-result:
+		if o.err != nil {
+			a.createFailed(w, r, host.ID, o.err)
+			return
+		}
+		if registry.IsTunnel(host) {
+			o.resp.Endpoint, o.resp.TLSFingerprint = tunnelEndpoint(r, host.ID, o.resp.ID), ""
+			if o.resp.Info != nil {
+				o.resp.Info.Endpoint = o.resp.Endpoint
+			}
+		}
+		writeJSON(w, http.StatusCreated, o.resp)
+	case <-time.After(a.createWait):
+		writeErr(w, http.StatusGatewayTimeout, errors.New("the sandbox is still starting"))
+	}
+}
+
+// Keep this under 300 s, where common HTTP clients give up.
+const createReplyWait = 240 * time.Second
+
+var errHostFull = errors.New("host is full")
+
+func (a *API) placementError(w http.ResponseWriter, r *http.Request, namedHost string, err error) {
+	var pe *registry.PlacementError
+	if !errors.As(err, &pe) {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	if pe.Public != "" && namedHost == "" && !principalFrom(r.Context()).isAdmin() {
+		writeErr(w, pe.Status, errors.New(pe.Public))
+		return
+	}
+	writeErr(w, pe.Status, pe)
+}
+
+// createFailed gives an API key only a request id, not the worker's answer.
+func (a *API) createFailed(w http.ResponseWriter, r *http.Request, hostID string, err error) {
+	var ue *registry.UpstreamError
+	upstream := errors.As(err, &ue)
+	if !principalFrom(r.Context()).isAdmin() {
+		status := http.StatusBadGateway
+		switch {
+		case upstream:
+			status = ue.Status
+		case errors.Is(err, registry.ErrBusy):
+			status = http.StatusServiceUnavailable
+		}
+		id := events.NewULID()
+		a.log.Warn("create failed", "request_id", id, "host_id", hostID, "status", status, "err", err)
+		writeErr(w, status, fmt.Errorf("the sandbox could not be created (request %s)", id))
+		return
+	}
+	if upstream {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(ue.Status)
+		_, _ = w.Write(ue.Body)
+		return
+	}
+	hostError(w, r, hostID, err)
 }
 
 // sandboxInfoFromCreate builds the row CreateSandbox stores from the daemon's 201.
@@ -522,6 +720,7 @@ func sandboxInfoFromCreate(resp *events.CreateSandboxResp, req events.CreateSand
 		ApiKeyID: apiKeyID,
 	}
 	if info := resp.Info; info != nil {
+		sb.State = cmp.Or(info.State, sb.State)
 		sb.Name = nameOrDefault(&info.Name, resp.ID)
 		sb.Labels = info.Labels
 		sb.AutoStopSecs = info.AutoStopSecs
@@ -553,14 +752,17 @@ func nameOrDefault(name *string, fallback string) string {
 
 func (a *API) handleSandboxProcesses(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	_, host, ok := a.resolveSandboxHost(w, r, id)
-	if !ok {
+	sb, host, ok := a.resolveSandboxHost(w, r, id)
+	if !ok || !a.mayUse(w, r, sb, host) {
 		return
 	}
 	status, body, err := registry.ProxyProcesses(r.Context(), host, a.tokenSecret, id)
 	if err != nil {
-		hostError(w, host.ID, err)
+		hostError(w, r, host.ID, err)
 		return
+	}
+	if status == http.StatusOK {
+		a.woke(r.Context(), sb)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -586,6 +788,10 @@ func (a *API) handleListHosts(w http.ResponseWriter, r *http.Request) {
 			hosts[i].Connection = "tunnel"
 		}
 		hosts[i].Connected = registry.Connected(hosts[i])
+		if registry.IsTunnel(&hosts[i]) {
+			streams := registry.Streams(hosts[i].ID)
+			hosts[i].TunnelStreams = &streams
+		}
 	}
 	writeJSON(w, http.StatusOK, hosts)
 }
@@ -660,7 +866,7 @@ func (a *API) handleDestroySandbox(w http.ResponseWriter, r *http.Request) {
 	}
 	if host, _ := a.store.GetHost(r.Context(), sb.HostID); host != nil {
 		if err := registry.Destroy(r.Context(), host, a.tokenSecret, id); err != nil {
-			hostError(w, host.ID, err)
+			hostError(w, r, host.ID, err)
 			return
 		}
 	}
@@ -814,6 +1020,44 @@ func (a *API) resolveSandboxHost(w http.ResponseWriter, r *http.Request, id stri
 	return sb, host, true
 }
 
+// Use mayUse for requests that can start a stopped sandbox.
+func (a *API) mayUse(w http.ResponseWriter, r *http.Request, sb *events.SandboxInfo, host *events.Host) bool {
+	return sb.State != "stopped" || a.roomToStart(w, r, sb, host)
+}
+
+// ponytail: wakes in flight are not counted and can exceed capacity; upgrade: hold a reservation.
+func (a *API) roomToStart(w http.ResponseWriter, r *http.Request, sb *events.SandboxInfo, host *events.Host) bool {
+	if sb.Limits == nil {
+		return true
+	}
+	committed, err := a.store.CommittedByHost(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return false
+	}
+	cpus, memMiB, fits := registry.Room(*host, committed[host.ID], *sb.Limits, a.overcommitCPU, a.overcommitMem)
+	if fits {
+		return true
+	}
+	need := fmt.Sprintf("it needs %v cpus / %d MiB", sb.Limits.Cpus, sb.Limits.MemMiB)
+	msg := "the host has no room to start this sandbox: " + need
+	if principalFrom(r.Context()).isAdmin() {
+		msg = fmt.Sprintf("host %q cannot start this sandbox: %s, free %v cpus / %d MiB", host.ID, need, cpus, memMiB)
+	}
+	writeErr(w, http.StatusServiceUnavailable, errors.New(msg))
+	return false
+}
+
+// woke counts a woken sandbox before its sandbox.started event arrives.
+func (a *API) woke(ctx context.Context, sb *events.SandboxInfo) {
+	if sb.State != "stopped" && sb.State != "archived" {
+		return
+	}
+	if err := a.store.SetSandboxState(ctx, sb.ID, "ready"); err != nil {
+		a.log.Warn("wake state update failed", "id", sb.ID, "err", err)
+	}
+}
+
 // lifecycleState maps a lifecycle verb to the state applied on a successful (2xx,
 // bodyless) reply. "start" is handled separately: it replies 200 SandboxInfo, whose own
 // State field is applied instead.
@@ -825,13 +1069,16 @@ var lifecycleState = map[string]string{"stop": "stopped", "pause": "paused", "re
 func (a *API) handleLifecycle(verb string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
-		_, host, ok := a.resolveSandboxHost(w, r, id)
+		sb, host, ok := a.resolveSandboxHost(w, r, id)
 		if !ok {
+			return
+		}
+		if verb == "start" && (sb.State == "stopped" || sb.State == "archived") && !a.roomToStart(w, r, sb, host) {
 			return
 		}
 		status, body, err := registry.ForwardLifecycle(r.Context(), host, a.tokenSecret, id, verb)
 		if err != nil {
-			hostError(w, host.ID, err)
+			hostError(w, r, host.ID, err)
 			return
 		}
 		if status < 300 {
@@ -851,7 +1098,7 @@ func (a *API) handleLifecycle(verb string) http.HandlerFunc {
 		if verb == "start" && status < 300 && registry.IsTunnel(host) {
 			var ok bool
 			if body, ok = withString(body, "endpoint", tunnelEndpoint(r, host.ID, id)); !ok {
-				hostError(w, host.ID, errBadReply)
+				hostError(w, r, host.ID, errBadReply)
 				return
 			}
 		}
@@ -870,19 +1117,22 @@ func (a *API) handleLifecycle(verb string) http.HandlerFunc {
 // body unchanged.
 func (a *API) handleExec(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	_, host, ok := a.resolveSandboxHost(w, r, id)
-	if !ok {
+	sb, host, ok := a.resolveSandboxHost(w, r, id)
+	if !ok || !a.mayUse(w, r, sb, host) {
 		return
 	}
-	body, err := io.ReadAll(r.Body)
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBulkBody))
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		badBody(w, err)
 		return
 	}
 	status, respBody, err := registry.ForwardExec(r.Context(), host, a.tokenSecret, id, body, r.Header.Get(events.HdrPiSession), r.Header.Get(events.HdrToolCallID))
 	if err != nil {
-		hostError(w, host.ID, err)
+		hostError(w, r, host.ID, err)
 		return
+	}
+	if status == http.StatusOK {
+		a.woke(r.Context(), sb)
 	}
 	if len(respBody) > 0 {
 		w.Header().Set("Content-Type", "application/json")
@@ -897,8 +1147,8 @@ func (a *API) handleExec(w http.ResponseWriter, r *http.Request) {
 // credential; the per-sandbox token never leaves the create reply.
 func (a *API) handleExecWS(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	_, host, ok := a.resolveSandboxHost(w, r, id)
-	if !ok {
+	sb, host, ok := a.resolveSandboxHost(w, r, id)
+	if !ok || !a.mayUse(w, r, sb, host) {
 		return
 	}
 	base, transport := registry.Route(host)
@@ -918,6 +1168,12 @@ func (a *API) handleExecWS(w http.ResponseWriter, r *http.Request) {
 			req.URL.RawQuery = ""
 			req.Host = target.Host
 			req.Header.Set("Authorization", bearer)
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			if resp.StatusCode == http.StatusSwitchingProtocols {
+				a.woke(r.Context(), sb)
+			}
+			return nil
 		},
 	}
 	proxy.ServeHTTP(w, r)
@@ -957,7 +1213,7 @@ func (a *API) handleCreatePreview(w http.ResponseWriter, r *http.Request) {
 	}
 	status, body, err := registry.ForwardPreview(r.Context(), host, a.tokenSecret, id, req)
 	if err != nil {
-		hostError(w, host.ID, err)
+		hostError(w, r, host.ID, err)
 		return
 	}
 	if status != http.StatusOK {
@@ -1054,6 +1310,9 @@ func (a *API) handlePreviewProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	if host == nil {
 		http.Error(w, `{"error":"host unreachable"}`, http.StatusBadGateway)
+		return
+	}
+	if !a.mayUse(w, r, sb, host) {
 		return
 	}
 	base, transport := registry.Route(host)
@@ -1350,33 +1609,44 @@ func fanout[T any](hosts []events.Host, fn func(h events.Host) T) []T {
 	return out
 }
 
+const (
+	maxControlBody = 1 << 20
+	maxBulkBody    = 16 << 20 // host batches and exec
+)
+
 func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	return decodeLimited(w, r, v, maxControlBody)
+}
+
+func decodeLimited(w http.ResponseWriter, r *http.Request, v any, limit int64) bool {
 	defer r.Body.Close()
-	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
-		var tooBig *http.MaxBytesError
-		if errors.As(err, &tooBig) {
-			writeErr(w, http.StatusRequestEntityTooLarge, err)
-			return false
-		}
-		http.Error(w, `{"error":"bad request: `+err.Error()+`"}`, http.StatusBadRequest)
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit)).Decode(v); err != nil {
+		badBody(w, err)
 		return false
 	}
 	return true
 }
 
-// limitBody limits how much a host can make the control plane buffer.
-func limitBody(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, 16<<20)
+func badBody(w http.ResponseWriter, err error) {
+	var tooBig *http.MaxBytesError
+	if errors.As(err, &tooBig) {
+		writeErr(w, http.StatusRequestEntityTooLarge, err)
+		return
+	}
+	writeErr(w, http.StatusBadRequest, fmt.Errorf("bad request: %w", err))
 }
 
-func hostError(w http.ResponseWriter, hostID string, err error) {
+// hostError hides the worker address from all but the admin.
+func hostError(w http.ResponseWriter, r *http.Request, hostID string, err error) {
 	switch {
 	case errors.Is(err, registry.ErrNotConnected):
 		writeErr(w, http.StatusBadGateway, fmt.Errorf("host %s is not connected", hostID))
 	case errors.Is(err, registry.ErrBusy):
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("host %s has too many requests waiting", hostID))
-	default:
+	case principalFrom(r.Context()).isAdmin():
 		writeErr(w, http.StatusBadGateway, err)
+	default:
+		writeErr(w, http.StatusBadGateway, fmt.Errorf("host %s is unreachable", hostID))
 	}
 }
 

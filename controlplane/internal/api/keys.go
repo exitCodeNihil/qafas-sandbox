@@ -4,6 +4,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -369,16 +370,8 @@ func (a *API) enforceApiKeyLimits(w http.ResponseWriter, r *http.Request, keyID 
 			return false
 		}
 	}
-	if limits.MaxTTLSecs != nil {
-		clamp := func(v *uint64) *uint64 {
-			if v == nil || *v <= *limits.MaxTTLSecs {
-				return v
-			}
-			return limits.MaxTTLSecs
-		}
-		req.TTLSecs = clamp(req.TTLSecs)
-		req.AutoStopSecs = clamp(req.AutoStopSecs)
-		req.MaxAgeSecs = clamp(req.MaxAgeSecs)
+	if limits.MaxTTLSecs != nil && *limits.MaxTTLSecs > 0 {
+		capTTL(req, *limits.MaxTTLSecs)
 	}
 
 	live, createdLastHour, err := a.store.ApiKeyLimitCounts(r.Context(), keyID)
@@ -386,13 +379,41 @@ func (a *API) enforceApiKeyLimits(w http.ResponseWriter, r *http.Request, keyID 
 		writeErr(w, http.StatusInternalServerError, err)
 		return false
 	}
-	if limits.MaxConcurrent != nil && uint32(live) >= *limits.MaxConcurrent {
-		limitErr(w, "max_concurrent", *limits.MaxConcurrent)
-		return false
-	}
-	if limits.MaxPerHour != nil && uint32(createdLastHour) >= *limits.MaxPerHour {
-		limitErr(w, "max_per_hour", *limits.MaxPerHour)
+	var over *quotaError
+	if errors.As(overQuota(limits, live, createdLastHour), &over) {
+		limitErr(w, over.limit, over.n)
 		return false
 	}
 	return true
+}
+
+type quotaError struct {
+	limit string
+	n     uint32
+}
+
+func (e *quotaError) Error() string { return fmt.Sprintf("%s %d reached", e.limit, e.n) }
+
+func overQuota(limits events.ApiKeyLimits, live, createdLastHour int) error {
+	if limits.MaxConcurrent != nil && uint32(live) >= *limits.MaxConcurrent {
+		return &quotaError{"max_concurrent", *limits.MaxConcurrent}
+	}
+	if limits.MaxPerHour != nil && uint32(createdLastHour) >= *limits.MaxPerHour {
+		return &quotaError{"max_per_hour", *limits.MaxPerHour}
+	}
+	return nil
+}
+
+// An absent max_age_secs gets the cap, because the worker's other defaults can exceed it.
+func capTTL(req *events.CreateSandboxReq, limit uint64) {
+	clamp := func(v *uint64) *uint64 {
+		if v == nil || (*v > 0 && *v <= limit) {
+			return v
+		}
+		return &limit
+	}
+	req.TTLSecs, req.AutoStopSecs, req.MaxAgeSecs = clamp(req.TTLSecs), clamp(req.AutoStopSecs), clamp(req.MaxAgeSecs)
+	if req.MaxAgeSecs == nil {
+		req.MaxAgeSecs = &limit
+	}
 }

@@ -12,6 +12,7 @@ import { Tokenizer } from "@astryxdesign/core/Tokenizer";
 import { createStaticSource, type SearchableItem } from "@astryxdesign/core/Typeahead";
 import { Button } from "@astryxdesign/core/Button";
 import { Banner } from "@astryxdesign/core/Banner";
+import { useToast } from "@astryxdesign/core/Toast";
 import { Drawer, DrawerSection } from "./Drawer";
 import { KeyValueEditor, type KVRow } from "./KeyValueEditor";
 import { CreateSnapshotDrawer } from "./CreateSnapshotDrawer";
@@ -70,6 +71,7 @@ function activeSnapshotGroups(rows: SnapshotInfo[]): { name: string; kind: strin
 function fieldForApiError(status: number, message: string): "host" | "runtime" | "snapshot" | "workspace" | "name" | "size" | null {
   const m = message.toLowerCase();
   if (status === 404 && m.includes("unknown host")) return "host";
+  if (status === 409 && m.startsWith('host "')) return null;
   if ((status === 403 || status === 409) && (m.includes("tier") || m.includes("runtime") || m.includes("host"))) return "runtime";
   if ((status === 404 || status === 409) && (m.includes("snapshot") || m.includes("template"))) return "snapshot";
   if (status === 400) {
@@ -113,6 +115,7 @@ export function CreateSandboxDrawer({
 }) {
   const navigate = useNavigate();
   const qc = useQueryClient();
+  const toast = useToast();
 
   const hostsQuery = useQuery({
     queryKey: ["hosts", "create-drawer"],
@@ -279,8 +282,14 @@ export function CreateSandboxDrawer({
       // create that followed it failed (e.g. a name collision) — point at it rather
       // than making the user rebuild or dig through the Templates page.
       const hint = builtTemplateName ? ` Template ${builtTemplateName} was built; pick it under Existing template.` : "";
-      if (err instanceof ApiError) {
+      if (err instanceof ApiError && err.status === 504 && err.message.includes("still starting")) {
+        toast({ body: "The sandbox is still starting. It will appear in the list when it is ready." });
+        void qc.invalidateQueries({ queryKey: ["sandboxes"] });
+        close();
+        navigate("/sandboxes");
+      } else if (err instanceof ApiError) {
         const field = fieldForApiError(err.status, err.message);
+        if (field === "workspace") setAdvancedOpen(true);
         if (field) setErrors((prev) => ({ ...prev, [field]: err.message + hint }));
         else setSubmitError(err.message + hint);
       } else {

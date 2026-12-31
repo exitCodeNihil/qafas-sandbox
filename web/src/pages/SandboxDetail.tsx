@@ -9,12 +9,12 @@ import { TabList, Tab } from "@astryxdesign/core/TabList";
 import { Banner } from "@astryxdesign/core/Banner";
 import { IconButton } from "@astryxdesign/core/IconButton";
 import { Tooltip } from "@astryxdesign/core/Tooltip";
-import { Page, Query, Loading, ErrorState, NeedsV3 } from "../components/Page";
+import { Page, Query, Loading, ErrorState } from "../components/Page";
 import { Ago, Muted, StateCell } from "../components/tables";
 import { EventLine } from "./SessionDetail";
 import { SandboxRowMenu } from "../components/SandboxRowMenu";
 import { EVENT_CHIPS, chipOf } from "../lib/eventCategory";
-import { api, ApiError } from "../lib/api";
+import { api } from "../lib/api";
 import { useEventStream } from "../lib/useEventStream";
 import { previewLink } from "../lib/preview";
 import { timerLabel } from "../lib/sandboxActions";
@@ -204,7 +204,7 @@ function PreviewTab({ id, disabled }: { id: string; disabled: boolean }) {
       setEntries((prev) => [info, ...prev]);
       setPort(null);
     } catch (err) {
-      setError(err instanceof ApiError && err.status === 404 ? "needs-v3" : err instanceof Error ? err.message : "Failed to create preview URL");
+      setError(err instanceof Error ? err.message : "Failed to create preview URL");
     } finally {
       setBusy(false);
     }
@@ -218,8 +218,7 @@ function PreviewTab({ id, disabled }: { id: string; disabled: boolean }) {
             <NumberInput label="Port" value={port} onChange={setPort} hasClear placeholder="3000" min={1} max={65535} isDisabled={disabled} width={140} />
             <Button label="Create preview URL" onClick={create} isLoading={busy} isDisabled={disabled} />
           </div>
-          {error === "needs-v3" && <NeedsV3 what="Preview" />}
-          {error && error !== "needs-v3" && <Banner status="error" title="Couldn't create preview URL" description={error} />}
+          {error && <Banner status="error" title="Couldn't create preview URL" description={error} />}
         </div>
       </Card>
 
@@ -279,7 +278,7 @@ function RunCommandPanel({ sandbox }: { sandbox: SandboxInfo }) {
       const res = await api.post<ExecResult>(`/api/sandboxes/${encodeURIComponent(sandbox.id)}/exec`, { cmd: cmd.trim() });
       setResult(res);
     } catch (err) {
-      setError(err instanceof ApiError && err.status === 404 ? "needs-v3" : err instanceof Error ? err.message : "Command failed");
+      setError(err instanceof Error ? err.message : "Command failed");
     } finally {
       setBusy(false);
     }
@@ -305,8 +304,7 @@ function RunCommandPanel({ sandbox }: { sandbox: SandboxInfo }) {
         </div>
         {disabledReason && <Muted>{disabledReason}</Muted>}
         {!disabledReason && sandbox.state === "stopped" && <Muted>Running a command wakes the sandbox.</Muted>}
-        {error === "needs-v3" && <NeedsV3 what="Run command" />}
-        {error && error !== "needs-v3" && <Banner status="error" title="Command failed" description={error} />}
+        {error && <Banner status="error" title="Command failed" description={error} />}
         {result && (
           <div className="sbx-stack-8">
             <span className="mono" style={{ fontSize: 12.5, color: "var(--color-text-secondary)" }}>
@@ -374,7 +372,7 @@ export default function SandboxDetailPage() {
   const processesQuery = useQuery({
     queryKey: ["sandbox-processes", id],
     queryFn: () => api.get<LiveProcess[]>(`/api/sandboxes/${encodeURIComponent(id)}/processes`),
-    enabled: !!id && query.data?.state !== "destroyed" && tab === "processes",
+    enabled: !!query.data && !["destroyed", "stopped", "archived"].includes(query.data.state) && tab === "processes",
     refetchInterval: 3000,
   });
 
@@ -443,6 +441,8 @@ export default function SandboxDetailPage() {
               {tab === "processes" &&
                 (sandbox.state === "destroyed" ? (
                   <EmptyState title="No process data" description="This sandbox is destroyed — nothing is running." />
+                ) : sandbox.state === "stopped" || sandbox.state === "archived" ? (
+                  <EmptyState title="The sandbox is stopped" description="Start it to see its processes." />
                 ) : (
                   <>
                     {processesQuery.isLoading && <Loading label="Loading processes" />}

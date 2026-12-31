@@ -8,6 +8,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -493,7 +494,7 @@ type Stats struct {
 func (s *Store) Stats(ctx context.Context) (*Stats, error) {
 	st := &Stats{}
 	var ready, busy sql.NullInt64
-	if err := s.db.QueryRowContext(ctx, `SELECT SUM(state='ready'), SUM(state='busy'), COUNT(*) FROM sandboxes WHERE state != 'destroyed'`).
+	if err := s.db.QueryRowContext(ctx, `SELECT SUM(state='ready'), SUM(state='busy'), COUNT(*) FROM sandboxes WHERE state IN (`+liveSandboxStates+`)`).
 		Scan(&ready, &busy, &st.Sandboxes.Total); err != nil {
 		return nil, err
 	}
@@ -633,7 +634,8 @@ type ProcessNode struct {
 	Argv       []string       `json:"argv"`
 	StartTS    string         `json:"start_ts"`
 	EndTS      *string        `json:"end_ts,omitempty"`
-	Exit       *int           `json:"exit,omitempty"`
+	Exit       *int           `json:"exit"` // never omitted: the dashboard tests for null
+	Signal     string         `json:"signal,omitempty"`
 	ToolCallID string         `json:"tool_call_id,omitempty"`
 	Children   []*ProcessNode `json:"children"` // never null: the dashboard indexes it
 }
@@ -674,8 +676,9 @@ func (s *Store) ListProcessesForSession(ctx context.Context, piSession string) (
 			order = append(order, k)
 		} else {
 			var p struct {
-				PID  int `json:"pid"`
-				Exit int `json:"exit"`
+				PID    int    `json:"pid"`
+				Exit   *int   `json:"exit"`
+				Signal string `json:"signal"`
 			}
 			if json.Unmarshal([]byte(data), &p) != nil {
 				continue
@@ -684,8 +687,7 @@ func (s *Store) ListProcessesForSession(ctx context.Context, piSession string) (
 			if n, ok := nodes[k]; ok {
 				endTS := ts
 				n.EndTS = &endTS
-				exit := p.Exit
-				n.Exit = &exit
+				n.Exit, n.Signal = p.Exit, p.Signal
 			}
 		}
 	}
@@ -708,21 +710,65 @@ func (s *Store) ListProcessesForSession(ctx context.Context, piSession string) (
 
 // ---- retention
 
-// SweepRetention deletes events older than `days`. design: events only; destroyed
-// sandbox/host rows aren't swept, they're cheap at POC scale.
+// sweepBatch limits how long one delete holds the only database connection.
+const sweepBatch = 1000
+
+const sweepSandboxesSQL = `DELETE FROM sandboxes WHERE id IN (
+	SELECT id FROM sandboxes WHERE state='destroyed' AND COALESCE(destroyed_at, created_at) < ? LIMIT ?)`
+
+const sweepEventsSQL = `DELETE FROM events WHERE rowid IN (SELECT rowid FROM events WHERE ts < ? LIMIT ?)`
+
 func (s *Store) SweepRetention(ctx context.Context, days int) (int64, error) {
 	if days <= 0 {
 		return 0, nil
 	}
 	cutoff := time.Now().UTC().AddDate(0, 0, -days).Format("2006-01-02T15:04:05.000Z")
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM events_fts WHERE ts < ?`, cutoff); err != nil {
+	if _, err := s.deleteInBatches(ctx, sweepSandboxesSQL, cutoff); err != nil {
 		return 0, err
 	}
-	res, err := s.db.ExecContext(ctx, `DELETE FROM events WHERE ts < ?`, cutoff)
-	if err != nil {
+	if err := s.sweepSearchIndex(ctx, cutoff); err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	return s.deleteInBatches(ctx, sweepEventsSQL, cutoff)
+}
+
+func (s *Store) deleteInBatches(ctx context.Context, query, cutoff string) (deleted int64, err error) {
+	for {
+		res, err := s.db.ExecContext(ctx, query, cutoff, sweepBatch)
+		if err != nil {
+			return deleted, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return deleted, err
+		}
+		if deleted += n; n < sweepBatch {
+			return deleted, nil
+		}
+	}
+}
+
+// events_fts has no index on ts, so walk it by rowid to keep statements short.
+func (s *Store) sweepSearchIndex(ctx context.Context, cutoff string) error {
+	var old bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM events WHERE ts < ?)`, cutoff).Scan(&old); err != nil || !old {
+		return err
+	}
+	var first, last int64
+	for order, at := range map[string]*int64{"ASC": &first, "DESC": &last} {
+		err := s.db.QueryRowContext(ctx, `SELECT rowid FROM events_fts ORDER BY rowid `+order+` LIMIT 1`).Scan(at)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+	}
+	for from := first; from <= last; from += sweepBatch {
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM events_fts WHERE rowid >= ? AND rowid < ? AND ts < ?`, from, from+sweepBatch, cutoff); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ---- helpers

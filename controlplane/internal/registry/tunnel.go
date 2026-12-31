@@ -230,6 +230,16 @@ func CloseTunnel(hostID string) {
 
 func IsTunnel(h *events.Host) bool { return strings.HasPrefix(h.URL, tunnelScheme) }
 
+func Streams(hostID string) events.TunnelStreams {
+	tunnelMu.Lock()
+	defer tunnelMu.Unlock()
+	t := tunnels[hostID]
+	if t == nil {
+		return events.TunnelStreams{}
+	}
+	return events.TunnelStreams{Parked: len(t.parked), Active: len(t.active)}
+}
+
 // A tunnel host is connected when a stream is parked or in use.
 func Connected(h events.Host) bool {
 	if !IsTunnel(&h) {

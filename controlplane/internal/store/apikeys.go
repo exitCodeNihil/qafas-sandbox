@@ -232,22 +232,26 @@ func (s *Store) TouchApiKeyLastUsed(ctx context.Context, id string) error {
 
 // apiKeyCounts is live sandboxes now + sandboxes created in the last 24h, for ApiKey.LiveSandboxes/Created24h.
 func (s *Store) apiKeyCounts(ctx context.Context, id string) (live, created24h int, err error) {
-	if err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sandboxes WHERE api_key_id=? AND state IN (`+liveSandboxStates+`)`, id).Scan(&live); err != nil {
-		return 0, 0, err
-	}
-	err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sandboxes WHERE api_key_id=? AND julianday(created_at) >= julianday('now','-24 hours')`, id).Scan(&created24h)
-	return live, created24h, err
+	return keyCounts(ctx, s.db, id, "-24 hours")
 }
 
 // ApiKeyLimitCounts is what POST /api/sandboxes needs to enforce ApiKeyLimits.MaxConcurrent/
 // MaxPerHour: live sandboxes now, and sandboxes created by this key in the last hour.
 func (s *Store) ApiKeyLimitCounts(ctx context.Context, id string) (live, createdLastHour int, err error) {
-	if err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sandboxes WHERE api_key_id=? AND state IN (`+liveSandboxStates+`)`, id).Scan(&live); err != nil {
-		return 0, 0, err
-	}
-	err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sandboxes WHERE api_key_id=? AND julianday(created_at) >= julianday('now','-1 hours')`, id).Scan(&createdLastHour)
-	return live, createdLastHour, err
+	return keyCounts(ctx, s.db, id, "-1 hours")
 }
+
+// keyCounts includes creates in flight; created_at strings sort in time order.
+func keyCounts(ctx context.Context, q querier, id, window string) (live, created int, err error) {
+	err = q.QueryRowContext(ctx, keyCountsSQL, id, window).Scan(&live, &created)
+	return live, created, err
+}
+
+const inFlightSQL = `(SELECT COUNT(*) FROM reservations WHERE api_key_id=?1 AND ` + freshReservation + `)`
+
+const keyCountsSQL = `SELECT
+	(SELECT COUNT(*) FROM sandboxes WHERE api_key_id=?1 AND state IN (` + liveSandboxStates + `)) + ` + inFlightSQL + `,
+	(SELECT COUNT(*) FROM sandboxes WHERE api_key_id=?1 AND created_at >= strftime('%Y-%m-%dT%H:%M:%SZ','now',?2)) + ` + inFlightSQL
 
 // eventColumnSince runs `SELECT col FROM events WHERE <typeFilter> AND sandbox_id IN
 // (sandboxIDs) AND julianday(ts) >= julianday(since)` and returns every value of col — the

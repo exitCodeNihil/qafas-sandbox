@@ -159,7 +159,7 @@ func TestEventDataIsAlwaysAnObject(t *testing.T) {
 	}
 }
 
-func TestJoinedEventsMustBeCurrent(t *testing.T) {
+func TestJoinedEventsOutOfRangeAreKeptAndRestamped(t *testing.T) {
 	_, mux := newTestAPI(t)
 	token, _ := join(t, mux, "evil")
 	now := time.Now().UTC()
@@ -167,24 +167,49 @@ func TestJoinedEventsMustBeCurrent(t *testing.T) {
 	evs := []events.Event{
 		{ID: "~000", TS: ts(now), Type: events.ExecStart},
 		{ID: ulidAt(now, 1)[:25] + "a", TS: ts(now), Type: events.ExecStart}, // lower case sorts above real ids
-		{ID: "7ZZZZZZZZZZZZZZZZZZZZZZZZZ", TS: ts(now), Type: events.ExecStart},
-		{ID: ulidAt(now.Add(-11*time.Minute), 2), TS: ts(now), Type: events.ExecStart},
-		{ID: ulidAt(now.Add(11*time.Minute), 3), TS: ts(now), Type: events.ExecStart},
-		{ID: ulidAt(now, 4), TS: "2099-01-01T00:00:00Z", Type: events.ExecStart},
-		{ID: ulidAt(now, 5), TS: ts(now.Add(-11 * time.Minute)), Type: events.ExecStart},
 		{ID: ulidAt(now, 6), TS: now.In(time.FixedZone("x", 14*3600)).Format(time.RFC3339), Type: events.ExecStart},
-		{ID: ulidAt(now, 7), TS: ts(now.Add(-9 * time.Minute)), Type: events.ExecStart},
+		{ID: "7ZZZZZZZZZZZZZZZZZZZZZZZZZ", TS: ts(now), Type: events.ExecStart, ToolCallID: "1"},
+		{ID: ulidAt(now.Add(-time.Hour), 2), TS: ts(now.Add(-time.Hour)), Type: events.ExecStart, ToolCallID: "2"},
+		{ID: ulidAt(now.Add(11*time.Minute), 3), TS: ts(now), Type: events.ExecStart, ToolCallID: "3"},
+		{ID: ulidAt(now, 4), TS: "2099-01-01T00:00:00Z", Type: events.ExecStart, ToolCallID: "4"},
+		{ID: ulidAt(now, 5), TS: ts(now.Add(-11 * time.Minute)), Type: events.ExecStart, ToolCallID: "5"},
+		{ID: ulidAt(now, 7), TS: ts(now.Add(-9 * time.Minute)), Type: events.ExecStart, ToolCallID: "current"},
 	}
-	if rec := doReq(mux, "POST", "/api/events", token, evs); rec.Code != http.StatusNoContent {
-		t.Fatalf("ingest: %d %s", rec.Code, rec.Body.String())
+	for range 2 { // the spool can send a batch twice
+		if rec := doReq(mux, "POST", "/api/events", token, evs); rec.Code != http.StatusNoContent {
+			t.Fatalf("ingest: %d %s", rec.Code, rec.Body.String())
+		}
 	}
 	var got []events.Event
 	_ = json.Unmarshal(doReq(mux, "GET", "/api/events", testAdmin, nil).Body.Bytes(), &got)
-	if len(got) != 1 || got[0].ID != evs[8].ID {
-		t.Fatalf("only the current event: %+v", got)
+	if len(got) != 6 {
+		t.Fatalf("want 6 events, once each: %+v", got)
 	}
-	if page := metricsPage(mux); !strings.Contains(page, "sbxcp_events_dropped_total 8\n") {
-		t.Fatalf("dropped count: %s", page)
+	slices.SortFunc(got, func(a, b events.Event) int { return strings.Compare(a.ID, b.ID) })
+	var order []string
+	byCall := map[string]events.Event{}
+	for _, e := range got {
+		at, ok := events.ULIDTime(e.ID)
+		when, err := time.Parse(time.RFC3339Nano, e.TS)
+		if !ok || err != nil || at.Sub(now).Abs() > time.Minute || when.After(time.Now()) {
+			t.Fatalf("a kept event must sort as received now and not be in the future: %+v", e)
+		}
+		byCall[e.ToolCallID] = e
+		if e.ToolCallID != "current" {
+			order = append(order, e.ToolCallID)
+		}
+	}
+	if byCall["current"].ID != evs[8].ID || byCall["2"].TS != evs[4].TS || byCall["5"].TS != evs[7].TS {
+		t.Fatalf("a current id and a past time are kept: %+v", byCall)
+	}
+	if strings.Join(order, "") != "12345" {
+		t.Fatalf("batch order lost: %v", order)
+	}
+	page := metricsPage(mux)
+	for _, want := range []string{`sbxcp_events_dropped_total{host="evil"} 6`, `sbxcp_events_restamped_total{host="evil"} 5`} {
+		if !strings.Contains(page, want+"\n") {
+			t.Fatalf("missing %s: %s", want, page)
+		}
 	}
 
 	batch := make([]events.Event, maxJoinedBatch+1)
@@ -194,7 +219,7 @@ func TestJoinedEventsMustBeCurrent(t *testing.T) {
 	if rec := doReq(mux, "POST", "/api/events", token, batch); rec.Code != http.StatusNoContent {
 		t.Fatalf("batch: %d %s", rec.Code, rec.Body.String())
 	}
-	if page := metricsPage(mux); !strings.Contains(page, "sbxcp_events_dropped_total 9\n") || !strings.Contains(page, `sbxcp_events_total{type="file.read"} 5000`) {
+	if page := metricsPage(mux); !strings.Contains(page, `sbxcp_events_dropped_total{host="evil"} 7`) || !strings.Contains(page, `sbxcp_events_total{type="file.read"} 5000`) {
 		t.Fatalf("batch cap: %s", page)
 	}
 	old := []events.Event{{ID: "01", TS: "2020-01-01T00:00:00Z", HostID: "legacy", Type: events.FileWrite}}

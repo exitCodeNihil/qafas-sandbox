@@ -208,17 +208,21 @@ export type Host = {
   connection?: "direct" | "tunnel";
   connected?: boolean;
   joined?: boolean;
+  version?: string;
+  clock_skew_secs?: number; // worker minus control plane
+  tunnel_streams?: { parked: number; active: number }; // tunnel hosts only
 };
 
 /** `GET /api/hosts/join-tokens` row. */
 export type JoinToken = {
   host_id: string;
   expires_at: string;
-  tiers?: string[];
+  tiers: string[];
+  state: "pending" | "joined"; // joined = not registered yet
 };
 
 /** `POST /api/hosts/join-tokens` reply — the only time `join_token` is returned. */
-export type JoinTokenCreated = JoinToken & { join_token: string };
+export type JoinTokenCreated = Omit<JoinToken, "state"> & { join_token: string };
 
 export type PolicyRule = { rule: string; severity: Severity; description: string };
 export type HostPolicy = {

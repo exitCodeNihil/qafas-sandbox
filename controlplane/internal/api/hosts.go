@@ -46,7 +46,6 @@ func (a *API) handleCreateJoinToken(w http.ResponseWriter, r *http.Request) {
 		HostID string   `json:"host_id"`
 		Tiers  []string `json:"tiers"`
 	}
-	limitBody(w, r)
 	if !decodeJSON(w, r, &req) {
 		return
 	}
@@ -65,7 +64,7 @@ func (a *API) handleCreateJoinToken(w http.ResponseWriter, r *http.Request) {
 	}
 	token, pending, err := a.store.CreateJoinToken(r.Context(), req.HostID, req.Tiers, a.joinTTL)
 	if errors.Is(err, store.ErrHostExists) {
-		writeErr(w, http.StatusConflict, err)
+		writeErr(w, http.StatusConflict, fmt.Errorf("host %q is already registered: remove the host first", req.HostID))
 		return
 	}
 	if err != nil {
@@ -97,8 +96,7 @@ func (a *API) handleJoin(w http.ResponseWriter, r *http.Request) {
 		HostID    string `json:"host_id"`
 		JoinToken string `json:"join_token"`
 	}
-	limitBody(w, r)
-	if !decodeJSON(w, r, &req) {
+	if !decodeLimited(w, r, &req, maxBulkBody) {
 		return
 	}
 	hostToken, workerToken, ok, err := a.store.JoinHost(r.Context(), req.HostID, req.JoinToken)
@@ -192,7 +190,25 @@ func (a *API) handleRelay(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	sid := strings.Split(path, "/")[2]
+	parts := strings.Split(path, "/")
+	sid, verb := parts[2], ""
+	if len(parts) > 3 {
+		verb = parts[3]
+	}
+	var woken *events.SandboxInfo
+	if relayWakes("stopped", verb) {
+		sb, err := a.store.GetSandbox(r.Context(), sid)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		if sb != nil && sb.HostID == host.ID && relayWakes(sb.State, verb) {
+			if !a.roomToStart(w, r, sb, host) {
+				return
+			}
+			woken = sb
+		}
+	}
 	rewrite := a.relayRewrite(r, path, host.ID, sid)
 	proxy := &httputil.ReverseProxy{
 		Transport:    transport,
@@ -208,6 +224,10 @@ func (a *API) handleRelay(w http.ResponseWriter, r *http.Request) {
 			// ReverseProxy writes an upgrade reply without filterWriter.
 			if resp.StatusCode == http.StatusSwitchingProtocols {
 				apiHeadersOnly(resp.Header)
+			}
+			// POST /preview only makes a token and starts nothing.
+			if woken != nil && verb != "preview" && (resp.StatusCode == http.StatusSwitchingProtocols || resp.StatusCode/100 == 2) {
+				a.woke(r.Context(), woken)
 			}
 			if rewrite == nil || resp.StatusCode < 200 || resp.StatusCode > 299 {
 				return nil
@@ -231,6 +251,16 @@ func (a *API) handleRelay(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 	proxy.ServeHTTP(filterWriter{w, apiHeadersOnly}, r)
+}
+
+func relayWakes(state, verb string) bool {
+	switch state {
+	case "stopped":
+		return verb == "agent" || verb == "start" || verb == "preview" || verb == "processes"
+	case "archived":
+		return verb == "start"
+	}
+	return false
 }
 
 const maxRewritten = 1 << 20
@@ -289,15 +319,16 @@ func (a *API) relayRewrite(r *http.Request, path, hostID, sid string) func([]byt
 }
 
 func (a *API) proxyError(hostID string) func(http.ResponseWriter, *http.Request, error) {
-	return func(w http.ResponseWriter, _ *http.Request, err error) {
+	return func(w http.ResponseWriter, r *http.Request, err error) {
 		a.log.Warn("proxy to host failed", "host_id", hostID, "err", err)
 		switch {
+		case errors.Is(err, registry.ErrNotConnected), errors.Is(err, registry.ErrBusy):
+			hostError(w, r, hostID, err)
 		case errors.Is(err, errBadReply):
-			err = fmt.Errorf("host %s sent an unusable reply", hostID)
-		case !errors.Is(err, registry.ErrNotConnected) && !errors.Is(err, registry.ErrBusy):
-			err = fmt.Errorf("host %s is unreachable", hostID)
+			writeErr(w, http.StatusBadGateway, fmt.Errorf("host %s sent an unusable reply", hostID))
+		default:
+			writeErr(w, http.StatusBadGateway, fmt.Errorf("host %s is unreachable", hostID))
 		}
-		hostError(w, hostID, err)
 	}
 }
 

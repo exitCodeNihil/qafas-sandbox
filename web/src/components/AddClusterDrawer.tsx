@@ -16,6 +16,16 @@ const HOST_ID_HELP = "1 to 63 lowercase letters, digits, . _ -, starting and end
 // The address goes unquoted into a shell command.
 const URL_RE = /^https?:\/\/[A-Za-z0-9._~:\/\[\]-]+$/;
 
+const LOOPBACK_RE = /^(localhost|127(\.\d+){3}|\[::1\]|0\.0\.0\.0)$/;
+
+function isLoopback(address: string) {
+  try {
+    return LOOPBACK_RE.test(new URL(address.trim()).hostname);
+  } catch {
+    return false;
+  }
+}
+
 type Created = { command: string; expiresAt: string };
 
 export function AddClusterDrawer({ isOpen, onOpenChange }: { isOpen: boolean; onOpenChange: (open: boolean) => void }) {
@@ -72,6 +82,11 @@ export function AddClusterDrawer({ isOpen, onOpenChange }: { isOpen: boolean; on
   };
 
   const status = (key: string) => (errors[key] ? { type: "error" as const, message: errors[key] } : undefined);
+  const addressStatus =
+    status("address") ??
+    (isLoopback(address)
+      ? { type: "warning" as const, message: "A new cluster cannot reach this address. Enter the address of the control plane as the new cluster sees it." }
+      : undefined);
 
   return (
     <Drawer
@@ -96,6 +111,12 @@ export function AddClusterDrawer({ isOpen, onOpenChange }: { isOpen: boolean; on
           <span className="sbx-field-help">
             {`The token works once and expires at ${new Date(created.expiresAt).toLocaleString()}. The cluster appears in the list when its worker connects.`}
           </span>
+          <span className="sbx-field-help">
+            The cluster needs Helm 3.14 or later, a network plugin that enforces NetworkPolicy, and outbound access to this address.
+          </span>
+          <span className="sbx-field-help">
+            If the install fails or the token was used: the same command with helm upgrade instead of helm install, after a new token.
+          </span>
         </>
       ) : (
         <>
@@ -107,7 +128,7 @@ export function AddClusterDrawer({ isOpen, onOpenChange }: { isOpen: boolean; on
             label="Control plane address as the new cluster sees it"
             value={address}
             onChange={setAddress}
-            status={status("address")}
+            status={addressStatus}
             width="100%"
           />
         </>
