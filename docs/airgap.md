@@ -332,26 +332,32 @@ gh release download v$V -R exitCodeNihil/qafas-sandbox -p 'qafas-chart-*.tgz'
 
 1. Push the images to your registry (section 2, Method B). The nodes must trust its certificate.
 
-2. Point the chart at it.
+2. If the registry needs a login, create the secret for the control plane and worker pods before the install.
+
+   ```sh
+   kubectl create namespace qafas
+   kubectl -n qafas create secret docker-registry regcred \
+     --docker-server=$REG --docker-username=... --docker-password=...
+   ```
+
+3. Point the chart at your registry.
 
    ```sh
    helm install qafas ./qafas-chart-$V.tgz -n qafas --create-namespace \
      --set image.registry=$REG/exitcodenihil/qafas-sandbox
    ```
 
-3. If the registry needs a login, name a pull secret for each namespace.
-
-   | Value | Secret lives in | Used by |
-   |---|---|---|
-   | `image.pullSecrets[0].name` | the release namespace (`qafas`) | control plane and worker pods |
-   | `sandbox.imagePullSecret` | the sandbox namespace (`qafas-sandboxes`) | sandbox pods |
-
-   Add `--set 'image.pullSecrets[0].name=regcred' --set sandbox.imagePullSecret=regcred` to the install. Create the first secret before the install. The chart creates the sandbox namespace, so create the second one right after it; the worker restarts until it can pull.
+   With a login, add `--set 'image.pullSecrets[0].name=regcred' --set sandbox.imagePullSecret=regcred`, and create the secret for the sandbox pods right after the install. The chart creates the sandbox namespace, and the worker restarts until it can pull.
 
    ```sh
    kubectl -n qafas-sandboxes create secret docker-registry regcred \
      --docker-server=$REG --docker-username=... --docker-password=...
    ```
+
+   | Value | Secret lives in | Used by |
+   |---|---|---|
+   | `image.pullSecrets[0].name` | the release namespace (`qafas`) | control plane and worker pods |
+   | `sandbox.imagePullSecret` | the sandbox namespace (`qafas-sandboxes`) | sandbox pods |
 
 4. To let sandboxes use internal mirrors, set `egress.policy` to your `egress.json`, with `allow_private_cidrs` (section 4).
 
@@ -362,6 +368,18 @@ Templates from an image need that image in your registry. Templates from a Docke
 - the BuildKit image in your registry: push it yourself, then set `--set build.image=$REG/moby/buildkit:v0.26.3-rootless`;
 - every `FROM` image in a registry that the build pod can reach;
 - a registry to push to, `build.registry`, which the nodes can pull from. `build.pushSecret` is also the login for the BuildKit image and the `FROM` images.
+
+`build.pushSecret` names a secret in the build namespace, which the chart creates when `build.enabled` is on. Create it after that:
+
+```sh
+kubectl -n qafas-builds create secret docker-registry registry-push \
+  --docker-server=$REG --docker-username=... --docker-password=...
+```
+
+A build against a registry with a private CA is not supported for now: the build Job mounts no CA. Two ways around it:
+
+- use a plain HTTP registry inside the cluster, with `build.insecure=true`. The nodes' runtime must allow it as well;
+- set `build.image` to a BuildKit image of your own that already has the CA in its system bundle. This is not tested.
 
 `RUN` steps use the build pod's network, not the egress proxy: point `pip`, `apt` and `npm` at your mirrors in the Dockerfile. [deployment.md](deployment.md) section 9 has the worked example and the limits.
 

@@ -351,6 +351,8 @@ Known limits:
 - A claim is bound to the worker's token: after the token changes, the stopped sandboxes made under the old one do not start.
 - The warm pool serves the default size only: a running pod is not resized.
 - A pod has no process limit of its own. A size's `pids` is not enforced; set the kubelet's `podPidsLimit`.
+- One worker serves one host id: a Lease stops a second one, so the worker does not scale out.
+- A kill at the memory limit can take the whole pod, and the sandbox stops with it.
 - On a default runtime the boundary is a container on the node's kernel, as for `vm` on Linux.
 - The guarantee against direct egress depends on a network plugin that enforces NetworkPolicy.
 
@@ -362,7 +364,7 @@ An added cluster can only connect outwards: nothing can dial into it. Every work
 
 Decision (contract v5.5):
 
-- An admin creates a join token for a host id. The worker swaps it once for credentials of its own: a host token that works for that id only, and a signing secret that no other worker has.
+- An admin creates a join token for a host id. The worker swaps it for credentials of its own: a host token that works for that id only, and a signing secret that no other worker has. The token is spent when the host registers, so a lost reply costs nothing.
 - The worker keeps a few idle outbound connections to the control plane. The control plane uses one as a connection **to** the worker and speaks plain HTTP on it (`qafas-tunnel/1`), so exec, preview and WebSockets work unchanged, with no new Go dependency.
 - Clients cannot reach such a worker, so the control plane relays `/hosts/{id}/sandboxes/{sid}/…` to it. The client's per-sandbox token goes through, and the worker still checks it.
 - Every Kubernetes worker uses the tunnel, the home cluster's too: clients outside a cluster cannot reach a worker pod. One code path, and the chart exposes only the control plane.
@@ -378,6 +380,7 @@ Options, and why not:
 Known limits:
 
 - File and shell traffic of tunnel hosts passes through the control plane, which must be sized for it.
+- Tunnel streams in use are not bounded.
 - The tunnel is a raw upgraded stream. A proxy that passes only WebSocket upgrades blocks it.
 - A compromised joined worker can still forge telemetry about its own sandboxes, the session label included. It cannot write events for another host's sandboxes.
 - Hosts that do not join keep the shared tokens, the home cluster's worker included.
