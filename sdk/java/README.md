@@ -47,6 +47,7 @@ try (Sandbox sb = Sandbox.create("http://127.0.0.1:7800", null, "my-session",
 - `runtime` is `"process" | "docker" | "firecracker"` (the wire's `native | vm | remote`, which `isolation` also takes). Omit it and the control plane picks, Firecracker first. An unknown value throws `IllegalArgumentException` naming the accepted ones.
 - Pass a `cwd` as the second argument to start from a local directory: it is mounted at the same path, or tarred and uploaded when the create reply says `workspace_mode: "upload"` (`remote`, Kubernetes; an older worker without the field: `remote` only), unless `uploadWorkspace(false)`.
 - `hostId` picks the host (cluster) to run on, through the control plane.
+- Downloading a directory does not write git hooks or config under `.git` (git would run them on your machine) or links that point outside; both are logged. `download(remote, local, false, true)` allows the git files.
 - `Sandbox.create(...)` and `Qafas.acquire(...)` are the same call.
 
 ## Connecting

@@ -8,7 +8,7 @@
 import { mkdir as fsMkdir, readFile as fsReadFile, stat as fsStat, writeFile as fsWriteFile } from "node:fs/promises";
 import { dirname, isAbsolute, relative } from "node:path";
 import { Readable } from "node:stream";
-import { packWorkspace, packWorkspaceStream, unpackTar } from "./pack.js";
+import { packWorkspace, packWorkspaceStream, unpackTar, type Skipped } from "./pack.js";
 import { trustHost } from "./tls.js";
 import { HDR_CLIENT, HDR_PI_SESSION, HDR_TOOL_CALL_ID } from "./types.js";
 import type {
@@ -30,8 +30,8 @@ import type {
 } from "./types.js";
 
 export { normaliseFingerprint, trustHost } from "./tls.js";
-export { DEFAULT_IGNORE, packWorkspace, packWorkspaceStream, unpackTar, validateTar } from "./pack.js";
-export type { Packed, PackedStream } from "./pack.js";
+export { DEFAULT_IGNORE, packWorkspace, packWorkspaceStream, skippedNotice, unpackTar, validateTar, workspaceFilter } from "./pack.js";
+export type { Packed, PackedStream, Skipped, TarMember } from "./pack.js";
 export type { TrustOpts } from "./tls.js";
 export { Image } from "./image.js";
 export type * from "./types.js";
@@ -362,16 +362,16 @@ export class SandboxClient {
 	 * Downloads `remotePath` (file or directory) to `localPath`. Mirrors `upload()`'s
 	 * boundary guard, on the remote side of the path this time.
 	 */
-	async download(remotePath: string, localPath: string, opts?: { allowOutside?: boolean; toolCallId?: string }): Promise<void> {
+	async download(remotePath: string, localPath: string, opts?: { allowOutside?: boolean; toolCallId?: string; allowGitConfig?: boolean }): Promise<{ skipped: Skipped[] }> {
 		assertInsideWorkspace(remotePath, this.workspacePath, opts?.allowOutside);
 		const st = await this.stat(remotePath, opts?.toolCallId);
 		if (st.is_dir) {
 			await fsMkdir(localPath, { recursive: true });
-			await unpackTar(await this.downloadTar(remotePath, opts?.toolCallId), localPath);
-		} else {
-			await fsMkdir(dirname(localPath), { recursive: true });
-			await fsWriteFile(localPath, await this.readFile(remotePath, opts?.toolCallId));
+			return unpackTar(await this.downloadTar(remotePath, opts?.toolCallId), localPath, { allowGitConfig: opts?.allowGitConfig });
 		}
+		await fsMkdir(dirname(localPath), { recursive: true });
+		await fsWriteFile(localPath, await this.readFile(remotePath, opts?.toolCallId));
+		return { skipped: [] };
 	}
 
 	/** POST /sandboxes/{id}/events — the pi extension is the source of browser.navigate events. */

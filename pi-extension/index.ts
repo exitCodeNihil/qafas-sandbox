@@ -2,9 +2,6 @@
 // into the sandbox over qafas/guest-agent, per docs/decisions.md D9 (pi stays on the
 // host; only tool execution moves). Modelled on pi's own examples/extensions/gondolin.
 import { randomUUID } from "node:crypto";
-import { cp, mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
 	createBashTool,
@@ -16,7 +13,7 @@ import {
 	createWriteTool,
 	type GrepToolInput,
 } from "@earendil-works/pi-coding-agent";
-import { acquire, packWorkspace, parseLimits as sdkParseLimits, unpackTar, validateIsolation, type AcquireOpts, type AcquireResult, type SandboxClient } from "qafas-sandbox";
+import { acquire, packWorkspace, parseLimits as sdkParseLimits, skippedNotice, unpackTar, validateIsolation, type AcquireOpts, type AcquireResult, type SandboxClient, type Skipped } from "qafas-sandbox";
 import { bashOps, editOps, findOps, lsOps, readOps, sandboxGrep, writeOps } from "./ops.ts";
 import { BrowserSession, registerBrowserTools } from "./browser.ts";
 
@@ -232,7 +229,7 @@ export default function (pi: ExtensionAPI): void {
 		if (result.workspaceMode !== "upload" || process.env.SBX_NO_AUTOPULL === "1") return;
 		try {
 			const tar = await result.client.downloadTar(CWD);
-			await (newOnly ? unpackNewFiles(tar, CWD) : unpackTar(tar, CWD));
+			reportSkipped(await unpackTar(tar, CWD, { keepExisting: newOnly }));
 		} catch (err) {
 			ctx.ui.notify(`workspace pull failed: ${err instanceof Error ? err.message : String(err)}`, "error");
 		}
@@ -253,7 +250,7 @@ export default function (pi: ExtensionAPI): void {
 						const { bytes, files } = await uploadWorkspace(result);
 						ctx.ui.notify(`workspace synced to sandbox (${files} files, ${Math.round(bytes / 1024)} KiB)`, "info");
 					} else {
-						await unpackTar(await result.client.downloadTar(CWD), CWD);
+						reportSkipped(await unpackTar(await result.client.downloadTar(CWD), CWD));
 						ctx.ui.notify("workspace pulled from sandbox", "info");
 					}
 					return;
@@ -273,15 +270,9 @@ export default function (pi: ExtensionAPI): void {
 	});
 }
 
-/** Never overwrites, because the native sandbox may have written newer files on the host. */
-async function unpackNewFiles(tar: Buffer, dest: string): Promise<void> {
-	const tmp = await mkdtemp(join(tmpdir(), "sbx-pull-"));
-	try {
-		await unpackTar(tar, tmp);
-		await cp(tmp, dest, { recursive: true, force: false });
-	} finally {
-		await rm(tmp, { recursive: true, force: true });
-	}
+function reportSkipped({ skipped }: { skipped: Skipped[] }): void {
+	const notice = skippedNotice(skipped);
+	if (notice) process.stderr.write(`sandbox: ${notice}\n`);
 }
 
 /**

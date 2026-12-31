@@ -46,6 +46,7 @@ async fn main() -> qafas_sandbox::Result<()> {
 - `runtime` is `"process" | "docker" | "firecracker"` (the wire's `native | vm | remote`, which `.isolation()` also takes). Omit it and the control plane picks, Firecracker first.
 - Pass a `cwd` as the second argument to start from a local directory: it is mounted at the same path, or tarred and uploaded when the create reply says `workspace_mode: "upload"` (`remote`, Kubernetes; an older worker without the field: `remote` only), unless `.upload_workspace(false)`.
 - `.host_id(..)` picks the host (cluster) to run on, through the control plane.
+- Downloading a directory does not write git hooks or config under `.git` (git would run them on your machine) or links that point outside; both are logged. `sb.allow_git_config = true` allows the git files.
 
 ## Connecting
 

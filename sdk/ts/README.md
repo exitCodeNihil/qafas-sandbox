@@ -68,10 +68,16 @@ sbx doctor                                    # what the target is, which tiers 
 sbx run [--isolation vm] [--size mini] -- 'pytest -q'     # create, run in the current directory, destroy
                                               # run, shell and mcp take --host <id> to pick a host (cluster)
 sbx shell [<sandbox_id>] [--keep]             # an interactive shell; --keep leaves it running; an id rejoins
+sbx run --pull -- 'npm run format'            # ...and bring the folder back when it was uploaded as a copy
+sbx pull <sandbox_id> [--to <dir>]            # bring back the folder of a running sandbox
 sbx ls                                        # every sandbox the control plane knows
 sbx events <sandbox_id> [--follow]            # process, file and network timeline
 sbx mcp [--isolation …] [--template <name>]   # an MCP server on stdio
 ```
+
+Where the folder is uploaded as a copy (Kubernetes, `remote`), nothing comes back unless you ask: `--pull` (`run`, `shell`) or `sbx pull`. Files from the sandbox replace local files of the same path, local files the sandbox does not have are left alone, and nothing is deleted. Everything comes back, build output included; `--skip-ignored` leaves out what the upload leaves out (`node_modules`, `build`, `.env`, your `.sbxignore` rules).
+
+Git hooks and config under `.git` are not copied, in `sbx`, pi and `download()`: git would run them on your machine. Objects and refs come back. `--allow-git-config` (`allowGitConfig`) turns this off. A sandbox can still change any other file, including scripts your build runs: review before you run them.
 
 ## Coding agents
 

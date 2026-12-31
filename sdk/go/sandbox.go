@@ -303,7 +303,7 @@ func (s *Sandbox) Upload(ctx context.Context, local, remote string, allowOutside
 
 // Download fetches remote (file or directory) into local. Mirrors Upload's boundary
 // guard on the remote side of the path.
-func (s *Sandbox) Download(ctx context.Context, remote, local string, allowOutside bool) error {
+func (s *Sandbox) Download(ctx context.Context, remote, local string, allowOutside bool, opts ...UnpackOptions) error {
 	if err := assertInsideWorkspace(remote, s.WorkspacePath, allowOutside); err != nil {
 		return err
 	}
@@ -316,7 +316,7 @@ func (s *Sandbox) Download(ctx context.Context, remote, local string, allowOutsi
 		if err != nil {
 			return err
 		}
-		return UnpackTar(b, local)
+		return UnpackTar(b, local, opts...)
 	}
 	b, err := s.ReadFile(ctx, remote)
 	if err != nil {

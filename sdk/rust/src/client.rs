@@ -14,7 +14,7 @@ use serde_json::{json, Map, Value};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::net::{to_ws, transport, Headers, Ws};
-use crate::pack::{abspath, pack_workspace, unpack_tar};
+use crate::pack::{abspath, pack_workspace, unpack_tar_with};
 use crate::{
     Error, Event, ExecResult, FsStat, Image, PreviewInfo, Result, SandboxInfo, SandboxLimits, SessionCommand,
     SnapshotInfo, Stream, HDR_PI_SESSION, HDR_TOOL_CALL_ID,
@@ -371,6 +371,8 @@ pub struct Sandbox {
     pub isolation: Option<String>,
     /// `mount` or `upload`; `None` on a handle that `acquire` did not make.
     pub workspace_mode: Option<String>,
+    /// Lets `download` write git hooks and config, which git runs on this machine.
+    pub allow_git_config: bool,
     pub tools: BTreeMap<String, String>,
     pub missing_tools: Vec<String>,
     /// v5: a named size, or `custom`.
@@ -400,6 +402,7 @@ impl Sandbox {
             workspace_path: workspace_path.into(),
             isolation: None,
             workspace_mode: None,
+            allow_git_config: false,
             tools: BTreeMap::new(),
             missing_tools: vec![],
             size: None,
@@ -597,7 +600,8 @@ impl Sandbox {
         let local = local.as_ref().to_path_buf();
         if self.stat(remote).await?.is_dir {
             let tar = self.download_tar(remote).await?;
-            tokio::task::spawn_blocking(move || unpack_tar(&tar, local))
+            let allow = self.allow_git_config;
+            tokio::task::spawn_blocking(move || unpack_tar_with(&tar, local, allow))
                 .await
                 .map_err(|e| Error::Transport(e.to_string()))?
         } else {
@@ -924,6 +928,7 @@ pub async fn acquire(
         workspace_path: resp.workspace_path,
         isolation: non_empty(resp.isolation),
         workspace_mode: Some(mode),
+        allow_git_config: false,
         tools: resp.tools,
         missing_tools: resp.missing_tools,
         size: non_empty(resp.size),

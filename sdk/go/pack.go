@@ -3,13 +3,17 @@ package qafas
 import (
 	"archive/tar"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -119,6 +123,13 @@ func packDir(tw *tar.Writer, rules []*ignoreRule, abs, rel string) error {
 		return nil // like os.walk: an unreadable subdirectory is skipped
 	}
 	var subdirs []string
+	if rel != "" && len(entries) == 0 {
+		st, err := os.Stat(abs)
+		if err != nil {
+			return err
+		}
+		return tw.WriteHeader(&tar.Header{Name: rel + "/", Typeflag: tar.TypeDir, Mode: int64(st.Mode().Perm()), ModTime: st.ModTime()})
+	}
 	for _, e := range entries {
 		r := e.Name()
 		if rel != "" {
@@ -195,106 +206,417 @@ func addEntry(tw *tar.Writer, e fs.DirEntry, name, linkname, full string) error 
 	return err
 }
 
+var octalField = regexp.MustCompile(`^[0-7]*$`)
+
+func tarOctal(field []byte, what string) (int64, error) {
+	if field[0]&0x80 != 0 {
+		return 0, fmt.Errorf("refusing to extract tar: base-256 %s field not supported", what)
+	}
+	s := strings.Trim(string(field), "\x00 ")
+	if !octalField.MatchString(s) {
+		return 0, fmt.Errorf("refusing to extract tar: %s field is not octal", what)
+	}
+	n, _ := strconv.ParseInt("0"+s, 8, 64)
+	return n, nil
+}
+
+func paxSize(records []byte) (int64, error) {
+	size := int64(-1)
+	for len(records) > 0 {
+		length, _, _ := strings.Cut(string(records), " ")
+		end, err := strconv.Atoi(length)
+		if err != nil || end <= len(length)+1 || end > len(records) || records[end-1] != '\n' {
+			return 0, errors.New("refusing to extract tar: malformed PAX record")
+		}
+		key, value, _ := strings.Cut(string(records[len(length)+1:end-1]), "=")
+		if strings.HasPrefix(key, "GNU.sparse") {
+			return 0, errors.New("refusing to extract tar: GNU sparse member")
+		}
+		if key == "size" {
+			if size, err = strconv.ParseInt(value, 10, 64); err != nil || size < 0 {
+				return 0, errors.New("refusing to extract tar: size field is not decimal")
+			}
+		}
+		records = records[end:]
+	}
+	return size, nil
+}
+
+// checkTar refuses what a tar library accepts or ignores; all SDKs use the same rules.
+func checkTar(data []byte) error {
+	var zero [512]byte
+	truncated := errors.New("refusing to extract tar: truncated archive")
+	for pos, next := int64(0), int64(-1); ; {
+		if pos+512 > int64(len(data)) {
+			return truncated
+		}
+		h := data[pos : pos+512]
+		if bytes.Equal(h, zero[:]) {
+			if pos+1024 > int64(len(data)) || !bytes.Equal(data[pos+512:pos+1024], zero[:]) {
+				return truncated
+			}
+			return nil
+		}
+		sum := int64(8 * ' ')
+		for i, b := range h {
+			if i < 148 || i >= 156 {
+				sum += int64(b)
+			}
+		}
+		if want, err := tarOctal(h[148:156], "checksum"); err != nil {
+			return err
+		} else if want != sum {
+			return errors.New("refusing to extract tar: header checksum does not match")
+		}
+		if !strings.ContainsRune("\x000125LKxg", rune(h[156])) {
+			return fmt.Errorf("refusing to extract tar: special member type %q", h[156])
+		}
+		size, err := tarOctal(h[124:136], "size")
+		if err != nil {
+			return err
+		}
+		meta := strings.ContainsRune("LKxg", rune(h[156]))
+		if !meta && next >= 0 {
+			size, next = next, -1
+		}
+		if size != 0 && strings.ContainsRune("125", rune(h[156])) {
+			return errors.New("refusing to extract tar: link or directory with data")
+		}
+		if size < 0 || size > int64(len(data)) {
+			return truncated
+		}
+		if (h[156] == 'x' || h[156] == 'g') && pos+512+size <= int64(len(data)) {
+			found, err := paxSize(data[pos+512 : pos+512+size])
+			if err != nil {
+				return err
+			}
+			if h[156] == 'x' {
+				next = found
+			}
+		}
+		pos += 512 + (size+511)/512*512
+		if pos > int64(len(data)) {
+			return truncated
+		}
+	}
+}
+
+func tarParts(name string) []string {
+	var out []string
+	for _, p := range strings.Split(name, "/") {
+		if p != "" && p != "." {
+			out = append(out, strings.ToLower(p))
+		}
+	}
+	return out
+}
+
+// checkOnDisk prevents writes through an existing symlink.
+func checkOnDisk(destAbs string, h *tar.Header) error {
+	var parts []string
+	for _, p := range strings.Split(h.Name, "/") {
+		if p != "" && p != "." {
+			parts = append(parts, p)
+		}
+	}
+	if h.Typeflag != tar.TypeDir && len(parts) > 0 {
+		parts = parts[:len(parts)-1]
+	}
+	at := destAbs
+	for _, p := range parts {
+		at = filepath.Join(at, p)
+		if st, err := os.Lstat(at); err == nil && st.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to extract tar member outside destination: %s", h.Name)
+		}
+	}
+	return nil
+}
+
+func leaves(key []string, target string, links map[string]bool) bool {
+	if target == "" || path.IsAbs(target) {
+		return true
+	}
+	var stack []string
+	if len(key) > 0 {
+		stack = slices.Clone(key[:len(key)-1])
+	}
+	crossed := false
+	for _, s := range strings.Split(target, "/") {
+		switch s {
+		case "", ".":
+		case "..":
+			// After a symlink, ".." does not mean what the text says.
+			if crossed || len(stack) == 0 {
+				return true
+			}
+			stack = stack[:len(stack)-1]
+		default:
+			stack = append(stack, strings.ToLower(s))
+			crossed = crossed || links[strings.Join(stack, "/")]
+		}
+	}
+	return false
+}
+
+// UnpackOptions are the optional choices of UnpackTar and Download.
+type UnpackOptions struct {
+	// AllowGitConfig writes git hooks and config, which git runs on this machine.
+	AllowGitConfig bool
+}
+
+var hfsIgnorable = regexp.MustCompile("[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]")
+
+type skippedMember struct{ path, reason string }
+
+func memberBody(data []byte, i int) io.Reader {
+	tr := tar.NewReader(bytes.NewReader(data))
+	for range i + 1 {
+		if _, err := tr.Next(); err != nil {
+			return bytes.NewReader(nil)
+		}
+	}
+	return tr
+}
+
+// gitName compares names as case-insensitive file systems and HFS+ do.
+func gitName(s string) string {
+	s = strings.ReplaceAll(hfsIgnorable.ReplaceAllString(s, ""), "\ufb01", "fi")
+	return strings.ToLower(strings.ToUpper(s))
+}
+
+func gitSensitive(parts []string, kind byte) bool {
+	p := make([]string, len(parts))
+	for i, s := range parts {
+		p[i] = gitName(s)
+	}
+	at := slices.Index(p, ".git")
+	if at < 0 {
+		return false
+	}
+	if p[len(p)-1] == ".git" { // a `.git` file or link redirects the repo
+		return kind != tar.TypeDir
+	}
+	after := p[at+1:]
+	switch after[len(after)-1] {
+	case "config", "config.worktree", "commondir", "gitdir":
+		return true
+	case "attributes":
+		if len(after) > 1 && after[len(after)-2] == "info" {
+			return true
+		}
+	}
+	return kind == tar.TypeSymlink || slices.Contains(after, "hooks")
+}
+
+func sameOnDisk(target string, h *tar.Header, body io.Reader) bool {
+	st, err := os.Lstat(target)
+	if err != nil {
+		return false
+	}
+	switch h.Typeflag {
+	case tar.TypeDir:
+		return st.IsDir()
+	case tar.TypeSymlink:
+		link, err := os.Readlink(target)
+		return err == nil && link == h.Linkname
+	case tar.TypeReg:
+		if !st.Mode().IsRegular() || st.Size() != h.Size {
+			return false
+		}
+		have, err := os.ReadFile(target)
+		want, err2 := io.ReadAll(body)
+		return err == nil && err2 == nil && bytes.Equal(have, want)
+	}
+	return false
+}
+
+func checkMembers(data []byte, destAbs string, allowGitConfig bool) (map[int]bool, []skippedMember, error) {
+	root, err := filepath.EvalSymlinks(destAbs)
+	if err != nil {
+		return nil, nil, err
+	}
+	var all []*tar.Header
+	links := map[string]bool{}
+	tr := tar.NewReader(bytes.NewReader(data))
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		all = append(all, h)
+		if h.Typeflag == tar.TypeSymlink {
+			links[strings.Join(tarParts(h.Name), "/")] = true
+		}
+	}
+	out := map[string]bool{}
+	for _, h := range all {
+		if key := tarParts(h.Name); h.Typeflag == tar.TypeSymlink && leaves(key, h.Linkname, links) {
+			out[strings.Join(key, "/")] = true
+		}
+	}
+	under := func(set map[string]bool, parts []string) bool {
+		for i := 1; i < len(parts); i++ {
+			if set[strings.Join(parts[:i], "/")] {
+				return true
+			}
+		}
+		return false
+	}
+	files, gone, skip := map[string]bool{}, map[string]bool{}, map[int]bool{}
+	var skipped []skippedMember
+	for i, h := range all {
+		refused := fmt.Errorf("refusing to extract tar member outside destination: %s", h.Name)
+		key := tarParts(h.Name)
+		name := strings.Join(key, "/")
+		if path.IsAbs(h.Name) || slices.Contains(key, "..") {
+			return nil, nil, refused
+		}
+		drop := under(out, key)
+		if !drop {
+			if under(links, key) || h.Typeflag != tar.TypeSymlink && links[name] {
+				return nil, nil, refused
+			}
+			drop = out[name]
+			if h.Typeflag == tar.TypeLink {
+				target := tarParts(h.Linkname)
+				if path.IsAbs(h.Linkname) || slices.Contains(target, "..") || gone[strings.Join(target, "/")] {
+					drop = true
+				} else if !files[strings.Join(target, "/")] {
+					return nil, nil, refused
+				}
+			}
+		}
+		if drop {
+			gone[name], skip[i] = true, true
+			skipped = append(skipped, skippedMember{h.Name, "outside"})
+			continue
+		}
+		files[name] = h.Typeflag == tar.TypeReg || h.Typeflag == tar.TypeLink
+		var real []string
+		for _, p := range strings.Split(h.Name, "/") {
+			if p != "" && p != "." {
+				real = append(real, p)
+			}
+		}
+		if !allowGitConfig && gitSensitive(append(strings.Split(root, string(filepath.Separator)), real...), h.Typeflag) {
+			skip[i] = true
+			if !sameOnDisk(filepath.Join(append([]string{root}, real...)...), h, memberBody(data, i)) {
+				skipped = append(skipped, skippedMember{h.Name, "git"})
+			}
+			continue
+		}
+		if err := checkOnDisk(destAbs, h); err != nil {
+			return nil, nil, err
+		}
+	}
+	return skip, skipped, nil
+}
+
 // UnpackTar extracts a tar (as produced by PackWorkspace or Sandbox.DownloadTar) into
 // dest, refusing any member that would land outside it, and symlinks whose target
 // escapes it (defence in depth: a compromised or misbehaving host is exactly who this
-// guards against). Members before the offending one stay extracted.
-func UnpackTar(data []byte, dest string) error {
+// guards against). It checks all members first, and skips outside links, git hooks and config.
+func UnpackTar(data []byte, dest string, opts ...UnpackOptions) error {
+	skipped, err := unpackTar(data, dest, opts...)
+	for _, r := range [][2]string{{"outside", "link(s) that point outside the folder"}, {"git", "git hook or config file(s)"}} {
+		var paths []string
+		for _, k := range skipped {
+			if k.reason == r[0] {
+				paths = append(paths, k.path)
+			}
+		}
+		if len(paths) > 0 {
+			log.Printf("qafas: %d %s were not copied: %s", len(paths), r[1], strings.Join(paths[:min(3, len(paths))], ", "))
+		}
+	}
+	return err
+}
+
+func unpackTar(data []byte, dest string, opts ...UnpackOptions) ([]skippedMember, error) {
+	if err := checkTar(data); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(dest, 0o755); err != nil {
-		return err
+		return nil, err
 	}
 	destAbs, err := filepath.Abs(dest)
 	if err != nil {
-		return err
-	}
-	realDest, err := filepath.EvalSymlinks(destAbs)
-	if err != nil {
-		return err
+		return nil, err
 	}
 	in := func(root, p string) bool { return p == root || strings.HasPrefix(p, root+string(filepath.Separator)) }
 	refuse := func(name string) error {
 		return fmt.Errorf("refusing to extract tar member outside destination: %s", name)
 	}
-	// realOK: the deepest existing ancestor of target, symlinks resolved, is still inside dest.
-	realOK := func(target string) bool {
-		p := filepath.Dir(target)
-		for {
-			r, err := filepath.EvalSymlinks(p)
-			if err == nil {
-				return in(realDest, r)
-			}
-			if !os.IsNotExist(err) || filepath.Dir(p) == p {
-				return false
-			}
-			p = filepath.Dir(p)
-		}
+	skip, skipped, err := checkMembers(data, destAbs, len(opts) > 0 && opts[0].AllowGitConfig)
+	if err != nil {
+		return nil, err
 	}
-
 	tr := tar.NewReader(bytes.NewReader(data))
-	for {
+	for i := 0; ; i++ {
 		h, err := tr.Next()
 		if err == io.EOF {
-			return nil
+			return skipped, nil
 		}
 		if err != nil {
-			return err
+			return nil, err
+		}
+		if skip[i] {
+			continue
 		}
 		if path.IsAbs(h.Name) || filepath.IsAbs(h.Name) {
-			return refuse(h.Name)
+			return nil, refuse(h.Name)
 		}
 		target := filepath.Join(destAbs, filepath.FromSlash(h.Name))
-		if !in(destAbs, target) || (target != destAbs && !realOK(target)) { // "./" is dest itself
-			return refuse(h.Name)
+		if !in(destAbs, target) {
+			return nil, refuse(h.Name)
+		}
+		if err := checkOnDisk(destAbs, h); err != nil {
+			return nil, err
 		}
 		mode := h.FileInfo().Mode().Perm()
 		switch h.Typeflag {
 		case tar.TypeDir:
 			if err := os.MkdirAll(target, mode|0o700); err != nil {
-				return err
+				return nil, err
 			}
 		case tar.TypeReg:
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				return err
+				return nil, err
 			}
 			os.Remove(target) // never write through an existing symlink
 			f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode|0o600)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			_, err = io.Copy(f, tr)
 			if cerr := f.Close(); err == nil {
 				err = cerr
 			}
 			if err != nil {
-				return err
+				return nil, err
 			}
 		case tar.TypeSymlink:
-			link := h.Linkname
-			resolved := filepath.Join(filepath.Dir(target), filepath.FromSlash(link))
-			if filepath.IsAbs(link) {
-				resolved = filepath.Clean(link)
-			}
-			if !in(destAbs, resolved) {
-				return refuse(h.Name)
-			}
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				return err
+				return nil, err
 			}
 			os.Remove(target)
-			if err := os.Symlink(link, target); err != nil {
-				return err
+			if err := os.Symlink(h.Linkname, target); err != nil {
+				return nil, err
 			}
 		case tar.TypeLink:
 			src := filepath.Join(destAbs, filepath.FromSlash(h.Linkname))
-			if path.IsAbs(h.Linkname) || !in(destAbs, src) || !realOK(src) {
-				return refuse(h.Name)
+			if !in(destAbs, src) {
+				return nil, refuse(h.Name)
 			}
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				return err
+				return nil, err
 			}
 			os.Remove(target)
 			if err := os.Link(src, target); err != nil {
-				return err
+				return nil, err
 			}
 		}
 		// other member types (devices, fifos, PAX globals) are ignored

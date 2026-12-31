@@ -10,6 +10,7 @@ import base64
 import dataclasses
 import io
 import json
+import logging
 import os
 import re
 import ssl
@@ -310,19 +311,21 @@ class Sandbox:
             with open(local_path, "rb") as f:
                 self.write_file(remote_path, f.read())
 
-    def download(self, remote_path: str, local_path: str, allow_outside: bool = False) -> None:
+    def download(self, remote_path: str, local_path: str, allow_outside: bool = False,
+                 allow_git_config: bool = False) -> "List[tuple[str, str]]":
         """Downloads `remote_path` (file or directory) to `local_path`. Mirrors upload()'s
-        boundary guard, on the remote side of the path this time."""
+        boundary guard, on the remote side of the path this time. Returns what was skipped (see unpack_tar)."""
         _assert_inside_workspace(remote_path, self.workspace_path, allow_outside)
         st = self.stat(remote_path)
         if st.is_dir:
-            unpack_tar(self.download_tar(remote_path), local_path)
+            return unpack_tar(self.download_tar(remote_path), local_path, allow_git_config)
         else:
             parent = os.path.dirname(local_path)
             if parent:
                 os.makedirs(parent, exist_ok=True)
             with open(local_path, "wb") as f:
                 f.write(self.read_file(remote_path))
+            return []
 
     # ------------------------------------------------------------ qafas
 
@@ -799,6 +802,8 @@ def pack_workspace(cwd: str, extra_ignore: Sequence[str] = ()) -> bytes:
                 d for d in dirs
                 if not os.path.islink(os.path.join(root, d)) and not _is_ignored(rules, rel(d), True)
             )
+            if rel_root and not os.listdir(root):
+                tar.add(root, arcname=rel_root, recursive=False)
             for fn in sorted(files):
                 full = os.path.join(root, fn)
                 if _is_ignored(rules, rel(fn), False):
@@ -807,19 +812,197 @@ def pack_workspace(cwd: str, extra_ignore: Sequence[str] = ()) -> bytes:
     return buf.getvalue()
 
 
-def unpack_tar(data: bytes, dest: str) -> None:
+def _tar_octal(header: bytes, start: int, length: int, what: str) -> int:
+    if header[start] & 0x80:
+        raise ValueError(f"refusing to extract tar: base-256 {what} field not supported")
+    field = header[start:start + length].strip(b"\0 ")
+    if not re.fullmatch(rb"[0-7]*", field):
+        raise ValueError(f"refusing to extract tar: {what} field is not octal")
+    return int(field or b"0", 8)
+
+
+def _pax_size(records: bytes) -> Optional[int]:
+    size = None
+    while records:
+        length = records.split(b" ", 1)[0]
+        end = int(length) if length.isdigit() else 0
+        if end <= len(length) + 1 or end > len(records) or records[end - 1:end] != b"\n":
+            raise ValueError("refusing to extract tar: malformed PAX record")
+        key, _, value = records[len(length) + 1:end - 1].partition(b"=")
+        if key.startswith(b"GNU.sparse"):
+            raise ValueError("refusing to extract tar: GNU sparse member")
+        if key == b"size":
+            if not value.isdigit():
+                raise ValueError("refusing to extract tar: size field is not decimal")
+            size = int(value)
+        records = records[end:]
+    return size
+
+
+def _check_tar(data: bytes) -> None:
+    """Refuses what a tar library would accept, or silently stop at: the same rules in every SDK."""
+    pos = 0
+    pax_size: Optional[int] = None
+    while True:
+        header = data[pos:pos + 512]
+        if len(header) < 512:
+            raise ValueError("refusing to extract tar: truncated: no end-of-archive marker")
+        if header == bytes(512):
+            if data[pos + 512:pos + 1024] != bytes(512):
+                raise ValueError("refusing to extract tar: truncated: incomplete end-of-archive marker")
+            return
+        if sum(header[:148]) + 8 * 32 + sum(header[156:]) != _tar_octal(header, 148, 8, "checksum"):
+            raise ValueError("refusing to extract tar: header checksum does not match")
+        kind = header[156:157]
+        if kind not in (b"\0", b"0", b"1", b"2", b"5", b"L", b"K", b"x", b"g"):
+            raise ValueError(f"refusing to extract tar: special member type {kind!r}")
+        size = _tar_octal(header, 124, 12, "size")
+        if kind not in (b"L", b"K", b"x", b"g") and pax_size is not None:
+            size, pax_size = pax_size, None
+        if size and kind in (b"1", b"2", b"5"):
+            raise ValueError("refusing to extract tar: link or directory with data")
+        if kind in (b"x", b"g"):
+            found = _pax_size(data[pos + 512:pos + 512 + size])
+            if kind == b"x":
+                pax_size = found
+        pos += 512 + (size + 511) // 512 * 512
+        if pos > len(data):
+            raise ValueError("refusing to extract tar: truncated member")
+
+
+def _tar_parts(name: str) -> "tuple[str, ...]":
+    return tuple(p.casefold() for p in name.split("/") if p not in ("", "."))
+
+
+def _leaves(key: "tuple[str, ...]", target: str, links: "set[tuple[str, ...]]") -> bool:
+    """Absolute, or resolving outside: textually, or through another link of the archive."""
+    if not target or target.startswith("/"):
+        return True
+    stack, crossed = list(key[:-1]), False
+    for segment in target.split("/"):
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            # After a symlink, `..` does not mean what the text says.
+            if crossed or not stack:
+                return True
+            stack.pop()
+        else:
+            stack.append(segment.casefold())
+            crossed = crossed or tuple(stack) in links
+    return False
+
+
+def _git_name(name: str) -> str:
+    """Compared the way a case-insensitive file system, and HFS+, would."""
+    return re.sub("[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]", "", name).casefold()
+
+
+def _git_sensitive(parts: Sequence[str], member: tarfile.TarInfo) -> bool:
+    """What git runs, or what points git at something to run."""
+    p = [_git_name(x) for x in parts]
+    if ".git" not in p:
+        return False
+    if p[-1] == ".git":  # a `.git` file or link redirects the repo
+        return not member.isdir()
+    after = p[p.index(".git") + 1:]
+    return (member.issym() or "hooks" in after or after[-1] in ("config", "config.worktree", "commondir", "gitdir")
+            or after[-2:] == ["info", "attributes"])
+
+
+def _same_on_disk(member: tarfile.TarInfo, target: str, archive: tarfile.TarFile) -> bool:
+    if member.isdir():
+        return os.path.isdir(target) and not os.path.islink(target)
+    if member.issym():
+        return os.path.islink(target) and os.readlink(target) == member.linkname
+    if os.path.islink(target) or not os.path.isfile(target):
+        return False
+    source = archive.extractfile(member)
+    with open(target, "rb") as f:
+        return source is not None and source.read() == f.read()
+
+
+def _check_members(members: List[tarfile.TarInfo]) -> "tuple[List[tarfile.TarInfo], List[str]]":
+    """What to extract, and the names of the links that point outside (with what sits under them)."""
+    links = {_tar_parts(m.name) for m in members if m.issym()}
+    out = {_tar_parts(m.name) for m in members if m.issym() and _leaves(_tar_parts(m.name), m.linkname, links)}
+    files: "set[tuple[str, ...]]" = set()
+    kept: List[tarfile.TarInfo] = []
+    skipped: List[str] = []
+    gone: "set[tuple[str, ...]]" = set()
+    for m in members:
+        refused = ValueError(f"refusing to extract tar member outside destination: {m.name}")
+        key = _tar_parts(m.name)
+        if m.name.startswith("/") or ".." in key:
+            raise refused
+        skip = any(key[:i] in out for i in range(1, len(key)))
+        if not skip:
+            if any(key[:i] in links for i in range(1, len(key))) or (not m.issym() and key in links):
+                raise refused
+            skip = key in out
+            if m.islnk():
+                target = _tar_parts(m.linkname)
+                if m.linkname.startswith("/") or ".." in target or target in gone:
+                    skip = True
+                elif target not in files:
+                    raise refused
+        if skip:
+            gone.add(key)
+            skipped.append(m.name)
+            continue
+        if m.isreg() or m.islnk():
+            files.add(key)
+        else:
+            files.discard(key)
+        kept.append(m)
+    return kept, skipped
+
+
+def _check_on_disk(member: tarfile.TarInfo, dest_abs: str) -> None:
+    """Nothing is written through a symlink that is already there."""
+    parts = [p for p in member.name.split("/") if p not in ("", ".")]
+    path = dest_abs
+    for part in parts if member.isdir() else parts[:-1]:
+        path = os.path.join(path, part)
+        if os.path.islink(path):
+            raise ValueError(f"refusing to extract tar member outside destination: {member.name}")
+
+
+def unpack_tar(data: bytes, dest: str, allow_git_config: bool = False) -> "List[tuple[str, str]]":
     """Extracts a tar (as produced by pack_workspace/download_tar) into `dest`, refusing
-    any member whose path would land outside it (defence in depth — the tar is our own
-    request's response, but a compromised or misbehaving host is exactly who this guards
-    against)."""
+    the whole archive if any member is malformed, special, or would land outside it (a
+    compromised or misbehaving host is exactly who this guards against). A link that points
+    outside is not created, and git hooks and config are not written unless `allow_git_config`
+    (git would run them on this machine). Both are logged and returned as (path, reason) pairs,
+    reason "outside" or "git"."""
+    _check_tar(data)
     os.makedirs(dest, exist_ok=True)
     dest_abs = os.path.abspath(dest)
-    # Python 3.12+ has a stdlib member filter for exactly this; use it when available and
-    # keep our own boundary check either way (requires_python is 3.10, so it isn't a given).
+    # Keep these checks although Python 3.12+ has a member filter, because 3.10 is supported.
     extract_kwargs = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
     with tarfile.open(fileobj=io.BytesIO(data), mode="r") as tar:
-        for member in tar.getmembers():
-            target = os.path.abspath(os.path.join(dest, member.name))
-            if target != dest_abs and not target.startswith(dest_abs + os.sep):
-                raise ValueError(f"refusing to extract tar member outside destination: {member.name}")
+        members, outside = _check_members(tar.getmembers())
+        skipped = [(name, "outside") for name in outside]
+        if not allow_git_config:
+            root, allowed = os.path.realpath(dest_abs), []
+            for member in members:
+                parts = [p for p in member.name.split("/") if p not in ("", ".")]
+                if not _git_sensitive(root.split(os.sep) + parts, member):
+                    allowed.append(member)
+                elif not _same_on_disk(member, os.path.join(root, *parts), tar):
+                    skipped.append((member.name, "git"))
+            members = allowed
+        for member in members:
+            _check_on_disk(member, dest_abs)
+        for member in members:
+            _check_on_disk(member, dest_abs)
+            target = os.path.normpath(os.path.join(dest_abs, member.name))
+            # Replace an existing link or file, so no write goes through it.
+            if not member.isdir() and os.path.lexists(target) and (os.path.islink(target) or not os.path.isdir(target)):
+                os.remove(target)
             tar.extract(member, path=dest, **extract_kwargs)
+    for reason, what in (("outside", "link(s) that point outside the folder"), ("git", "git hook or config file(s)")):
+        paths = [path for path, why in skipped if why == reason]
+        if paths:
+            logging.getLogger(__name__).warning("%d %s were not copied: %s", len(paths), what, ", ".join(paths[:3]))
+    return skipped
