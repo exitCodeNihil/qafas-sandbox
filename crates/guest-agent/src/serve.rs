@@ -69,7 +69,8 @@ pub async fn run() -> anyhow::Result<()> {
     // a PID 1 that is root — while execs drop to uid 1000. Anything the sandbox
     // ran could then `PUT /fs/write` as root and undo the uid drop, the canaries
     // and procmon (docs/security.md M35).
-    if std::path::Path::new("/dev/vsock").exists() {
+    // Only as PID 1 and root: a cloud VM can have /dev/vsock without being a microVM.
+    if crate::init::can_restore() && std::path::Path::new("/dev/vsock").exists() {
         return serve_vsock(app, port.into()).await;
     }
 
