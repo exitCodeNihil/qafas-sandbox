@@ -1,15 +1,15 @@
 //! The outbound tunnel: parked streams on which the control plane opens connections to this API.
 
 use std::future::Future;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::upgrade::Upgraded;
-use hyper_util::client::legacy::{connect::HttpConnector, Client};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
@@ -37,7 +37,74 @@ const TIMING: Timing = Timing {
     refused: crate::join::REFUSED_RETRY,
 };
 
+pub const GRACE: Duration = Duration::from_secs(60);
+const WARN_EVERY: Duration = Duration::from_secs(60);
+
+pub struct Stats {
+    pub parked: AtomicUsize,
+    pub active: AtomicUsize,
+    pub failed: AtomicU64,
+    /// The daemon start time until the first stream opens.
+    last: Mutex<Instant>,
+    warned: Mutex<Option<Instant>>,
+    no_route: AtomicBool,
+}
+
+impl Default for Stats {
+    fn default() -> Self {
+        Self {
+            parked: Default::default(),
+            active: Default::default(),
+            failed: Default::default(),
+            last: Mutex::new(Instant::now()),
+            warned: Default::default(),
+            no_route: Default::default(),
+        }
+    }
+}
+
+struct Open<'a>(&'a Stats, &'a AtomicUsize);
+
+impl<'a> Open<'a> {
+    fn new(stats: &'a Stats, of: &'a AtomicUsize) -> Self {
+        of.fetch_add(1, Relaxed);
+        Self(stats, of)
+    }
+}
+
+impl Drop for Open<'_> {
+    fn drop(&mut self) {
+        *self.0.last.lock().unwrap() = Instant::now();
+        self.1.fetch_sub(1, Relaxed);
+    }
+}
+
+impl Stats {
+    pub fn since_last(&self) -> Duration {
+        if self.parked.load(Relaxed) + self.active.load(Relaxed) > 0 {
+            return Duration::ZERO;
+        }
+        self.last.lock().unwrap().elapsed()
+    }
+
+    /// One warning per minute for all slots, and none while a stream is open.
+    fn failure(&self, why: &str, now: Instant) -> bool {
+        self.failed.fetch_add(1, Relaxed);
+        let mut warned = self.warned.lock().unwrap();
+        if self.since_last() == Duration::ZERO || warned.is_some_and(|t| now.duration_since(t) < WARN_EVERY) {
+            return false;
+        }
+        *warned = Some(now);
+        tracing::warn!(
+            error = why,
+            "no tunnel stream to the control plane is open; it cannot reach this host. Retrying"
+        );
+        true
+    }
+}
+
 struct Tunnel {
+    stats: Arc<Stats>,
     cfg: Arc<Config>,
     http: HttpClient,
     app: Router,
@@ -54,6 +121,7 @@ enum Parked {
 pub fn spawn(
     cfg: &Arc<Config>,
     app: Router,
+    stats: Arc<Stats>,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<Option<JoinHandle<()>>> {
     if !cfg.tunnel {
@@ -63,22 +131,10 @@ pub fn spawn(
         tracing::error!("SBX_TUNNEL is on but SBX_CP_URL is not set; this host is reachable on loopback only");
         return Ok(None);
     }
-    Ok(Some(tokio::spawn(run(Tunnel { http: client(&cfg.ca_file)?, cfg: cfg.clone(), app, timing: TIMING }, stop))))
-}
-
-fn client(ca_file: &str) -> anyhow::Result<HttpClient> {
-    let mut tcp = HttpConnector::new();
-    tcp.enforce_http(false);
-    tcp.set_nodelay(true);
-    tcp.set_connect_timeout(Some(DIAL_TIMEOUT));
-    // Keepalive ends a used stream whose control plane vanished without a FIN.
-    tcp.set_keepalive(Some(Duration::from_secs(30)));
-    let https = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_tls_config(crate::tls::client_config(ca_file)?)
-        .https_or_http()
-        .enable_http1()
-        .wrap_connector(tcp);
-    Ok(Client::builder(TokioExecutor::new()).build(https))
+    let http = crate::events::http_client_with(crate::tls::client_config(&cfg.ca_file)?);
+    // The start-up checks can take minutes.
+    *stats.last.lock().unwrap() = Instant::now();
+    Ok(Some(tokio::spawn(run(Tunnel { stats, http, cfg: cfg.clone(), app, timing: TIMING }, stop))))
 }
 
 async fn run(t: Tunnel, stop: impl Future<Output = ()>) {
@@ -105,7 +161,11 @@ async fn slot(t: Arc<Tunnel>, mut stop: watch::Receiver<bool>) {
         let wait = match parked {
             Ok(Parked::Go(io)) => {
                 fails = 0;
-                tokio::spawn(serve(io, t.app.clone(), stop.clone()));
+                let (t, stop) = (t.clone(), stop.clone());
+                tokio::spawn(async move {
+                    let _open = Open::new(&t.stats, &t.stats.active);
+                    serve(io, t.app.clone(), stop).await
+                });
                 continue;
             }
             Ok(Parked::Rotate) => {
@@ -113,16 +173,13 @@ async fn slot(t: Arc<Tunnel>, mut stop: watch::Receiver<bool>) {
                 continue;
             }
             Ok(Parked::Refused(status)) => {
-                if !crate::join::removed(&t.cfg, status) {
-                    tracing::warn!(status, "tunnel refused by the control plane");
-                }
+                crate::join::refused(&t.cfg, status);
+                t.stats.failure(&format!("the control plane answered {status}"), Instant::now());
                 t.timing.refused
             }
             Err(e) => {
                 let wait = (t.timing.retry_min * (1 << fails.min(4))).min(t.timing.retry_max);
-                if fails == 0 {
-                    tracing::warn!(error = format!("{e:#}"), "tunnel stream lost; retrying");
-                }
+                t.stats.failure(&format!("{e:#}"), Instant::now());
                 fails += 1;
                 wait
             }
@@ -149,10 +206,19 @@ impl Tunnel {
         let resp = tokio::time::timeout(DIAL_TIMEOUT, self.http.request(req)).await??;
         match resp.status().as_u16() {
             101 => {}
-            s @ (401 | 403) => return Ok(Parked::Refused(s)),
-            s => anyhow::bail!("the control plane answered {s} to the tunnel request"),
+            s @ (401 | 403 | 410) => return Ok(Parked::Refused(s)),
+            s => {
+                if s == 404 && !self.stats.no_route.swap(true, Relaxed) {
+                    tracing::error!(
+                        "the control plane has no tunnel route: it is older than this worker ({}); upgrade it",
+                        proto::VERSION
+                    );
+                }
+                anyhow::bail!("the control plane answered {s} to the tunnel request")
+            }
         }
         let mut io = TokioIo::new(hyper::upgrade::on(resp).await?);
+        let _open = Open::new(&self.stats, &self.stats.parked);
 
         let mut go = [0u8; 3];
         match tokio::time::timeout(self.park_time(), io.read_exact(&mut go)).await {
@@ -195,7 +261,6 @@ mod tests {
     use crate::api::AppState;
     use crate::config::FileConfig;
     use http_body_util::{BodyExt, Empty};
-    use std::time::Instant;
     use tokio::io::{AsyncRead, AsyncWrite};
     use tokio::net::TcpListener;
     use tokio::sync::oneshot;
@@ -264,7 +329,9 @@ mod tests {
         );
         let state = AppState::new(cfg.clone(), pool, bus, Default::default());
         let (stop, rx) = oneshot::channel::<()>();
-        let t = Tunnel { http: client(&cfg.ca_file).unwrap(), cfg, app: crate::api::router(state.clone()), timing };
+        let http = crate::events::http_client_with(crate::tls::client_config(&cfg.ca_file).unwrap());
+        let (stats, app) = (state.metrics.tunnel.clone(), crate::api::router(state.clone()));
+        let t = Tunnel { stats, http, cfg, app, timing };
         let done = tokio::spawn(run(t, async move {
             let _ = rx.await;
         }));
@@ -393,7 +460,8 @@ mod tests {
     #[test]
     fn a_stream_is_parked_for_25_to_35_seconds() {
         let cfg = Arc::new(Config::resolve(FileConfig::default()));
-        let t = Tunnel { http: crate::events::http_client(), cfg, app: Router::new(), timing: TIMING };
+        let http = crate::events::http_client();
+        let t = Tunnel { stats: Default::default(), http, cfg, app: Router::new(), timing: TIMING };
         let times: Vec<_> = (0..200).map(|_| t.park_time().as_secs_f64()).collect();
         assert!(times.iter().all(|s| (25.0..=35.0).contains(s)), "{times:?}");
         assert!(times.iter().any(|s| *s < 28.0) && times.iter().any(|s| *s > 32.0), "spread out");
@@ -402,11 +470,57 @@ mod tests {
     #[tokio::test]
     async fn a_refusal_and_a_failure_back_off() {
         // Retries at 0, 300, 600 and 900 ms.
-        let n = start("401", 1, quick(), false).await.refusals("401 Unauthorized", ms(1000)).await;
-        assert!((2..=4).contains(&n), "{n} dials");
+        for (tag, status) in [("401", "401 Unauthorized"), ("410", "410 Gone")] {
+            let n = start(tag, 1, quick(), false).await.refusals(status, ms(1000)).await;
+            assert!((2..=4).contains(&n), "{status}: {n} dials");
+        }
         // Retries at 0, 100, 300 and 700 ms, then every 400 ms.
         let n = start("500", 1, quick(), false).await.refusals("500 Internal Server Error", ms(1000)).await;
         assert!((2..=4).contains(&n), "{n} dials");
+    }
+
+    #[tokio::test]
+    async fn streams_are_counted_and_a_worker_without_one_is_not_ready() {
+        let cp = start("stats", 1, quick(), false).await;
+        let stats = cp.state.metrics.tunnel.clone();
+        let counts = || (stats.parked.load(Relaxed), stats.active.load(Relaxed));
+        let becomes = |want: (usize, usize)| async move {
+            for _ in 0..250 {
+                if counts() == want {
+                    return;
+                }
+                tokio::time::sleep(ms(20)).await;
+            }
+            panic!("{:?}, not {want:?}", counts());
+        };
+        let used = cp.used().await;
+        let parked = cp.parked().await;
+        becomes((1, 1)).await;
+        assert_eq!(stats.since_last(), Duration::ZERO);
+        let page = cp.state.metrics.render(&crate::metrics::Gauges { tunnel: true, ..Default::default() });
+        for want in ["sbx_tunnel_streams{state=\"parked\"} 1", "sbx_tunnel_streams{state=\"active\"} 1"] {
+            assert!(page.contains(want), "{page}");
+        }
+
+        drop((used, parked));
+        assert!(cp.refusals("404 Not Found", ms(300)).await > 0);
+        becomes((0, 0)).await;
+        assert!(stats.failed.load(Relaxed) > 0 && stats.no_route.load(Relaxed));
+
+        assert!(crate::api::unready(&cp.state).is_none(), "a control plane restart is shorter than the grace");
+        *stats.last.lock().unwrap() = Instant::now().checked_sub(GRACE).unwrap();
+        assert!(crate::api::unready(&cp.state).unwrap().contains("control plane"));
+    }
+
+    #[test]
+    fn all_slots_together_warn_once_a_minute_and_only_without_a_stream() {
+        let (s, t0) = (Stats::default(), Instant::now());
+        let open = Open::new(&s, &s.parked);
+        assert!(!s.failure("refused", t0), "another slot still has its stream");
+        drop(open);
+        let warned = (0..=130).filter(|n| (0..4).any(|_| s.failure("refused", t0 + Duration::from_secs(*n))));
+        assert_eq!(warned.collect::<Vec<_>>(), [0, 60, 120]);
+        assert_eq!(s.failed.load(Relaxed), 1 + 131 * 4 - 3 * 3);
     }
 
     #[tokio::test]

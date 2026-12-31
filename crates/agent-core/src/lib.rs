@@ -216,6 +216,11 @@ impl Emitter {
     }
 }
 
+/// The read also answers client pings and the close.
+pub async fn hung_up(sock: &mut axum::extract::ws::WebSocket) {
+    while let Some(Ok(_)) = sock.recv().await {}
+}
+
 // ------------------------------------------------------------------ context
 
 pub struct Ctx {

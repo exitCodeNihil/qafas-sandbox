@@ -28,7 +28,19 @@ pub fn bus() -> Bus {
 /// control plane's CA (`tls::client_config`) or, for the egress proxy's event
 /// sink, exactly this daemon's own certificate (`tls::pinned_config`).
 pub fn http_client_with(tls: rustls::ClientConfig) -> HttpClient {
-    let https = hyper_rustls::HttpsConnectorBuilder::new().with_tls_config(tls).https_or_http().enable_http1().build();
+    let mut tcp = HttpConnector::new();
+    tcp.enforce_http(false);
+    tcp.set_nodelay(true);
+    tcp.set_connect_timeout(Some(Duration::from_secs(5)));
+    // Keepalive ends a connection whose peer vanished without a FIN.
+    tcp.set_keepalive(Some(Duration::from_secs(30)));
+    tcp.set_keepalive_interval(Some(Duration::from_secs(10)));
+    tcp.set_keepalive_retries(Some(3));
+    let https = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config(tls)
+        .https_or_http()
+        .enable_http1()
+        .wrap_connector(tcp);
     Client::builder(TokioExecutor::new()).build(https)
 }
 
@@ -113,6 +125,8 @@ pub fn forget_call(sandbox_id: &str) {
     CALLS.lock().expect("calls").remove(sandbox_id);
 }
 
+pub const CALL_TIMEOUT: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 10_000 });
+
 async fn send_json(http: &HttpClient, method: &str, url: &str, token: &str, body: Vec<u8>) -> anyhow::Result<u16> {
     let req = hyper::Request::builder()
         .method(method)
@@ -120,10 +134,13 @@ async fn send_json(http: &HttpClient, method: &str, url: &str, token: &str, body
         .header("content-type", "application/json")
         .header("authorization", format!("Bearer {token}"))
         .body(Full::new(Bytes::from(body)))?;
-    let resp = http.request(req).await?;
-    let status = resp.status().as_u16();
-    let _ = resp.into_body().collect().await;
-    Ok(status)
+    tokio::time::timeout(CALL_TIMEOUT, async {
+        let resp = http.request(req).await?;
+        let status = resp.status().as_u16();
+        let _ = resp.into_body().collect().await;
+        Ok(status)
+    })
+    .await?
 }
 
 // ------------------------------------------------------------------ spool
@@ -286,24 +303,25 @@ pub fn spawn_flusher(cfg: Arc<Config>, bus: Bus, http: HttpClient, metrics: Arc<
         let mut batch: Vec<Event> = Vec::new();
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         let mut since_replay = 0u32;
+        // A lifecycle change does not wait for the tick: the control plane's capacity
+        // arithmetic reads it, and on a small host a create that follows a destroy
+        // within the second would be a 503.
+        let lifecycle = |e: &Event| {
+            matches!(
+                e.r#type,
+                EventType::SandboxReady
+                    | EventType::SandboxDestroyed
+                    | EventType::SandboxStopped
+                    | EventType::SandboxStarted
+            )
+        };
         loop {
             tokio::select! {
+                _ = std::future::ready(()), if batch.iter().any(lifecycle) => {}
                 r = rx.recv() => match r {
                     Ok(e) => {
-                        // A lifecycle change does not wait for the tick: the control
-                        // plane's capacity arithmetic reads it, and on a small host a
-                        // create that follows a destroy within the second would be a 503.
-                        let lifecycle = matches!(
-                            e.r#type,
-                            EventType::SandboxReady
-                                | EventType::SandboxDestroyed
-                                | EventType::SandboxStopped
-                                | EventType::SandboxStarted
-                        );
                         batch.push(e);
-                        if !lifecycle {
-                            continue;
-                        }
+                        continue;
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         tracing::warn!(dropped = n, "event bus lagged");
@@ -326,17 +344,33 @@ pub fn spawn_flusher(cfg: Arc<Config>, bus: Bus, http: HttpClient, metrics: Arc<
             }
             let body = serde_json::to_vec(&batch).unwrap_or_default();
             batch.clear();
-            if let Posted::Failed(left) = post_batch(&http, &url, &token, body, &metrics).await {
-                for part in left {
-                    match spool_push(&spool, &part) {
-                        Ok(dropped) => metrics.spooled(1, dropped as u64),
-                        Err(e) => tracing::warn!(error = %e, "event batch lost: spool unwritable"),
-                    }
-                }
-                continue;
-            }
             since_replay = 0;
-            replay_spool(&http, &url, &token, &spool, &metrics).await;
+            let deliver = async {
+                if let Posted::Failed(left) = post_batch(&http, &url, &token, body, &metrics).await {
+                    for part in left {
+                        match spool_push(&spool, &part) {
+                            Ok(dropped) => metrics.spooled(1, dropped as u64),
+                            Err(e) => tracing::warn!(error = %e, "event batch lost: spool unwritable"),
+                        }
+                    }
+                    return;
+                }
+                replay_spool(&http, &url, &token, &spool, &metrics).await;
+            };
+            tokio::pin!(deliver);
+            // The bus is small, so read it while the control plane is slow.
+            loop {
+                tokio::select! {
+                    _ = &mut deliver => break,
+                    r = rx.recv() => match r {
+                        Ok(e) => batch.push(e),
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            tracing::warn!(dropped = n, "event bus lagged")
+                        }
+                        Err(_) => return deliver.await,
+                    },
+                }
+            }
         }
     });
 }
@@ -347,7 +381,7 @@ async fn follow(state: &crate::api::AppState, next: crate::join::Next) {
         Next::Nothing => {}
         Next::Evacuate { first } => {
             if first {
-                tracing::error!("the control plane keeps refusing this host; destroying its sandboxes");
+                tracing::error!("the control plane says that this host was removed; destroying its sandboxes");
             }
             crate::api::evacuate(state).await;
         }
@@ -374,6 +408,7 @@ pub fn spawn_registrar(cfg: Arc<Config>, http: HttpClient, state: crate::api::Ap
             // v4c: the capabilities behind `tiers`, so the Hosts page can say why.
             caps: state.host_caps.clone(),
             policy: crate::api::policy_summary(&cfg),
+            version: proto::VERSION.to_string(),
         };
         let register = || async {
             let body = serde_json::to_vec(&reg).unwrap_or_default();
@@ -382,8 +417,8 @@ pub fn spawn_registrar(cfg: Arc<Config>, http: HttpClient, state: crate::api::Ap
         let mut removal = crate::join::Removal::default();
         loop {
             let s = register().await;
-            let refused = crate::join::removed(&cfg, s);
-            follow(&state, removal.answered((200..300).contains(&s), refused, std::time::Instant::now())).await;
+            let refused = crate::join::refused(&cfg, s);
+            follow(&state, removal.answered(&cfg, s, std::time::Instant::now())).await;
             match s {
                 200..300 => break,
                 _ if refused => tokio::time::sleep(crate::join::REFUSED_RETRY).await,
@@ -396,13 +431,14 @@ pub fn spawn_registrar(cfg: Arc<Config>, http: HttpClient, state: crate::api::Ap
         let mut tick = tokio::time::interval(Duration::from_secs(10));
         loop {
             tick.tick().await;
-            let hb = Heartbeat { pool: state.pool.stats().await, sandboxes: state.list().await };
+            let hb = Heartbeat { pool: state.pool.stats().await, sandboxes: state.list().await, now: now_rfc3339() };
             let body = serde_json::to_vec(&hb).unwrap_or_default();
             let url = format!("{cp}/api/hosts/{}/heartbeat", cfg.host_id);
             let answer = send_json(&http, "PUT", &url, &cfg.host_token, body).await;
             let ok = answer.as_ref().is_ok_and(|s| (200..300).contains(s));
-            let refused = answer.as_ref().is_ok_and(|s| crate::join::removed(&cfg, *s));
-            follow(&state, removal.answered(ok, refused, std::time::Instant::now())).await;
+            let refused = answer.as_ref().is_ok_and(|s| crate::join::refused(&cfg, *s));
+            let status = *answer.as_ref().unwrap_or(&0);
+            follow(&state, removal.answered(&cfg, status, std::time::Instant::now())).await;
             match answer {
                 Ok(_) if ok => {}
                 Ok(_) if refused => tick.reset_after(crate::join::REFUSED_RETRY),
@@ -448,6 +484,10 @@ pub fn spawn_egress_rules(bus: Bus, host_id: String) {
                 }
                 Err(_) => return,
             };
+            if e.r#type == EventType::SandboxDestroyed {
+                denies.remove(&e.sandbox_id);
+                burst_reported.remove(&e.sandbox_id);
+            }
             if !matches!(e.r#type, EventType::EgressAllow | EventType::EgressDeny) {
                 continue;
             }
@@ -635,6 +675,8 @@ mod tests {
         for msg in ["bad", "auth", "fine"] {
             let data = serde_json::json!({"msg": msg});
             bus.send(new_event("h", "s", &Corr::default(), EventType::SandboxReady, data)).unwrap();
+            // Events that arrive during a call go in the next batch.
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let fine = async {
             while !got.lock().unwrap().iter().any(|b| b.contains("fine")) {
@@ -647,6 +689,42 @@ mod tests {
         };
         tokio::time::timeout(Duration::from_secs(5), fine).await.expect("stuck behind the refused batch");
         assert!(m.render(&Default::default()).contains(&batches(3)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_control_plane_that_never_answers_sends_every_event_to_the_spool() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = std::env::temp_dir().join(format!("sbx-spool-hole-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = Config::resolve(crate::config::FileConfig::default());
+        (cfg.state_dir, cfg.cp_url) = (dir.display().to_string(), Some(format!("http://{}", l.local_addr().unwrap())));
+        let (spool, bus) = (spool_path(&cfg), bus());
+        spawn_flusher(Arc::new(cfg), bus.clone(), http_client(), crate::metrics::Metrics::new());
+        let send = |ty, n: usize| {
+            bus.send(new_event("h", "s", &Corr::default(), ty, serde_json::json!({"n": n}))).unwrap();
+        };
+        send(EventType::SandboxReady, 0);
+        tokio::time::sleep(CALL_TIMEOUT / 5).await;
+        // Send more events than the bus holds while the first call hangs.
+        for n in 1..=3000 {
+            send(EventType::FileRead, n);
+            if n % 100 == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        let count = || {
+            let all = std::fs::read(&spool).unwrap_or_default();
+            let lines = all.split(|b| *b == b'\n').filter(|l| !l.is_empty());
+            lines.map(|l| serde_json::from_slice::<Vec<serde_json::Value>>(l).unwrap().len()).sum::<usize>()
+        };
+        let spooled = async {
+            while count() < 3001 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let r = tokio::time::timeout(Duration::from_secs(8), spooled).await;
+        assert!(r.is_ok(), "{} of 3001 spooled", count());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

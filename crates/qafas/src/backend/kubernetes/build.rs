@@ -151,8 +151,7 @@ impl Kubernetes {
     pub(super) async fn verify(&self, row: &SnapshotInfo, sb: &Sandbox) -> anyhow::Result<Option<String>> {
         // The guest agent reads the file, not a program of the image.
         let path = "/fs/read?path=/proc/self/mounts";
-        let (status, text) =
-            crate::backend::guest_call(&sb.connector, sb.agent_token.as_deref(), "GET", path, &Value::Null).await?;
+        let (status, text) = crate::backend::guest_ask(&sb.connector, sb.agent_token.as_deref(), path).await?;
         let table = text.split_once("\r\n\r\n").map(|(_, body)| body).unwrap_or_default();
         anyhow::ensure!(status == 200 && table.contains(" / "), "the sandbox's mount table is unreadable ({status})");
         let extra = unasked_mounts(table, &self.mounts);

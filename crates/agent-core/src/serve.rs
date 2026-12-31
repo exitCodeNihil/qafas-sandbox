@@ -41,7 +41,11 @@ async fn events_ws(State(bus): State<Bus>, ws: WebSocketUpgrade) -> axum::respon
     let mut rx = bus.subscribe();
     ws.on_upgrade(move |mut sock| async move {
         loop {
-            let ev = match rx.recv().await {
+            let next = tokio::select! {
+                ev = rx.recv() => ev,
+                _ = crate::hung_up(&mut sock) => break,
+            };
+            let ev = match next {
                 Ok(ev) => ev,
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     tracing::warn!(dropped = n, "events stream lagged");
@@ -114,6 +118,29 @@ mod tests {
                 return serde_json::from_str::<Event>(t.as_str()).unwrap().id;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_leaves_ends_its_event_stream() {
+        let ctx = Ctx::new(Hardened::default(), Emitter::null(), Rules::guest("/tmp", "/tmp/nohome"));
+        let bus = bus();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(axum::serve(l, app(ctx, bus.clone())).into_future());
+        let dial = || async { tokio_tungstenite::connect_async(format!("ws://{addr}/events/ws")).await.unwrap().0 };
+        let (mut polite, rude) = (dial().await, dial().await);
+        assert_eq!(bus.receiver_count(), 2);
+        polite.close(None).await.unwrap();
+        let end = async { while polite.next().await.is_some() {} };
+        tokio::time::timeout(std::time::Duration::from_secs(1), end).await.expect("the close is answered");
+        drop(rude);
+        for _ in 0..100 {
+            if bus.receiver_count() == 0 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("{} subscribers left", bus.receiver_count());
     }
 
     #[tokio::test]

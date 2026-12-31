@@ -872,12 +872,18 @@ pub struct HostRegister {
     /// (see `agent_core::rules::policy_summary`). Opaque to the control plane.
     #[serde(default)]
     pub policy: serde_json::Value,
+    /// Empty from an older daemon.
+    #[serde(default)]
+    pub version: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Heartbeat {
     pub pool: PoolStats,
     pub sandboxes: Vec<SandboxInfo>,
+    /// RFC 3339 with milliseconds; empty from an older daemon.
+    #[serde(default)]
+    pub now: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1081,6 +1087,18 @@ pub mod hmac_token {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_older_hosts_register_and_heartbeat_still_parse() {
+        let r: HostRegister =
+            serde_json::from_str(r#"{"host_id":"h","url":"u","backend":"podman","capacity":1}"#).unwrap();
+        assert_eq!(r.version, "");
+        let h: Heartbeat = serde_json::from_str(r#"{"pool":{},"sandboxes":[]}"#).unwrap();
+        assert_eq!(h.now, "");
+        let sent = serde_json::to_value(Heartbeat { now: "2026-12-31T08:00:00.123Z".into(), ..h }).unwrap();
+        assert_eq!(sent["now"], "2026-12-31T08:00:00.123Z");
+        assert_eq!(serde_json::to_value(HostRegister { version: "1.2.3".into(), ..r }).unwrap()["version"], "1.2.3");
+    }
 
     #[test]
     fn security_grade_is_f_on_any_boundary_failure_else_counts_hygiene() {

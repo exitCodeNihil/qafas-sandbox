@@ -904,11 +904,10 @@ impl Intercept {
             return Some(Claim::Deny(format!("port {port} is not a route port"), first));
         };
         // Allowed by being a route host; the address rules still hold.
-        let ips = ips.await;
-        if let Err(why) = ctx.policy.check_addresses(&ips) {
-            return Some(Claim::Deny(why, first));
-        }
-        Some(Claim::Tunnel(i, ips))
+        Some(match ctx.policy.check_addresses(ips.await) {
+            Ok(ips) => Claim::Tunnel(i, ips),
+            Err(why) => Claim::Deny(why, first),
+        })
     }
 
     /// A TLS server config that presents a leaf for `host` (signed by the CA,
@@ -956,7 +955,7 @@ impl Intercept {
 
 // ------------------------------------------------------------------ serving
 
-const FORBIDDEN: &[u8] =
+pub const FORBIDDEN: &[u8] =
     b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 24\r\nConnection: close\r\n\r\nblocked by egress policy";
 
 /// The proxy's hook: a refusal, or the tunnel.
@@ -2337,6 +2336,18 @@ mod tests {
         let (ctx, _) = with("lookup-none", Arc::new(|_| Box::pin(async { Ok(None) })));
         let c = ctx.intercept.clone().unwrap().claim(&ctx, peer, true, IP_HOST, 443, async { ip.to_vec() }).await;
         assert!(c.is_none(), "an address nobody has: the ordinary policy decides");
+    }
+
+    #[tokio::test]
+    async fn a_route_tunnel_never_gets_an_unspecified_address() {
+        let (ctx, _) = hook_ctx("unspecified", Some(Trust::Trusted), &[]);
+        let ip = |s: &str| -> IpAddr { s.parse().unwrap() };
+        let ic = ctx.intercept.clone().unwrap();
+        let claim = async |ips: Vec<IpAddr>| ic.claim(&ctx, ip("127.0.0.1"), true, IP_HOST, 443, async { ips }).await;
+        let c = claim(vec![ip("::"), ip("93.184.216.34"), ip("0.0.0.0")]).await;
+        assert!(matches!(c, Some(Claim::Tunnel(_, ips)) if ips == [ip("93.184.216.34")]));
+        let c = claim(vec![ip("::")]).await;
+        assert!(matches!(c, Some(Claim::Deny(r, _)) if r == "resolves only to unspecified addresses"));
     }
 
     /// Hosts no route binds go through `handle` exactly as before.

@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use anyhow::Context;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -373,6 +374,11 @@ pub trait Backend: Send + Sync {
         None
     }
 
+    /// How the guest died, or `None`; after `Some`, `alive` is false.
+    fn why_gone<'a>(&'a self, _sb: &'a Sandbox) -> BoxFut<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+
     /// `true`: the files are kept and `start` can restore this dead sandbox.
     fn keep_dead(&self, _sb: &Sandbox) -> BoxFut<'_, bool> {
         Box::pin(async { false })
@@ -472,11 +478,33 @@ pub async fn wait_healthy(conn: &Connector, timeout: std::time::Duration) -> any
     anyhow::bail!("guest-agent not healthy within {timeout:?}: {last}")
 }
 
+/// Short timeout, so a silent guest costs only seconds.
+pub async fn guest_ask(conn: &Connector, token: Option<&str>, path: &str) -> anyhow::Result<(u16, String)> {
+    let call = async {
+        let io = tokio::time::timeout(ASK_CONNECT, conn.connect()).await.context("the guest does not accept")??;
+        guest_send(io, token, "GET", path, &serde_json::Value::Null).await
+    };
+    tokio::time::timeout(ASK_TOTAL, call).await.context("the guest does not answer")?
+}
+
+const ASK_CONNECT: std::time::Duration = std::time::Duration::from_secs(2);
+pub const ASK_TOTAL: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// One request to the guest agent over the connector, without the hyper client:
 /// the connector may be a vsock handshake, and these calls happen once per
 /// sandbox. Returns the status code and body.
 pub async fn guest_call(
     conn: &Connector,
+    token: Option<&str>,
+    method: &str,
+    path: &str,
+    body: &serde_json::Value,
+) -> anyhow::Result<(u16, String)> {
+    guest_send(conn.connect().await?, token, method, path, body).await
+}
+
+async fn guest_send(
+    mut s: Conn,
     token: Option<&str>,
     method: &str,
     path: &str,
@@ -488,7 +516,6 @@ pub async fn guest_call(
         Some(t) => format!("{}: {t}\r\n", proto::HDR_AGENT_TOKEN),
         None => String::new(),
     };
-    let mut s = conn.connect().await?;
     s.write_all(
         format!("{method} {path} HTTP/1.0\r\nHost: sbx\r\n{auth}content-type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
             .as_bytes(),
@@ -514,7 +541,10 @@ async fn guest_ok(
     path: &str,
     body: &serde_json::Value,
 ) -> anyhow::Result<()> {
-    let (status, text) = guest_call(conn, token, method, path, body).await?;
+    let call = guest_call(conn, token, method, path, body);
+    let (status, text) = tokio::time::timeout(std::time::Duration::from_secs(30), call)
+        .await
+        .with_context(|| format!("{path}: the guest does not answer"))??;
     if (200..300).contains(&status) {
         return Ok(());
     }
@@ -560,11 +590,24 @@ pub async fn set_limits(conn: &Connector, token: Option<&str>, l: &proto::Sandbo
 /// so nothing is ever asked of the workload. A guest image without the route
 /// answers 404 and the sandbox simply reports no usage.
 pub async fn guest_usage(conn: &Connector, token: Option<&str>) -> Option<proto::SandboxUsage> {
-    let (status, text) = guest_call(conn, token, "GET", "/usage", &serde_json::Value::Null).await.ok()?;
+    let (status, text) = guest_ask(conn, token, "/usage").await.ok()?;
     if !(200..300).contains(&status) {
         return None;
     }
     serde_json::from_str(text.split("\r\n\r\n").nth(1)?).ok()
+}
+
+pub async fn command_running(conn: &Connector, token: Option<&str>, sid: &str, cid: &str) -> anyhow::Result<bool> {
+    let path = format!("/sessions/{sid}");
+    let (status, text) = guest_ask(conn, token, &path).await?;
+    match status {
+        404 => Ok(false),
+        200..=299 => {
+            let s: proto::SessionInfo = serde_json::from_str(text.split("\r\n\r\n").nth(1).unwrap_or_default())?;
+            Ok(s.commands.iter().any(|c| c.command_id == cid && c.state == proto::CommandState::Running))
+        }
+        _ => anyhow::bail!("{path} returned {status}"),
+    }
 }
 
 /// v3. After a restore the guest is a clone: same kernel state, new identity.

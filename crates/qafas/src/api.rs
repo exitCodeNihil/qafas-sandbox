@@ -8,7 +8,7 @@
 //! `send()` is identical, which is why `/exec` behaves the same on all three.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use axum::extract::ws::{Message as AxMsg, WebSocket, WebSocketUpgrade};
@@ -18,6 +18,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
+use http_body_util::BodyExt;
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use proto::{
@@ -48,6 +49,8 @@ pub struct Live {
     pub backend: Arc<dyn Backend>,
     /// Unix millis of the last request. The reaper reads it; the proxy writes it.
     pub last_activity: AtomicI64,
+    in_flight: std::sync::Mutex<BTreeMap<u64, Work>>,
+    reaping: std::sync::atomic::AtomicBool,
     pub ttl_secs: u64,
     /// v3.
     pub name: String,
@@ -105,9 +108,18 @@ impl Live {
     pub fn running(&self) -> bool {
         matches!(self.state(), SandboxState::Ready | SandboxState::Busy | SandboxState::Creating)
     }
-    /// v4. Seconds since the last request (§3a).
+    fn in_flight(&self) -> usize {
+        self.in_flight.lock().expect("in flight").len()
+    }
+    fn idle_ms(&self, now: i64) -> i64 {
+        // Read this before `last_activity`: a guard stamps that, then leaves the map.
+        if self.in_flight() > 0 && self.running() {
+            return 0;
+        }
+        (now - self.last_activity.load(Ordering::Relaxed)).max(0)
+    }
     pub fn idle_secs(&self, now: i64) -> u64 {
-        ((now - self.last_activity.load(Ordering::Relaxed)).max(0) / 1000) as u64
+        (self.idle_ms(now) / 1000) as u64
     }
     /// v4. Seconds since the last start or create *while running*: `changed_ms`
     /// is set by every transition, and by create for the first one.
@@ -116,6 +128,32 @@ impl Live {
             true => ((now - self.changed_ms()).max(0) / 1000) as u64,
             false => 0,
         }
+    }
+}
+
+/// While one exists, `auto_stop` and the idle TTL do not fire.
+struct InFlight(Arc<Live>, u64);
+
+struct Work {
+    corr: Corr,
+    /// Start time of a session command that no request reports the end of.
+    command: Option<i64>,
+}
+
+impl InFlight {
+    fn new(l: &Arc<Live>, corr: &Corr, command: Option<i64>) -> Self {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        l.in_flight.lock().expect("in flight").insert(n, Work { corr: corr.clone(), command });
+        l.last_activity.store(now_ms(), Ordering::Relaxed);
+        Self(l.clone(), n)
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.last_activity.store(now_ms(), Ordering::Relaxed);
+        self.0.in_flight.lock().expect("in flight").remove(&self.1);
     }
 }
 
@@ -145,6 +183,9 @@ pub struct AppState {
     pub scans: Arc<crate::scan::Scans>,
     /// v4c. What `doctor` found: sent at registration, served by `GET /caps`.
     pub host_caps: proto::HostCaps,
+    closing: tokio::sync::watch::Sender<bool>,
+    /// Ping interval; a client silent for twice this time is gone.
+    ws_ping: std::time::Duration,
 }
 
 impl AppState {
@@ -178,10 +219,13 @@ impl AppState {
             tls_fingerprint: String::new(),
             revoked: Default::default(),
             host_caps: Default::default(),
+            closing: tokio::sync::watch::channel(false).0,
+            ws_ping: std::time::Duration::from_secs(30),
         }
     }
 
     fn info(&self, l: &Live) -> SandboxInfo {
+        let now = now_ms();
         SandboxInfo {
             id: l.sb.id.clone(),
             backend: l.backend.name().to_string(),
@@ -194,7 +238,7 @@ impl AppState {
             endpoint: self.endpoint(&l.sb.id),
             host_id: Some(self.cfg.host_id.clone()),
             isolation: l.isolation.as_str().to_string(),
-            last_activity: Some(rfc3339_millis(l.last_activity.load(Ordering::Relaxed))),
+            last_activity: Some(rfc3339_millis(now - l.idle_ms(now))),
             name: l.name.clone(),
             labels: l.labels.clone(),
             state_changed_at: Some(rfc3339_millis(l.changed_ms())),
@@ -202,8 +246,8 @@ impl AppState {
             auto_archive_secs: l.auto_archive_secs,
             auto_delete_secs: l.auto_delete_secs,
             max_age_secs: l.max_age_secs,
-            idle_secs: l.idle_secs(now_ms()),
-            running_secs: l.running_secs(now_ms()),
+            idle_secs: l.idle_secs(now),
+            running_secs: l.running_secs(now),
             size: l.size.clone(),
             limits: Some(l.limits),
             enforcement: l.enforcement.clone(),
@@ -216,12 +260,25 @@ impl AppState {
         self.live.lock().await.get(id).cloned()
     }
 
-    /// Write this sandbox's row of the persisted table (`livetable`). Best
-    /// effort: a table we cannot write costs a restart its stopped sandboxes,
-    /// which is exactly where we were before the table existed — never a 500.
-    pub fn persist(&self, l: &Live) {
-        if let Err(e) = crate::livetable::write(&self.cfg, l) {
-            tracing::warn!(error = %e, sandbox_id = %l.sb.id, "sandbox table write failed");
+    /// Write this sandbox's row of the persisted table (`livetable`).
+    /// A failed write keeps the old record.
+    pub fn persist(&self, l: &Live) -> std::io::Result<()> {
+        let r = crate::livetable::write(&self.cfg, l);
+        self.record_written(&r);
+        r
+    }
+
+    fn record_written(&self, r: &std::io::Result<()>) {
+        static SAID: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        self.metrics.state_unwritable.store(r.is_err(), Ordering::Relaxed);
+        let Err(e) = r else { return };
+        let mut said = SAID.lock().expect("said");
+        if said.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60)) {
+            *said = Some(std::time::Instant::now());
+            tracing::error!(
+                error = %e, dir = %crate::livetable::dir(&self.cfg).display(),
+                "sandbox records cannot be written; a restart can lose sandboxes. Free space in the state directory",
+            );
         }
     }
 
@@ -248,6 +305,8 @@ impl AppState {
             isolation: rec.isolation,
             backend,
             last_activity: AtomicI64::new(now_ms()),
+            in_flight: Default::default(),
+            reaping: Default::default(),
             ttl_secs: rec.ttl_secs,
             name: rec.name.clone(),
             labels: rec.labels.clone(),
@@ -271,7 +330,7 @@ impl AppState {
             op: Mutex::new(()),
         });
         if crashed {
-            self.persist(&l);
+            let _ = self.persist(&l);
             let corr = Corr { pi_session: rec.pi_session.clone(), tool_call_id: String::new() };
             self.emit(&rec.id, &corr, EventType::SandboxStopped, json!({"reason": "daemon_restart"}));
         }
@@ -294,11 +353,11 @@ impl AppState {
     /// A request on its way to the guest: the idle clock restarts, and its tool
     /// call becomes the one this sandbox's `egress.*` is attributed to. Under the
     /// live lock, so a destroy's `forget_call` cannot be overtaken by it.
-    async fn touch(&self, id: &str, corr: &Corr) {
-        if let Some(l) = self.live.lock().await.get(id) {
-            l.last_activity.store(now_ms(), Ordering::Relaxed);
-            crate::events::note_call(id, corr);
-        }
+    async fn touch(&self, id: &str, corr: &Corr) -> Option<InFlight> {
+        let live = self.live.lock().await;
+        let busy = InFlight::new(live.get(id)?, corr, None);
+        crate::events::note_call(id, corr);
+        Some(busy)
     }
 
     /// The shared proxies' view of one peer address (`proxy::PeerLookup`). A
@@ -377,6 +436,7 @@ impl FromRequestParts<AppState> for Auth {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
         // Unauthenticated from a loopback peer, bearer `SBX_TOKEN` otherwise (§3 v4).
         .route("/metrics", get(metrics))
         .route("/pool", get(pool_stats))
@@ -428,6 +488,20 @@ async fn healthz(State(st): State<AppState>) -> Json<QafasHealthz> {
 /// Prometheus text (§3). v4: unauthenticated from loopback — a scraper on the
 /// box — and bearer `SBX_TOKEN` from anywhere else, because a worker that serves
 /// the remote tier listens on 0.0.0.0.
+/// `/healthz` shows that the daemon runs; this shows that it can be used.
+async fn readyz(State(st): State<AppState>) -> Response {
+    match unready(&st) {
+        None => "ready".into_response(),
+        Some(why) => (StatusCode::SERVICE_UNAVAILABLE, why).into_response(),
+    }
+}
+
+pub fn unready(st: &AppState) -> Option<String> {
+    let gap = st.metrics.tunnel.since_last();
+    (st.cfg.tunnel && gap >= crate::tunnel::GRACE)
+        .then(|| format!("no tunnel stream to the control plane for {} s", gap.as_secs()))
+}
+
 async fn metrics(State(st): State<AppState>, req: Request) -> Response {
     // Open only when the daemon itself is bound to loopback (the dev machine). A
     // worker listening on 0.0.0.0 always wants the token: the peer address is
@@ -443,7 +517,11 @@ async fn metrics(State(st): State<AppState>, req: Request) -> Response {
             .into_response();
     }
     let now = now_ms();
-    let mut g = Gauges { tiers: st.caps.tiers().iter().map(|t| t.to_string()).collect(), ..Default::default() };
+    let mut g = Gauges {
+        tunnel: st.cfg.tunnel,
+        tiers: st.caps.tiers().iter().map(|t| t.to_string()).collect(),
+        ..Default::default()
+    };
     for l in st.live.lock().await.values() {
         let tier = l.isolation.as_str().to_string();
         *g.sandboxes.entry((tier.clone(), state_name(l.state()))).or_default() += 1;
@@ -859,13 +937,19 @@ async fn create_inner(st: AppState, headers: HeaderMap, body: axum::body::Bytes)
         isolation: decision.tier,
         backend,
         last_activity: AtomicI64::new(now_ms()),
+        in_flight: Default::default(),
+        reaping: Default::default(),
         ttl_secs: req.ttl_secs.unwrap_or(st.cfg.ttl_secs),
     });
-    st.live.lock().await.insert(id, live.clone());
-    spawn_guest_events(st.clone(), live.clone(), events);
+    st.live.lock().await.insert(id.clone(), live.clone());
     // From here the sandbox outlives this process: the table is what the next
     // start re-adopts a `stopped` or `archived` one from.
-    st.persist(&live);
+    if let Err(e) = st.persist(&live) {
+        destroy_inner(&st, &id, "create_failed").await;
+        let e = anyhow::Error::from(e).context("the sandbox record cannot be written to the state directory");
+        return create_failed(&st, &id, &corr, &template, e);
+    }
+    spawn_guest_events(st.clone(), live.clone(), events);
     // v5.1: the 201 carries the record itself, so the control plane never has to
     // re-derive the name or the timer defaults from what the client sent.
     let resp = CreateSandboxResp { info: Some(Box::new(st.info(&live))), ..resp };
@@ -1000,7 +1084,7 @@ async fn transition(st: &AppState, l: &Arc<Live>, verb: Verb, reason: &str) -> a
             if from != SandboxState::Stopped {
                 l.backend.stop(&l.sb).await?;
                 l.set_state(SandboxState::Stopped);
-                st.persist(l);
+                let _ = st.persist(l);
                 st.emit(&id, &corr, EventType::SandboxStopped, json!({"reason": reason}));
             }
             l.backend.archive(&l.sb).await?
@@ -1040,7 +1124,7 @@ async fn transition(st: &AppState, l: &Arc<Live>, verb: Verb, reason: &str) -> a
     }
     l.set_state(to);
     l.last_activity.store(now_ms(), Ordering::Relaxed);
-    st.persist(l);
+    let _ = st.persist(l);
     let ms = started.elapsed().as_millis() as u64;
     st.emit(&id, &corr, ty, json!({"reason": reason, "duration_ms": ms}));
     tracing::info!(sandbox_id = %id, from = %state_name(from), to = %state_name(to), reason, ms, "lifecycle");
@@ -1230,10 +1314,32 @@ async fn died(st: &AppState, l: &Arc<Live>) -> bool {
     if let Some(d) = &detail {
         data["detail"] = d.as_str().into();
     }
+    let session = Corr { pi_session: l.pi_session.clone(), tool_call_id: String::new() };
+    let (only, commands) = {
+        let work = l.in_flight.lock().expect("in flight");
+        let only = (work.len() == 1).then(|| work.values().next().map(|w| w.corr.clone())).flatten();
+        let commands: Vec<_> = work.values().filter_map(|w| Some((w.corr.clone(), w.command?))).collect();
+        (only.filter(|c| !c.tool_call_id.is_empty()).unwrap_or(session), commands)
+    };
+    // ponytail: a group OOM kill also ends the guest agent; upgrade: a memory watchdog in it.
+    if detail.as_deref() == Some(OOM) {
+        let data = json!({
+            "rule": proto::rules::RESOURCE_LIMIT,
+            "severity": "low",
+            "msg": format!("memory limit {} MiB hit (oom_kill)", l.limits.mem_mib),
+            "resource": "memory",
+            "limit_mib": l.limits.mem_mib,
+            "scope": "sandbox",
+        });
+        st.emit(&l.sb.id, &only, EventType::SecurityAlert, data);
+    }
+    for (corr, since) in commands {
+        exec_cut(st, &l.sb.id, &corr, now_ms() - since, detail.as_deref().unwrap_or("the sandbox died"));
+    }
     if l.auto_delete_secs != Some(0) && l.backend.keep_dead(&l.sb).await {
         tracing::warn!(sandbox_id = %l.sb.id, detail, "sandbox died; stopped, its files are kept");
         l.set_state(SandboxState::Stopped);
-        st.persist(l);
+        let _ = st.persist(l);
         let corr = Corr { pi_session: l.pi_session.clone(), tool_call_id: String::new() };
         st.emit(&l.sb.id, &corr, EventType::SandboxStopped, data);
         return false;
@@ -1253,6 +1359,35 @@ async fn died(st: &AppState, l: &Arc<Live>) -> bool {
     destroy_with(st, &l.sb.id, data).await
 }
 
+const OOM: &str = "OOMKilled";
+
+fn exec_cut(st: &AppState, id: &str, corr: &Corr, ms: i64, why: &str) {
+    st.emit(id, corr, EventType::ExecEnd, json!({"exit": null, "duration_ms": ms, "bytes_out": 0, "error": why}));
+}
+
+/// Returns why the sandbox died, after it is stopped or gone.
+async fn guest_gone(st: &AppState, busy: Option<&InFlight>) -> Option<String> {
+    let l = &busy?.0;
+    let why = l.backend.why_gone(&l.sb).await?;
+    died(st, l).await;
+    let _ = l.op.lock().await;
+    let what = match why.as_str() {
+        OOM => format!("the sandbox ran out of memory and was stopped (limit {} MiB)", l.limits.mem_mib),
+        _ => format!("the sandbox was stopped by the cluster ({why})"),
+    };
+    Some(match l.state() {
+        SandboxState::Stopped => format!("{what}; its files are kept, and the next command starts it again"),
+        _ => format!("{what}; it is gone, with its files: create a new one"),
+    })
+}
+
+async fn guest_failed(st: &AppState, busy: Option<&InFlight>, e: &anyhow::Error) -> (String, Response) {
+    match guest_gone(st, busy).await {
+        Some(why) => (why.clone(), (StatusCode::BAD_GATEWAY, Json(json!({"error": why}))).into_response()),
+        None => (e.to_string(), (StatusCode::BAD_GATEWAY, e.to_string()).into_response()),
+    }
+}
+
 /// Timer loop (§3a): idle stop, idle TTL, archive, delete, max age. Every 5 s,
 /// because the smallest useful timer a harness sets is measured in seconds and
 /// a sandbox that outlives its `auto_stop` by four seconds costs nothing.
@@ -1261,56 +1396,84 @@ pub fn spawn_reaper(st: AppState) {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
         loop {
             tick.tick().await;
-            st.pool.backend().reconcile().await;
-            let now = now_ms();
-            let all: Vec<Arc<Live>> = st.live.lock().await.values().cloned().collect();
-            for l in all {
-                if died(&st, &l).await {
-                    continue;
-                }
-                // v5 §3a: the usage sample rides the tick that is already
-                // talking to every live sandbox, so it costs one extra call.
-                // v5.1: a *busy* sandbox pushes its own every 2 s on the event
-                // stream (`spawn_guest_events`); this pull is what covers an
-                // idle one, which pushes nothing at all.
-                if l.running() {
-                    if let Some(u) = l.backend.usage(&l.sb).await {
-                        *l.usage.lock().expect("usage") = Some(u);
-                    }
-                }
-                long_running(&st, &l, now);
-                let Some((verb, reason)) = due(
-                    now,
-                    l.state(),
-                    l.isolation == Isolation::Remote,
-                    now - l.last_activity.load(Ordering::Relaxed),
-                    now - l.changed_ms(),
-                    now - l.created_ms,
-                    l.ttl_secs,
-                    l.auto_stop_secs,
-                    l.auto_archive_secs,
-                    l.auto_delete_secs,
-                    l.max_age_secs,
-                ) else {
-                    continue;
-                };
-                match verb {
-                    None => {
-                        tracing::info!(sandbox_id = %l.sb.id, reason, "timer expired; destroying");
-                        destroy_inner(&st, &l.sb.id, reason).await;
-                    }
-                    Some(v) => {
-                        if let Err(e) = transition(&st, &l, v, reason).await {
-                            tracing::warn!(sandbox_id = %l.sb.id, error = %e, ?v, "timer transition failed");
-                            // A stop that cannot snapshot must not be retried every
-                            // 5 s forever; the idle TTL still ends the sandbox.
-                            l.last_activity.store(now, Ordering::Relaxed);
-                        }
-                    }
-                }
-            }
+            reap(&st, now_ms()).await;
         }
     });
+}
+
+/// v5 §3a: a *busy* sandbox pushes its usage every 2 s on the event stream
+/// (`spawn_guest_events`); this pull covers an idle one, which pushes nothing.
+pub fn spawn_usage(st: AppState) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            pull_usage(&st).await;
+        }
+    });
+}
+
+async fn pull_usage(st: &AppState) {
+    let all: Vec<Arc<Live>> = st.live.lock().await.values().filter(|l| l.running()).cloned().collect();
+    let pulls = futures_util::stream::iter(all).for_each_concurrent(16, |l| async move {
+        if let Some(u) = l.backend.usage(&l.sb).await {
+            *l.usage.lock().expect("usage") = Some(u);
+        }
+    });
+    pulls.await
+}
+
+async fn reap(st: &AppState, now: i64) -> Vec<tokio::task::JoinHandle<()>> {
+    st.pool.backend().reconcile().await;
+    let all: Vec<Arc<Live>> = st.live.lock().await.values().cloned().collect();
+    let free = all.into_iter().filter(|l| !l.reaping.swap(true, Ordering::AcqRel));
+    free.map(|l| {
+        let st = st.clone();
+        tokio::spawn(async move {
+            reap_one(&st, &l, now).await;
+            l.reaping.store(false, Ordering::Release);
+        })
+    })
+    .collect()
+}
+
+async fn reap_one(st: &AppState, l: &Arc<Live>, now: i64) {
+    if died(st, l).await {
+        return;
+    }
+    long_running(st, l, now);
+    let Some((verb, reason)) = due(
+        now,
+        l.state(),
+        l.isolation == Isolation::Remote,
+        l.idle_ms(now),
+        now - l.changed_ms(),
+        now - l.created_ms,
+        l.ttl_secs,
+        l.auto_stop_secs,
+        l.auto_archive_secs,
+        l.auto_delete_secs,
+        l.max_age_secs,
+    ) else {
+        return;
+    };
+    match verb {
+        None => {
+            tracing::info!(sandbox_id = %l.sb.id, reason, "timer expired; destroying");
+            destroy_inner(st, &l.sb.id, reason).await;
+        }
+        // Do not make `max_age` wait behind another verb.
+        Some(_) if l.op.try_lock().is_err() => {}
+        Some(v) => {
+            if let Err(e) = transition(st, l, v, reason).await {
+                tracing::warn!(sandbox_id = %l.sb.id, error = %format!("{e:#}"), ?v, "timer transition failed");
+                // A stop that cannot snapshot must not be retried every
+                // 5 s forever; the idle TTL still ends the sandbox.
+                l.last_activity.store(now, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 // ------------------------------------------------------------------ v3 snapshots
@@ -1612,7 +1775,7 @@ async fn preview_proxy(State(st): State<AppState>, req: Request) -> Response {
         Ok(c) => c,
         Err(r) => return r,
     };
-    st.touch(&id, &Corr::default()).await;
+    let busy = st.touch(&id, &Corr::default()).await;
     // A macOS native sandbox's server listens on the host's loopback and its shim
     // is not allowed to dial loopback (policy/seatbelt.sb.tmpl), so qafas, which
     // is outside the sandbox, connects to the port itself. On Linux the server
@@ -1631,14 +1794,14 @@ async fn preview_proxy(State(st): State<AppState>, req: Request) -> Response {
     agent_core::proxy::strip_client_auth(&mut parts.headers);
     if parts.headers.get(axum::http::header::UPGRADE).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket")) {
         return match WebSocketUpgrade::from_request_parts(&mut parts, &st).await {
-            Ok(ws) => ws.on_upgrade(move |c| relay(st, id, conn, token, agent_path, Corr::default(), c)),
+            Ok(ws) => ws.on_upgrade(move |c| relay(st, id, conn, token, agent_path, Corr::default(), busy, c)),
             Err(e) => e.into_response(),
         };
     }
     let pq = if query.is_empty() { format!("/{agent_path}") } else { format!("/{agent_path}?{query}") };
     match send(&st, &conn, token.as_deref(), &pq, Request::from_parts(parts, body)).await {
-        Ok(r) => r,
-        Err(e) => (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+        Ok(r) => held(r, busy),
+        Err(e) => guest_failed(&st, busy.as_ref(), &e).await.1,
     }
 }
 
@@ -1737,7 +1900,7 @@ async fn internal_peer(State(st): State<AppState>, auth: Auth, uri: Uri) -> Resp
 }
 
 async fn events_ws(State(st): State<AppState>, a: Auth, ws: WebSocketUpgrade) -> Response {
-    stream_events(st, a, ws)
+    stream_events(st, a, None, ws)
 }
 
 /// A tunnel host is reachable only under `/sandboxes/{id}/`, so it needs its own stream.
@@ -1750,33 +1913,74 @@ async fn sandbox_events_ws(
     if !auth.allows(&id) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    stream_events(st, Auth { admin: false, sandbox: Some(id) }, ws)
+    stream_events(st, Auth { admin: false, sandbox: Some(id.clone()) }, Some(id), ws)
 }
 
-fn stream_events(st: AppState, a: Auth, ws: WebSocketUpgrade) -> Response {
-    ws.on_upgrade(move |mut sock| async move {
-        let mut rx = st.bus.subscribe();
+fn stream_events(st: AppState, a: Auth, only: Option<String>, ws: WebSocketUpgrade) -> Response {
+    let mut rx = st.bus.subscribe();
+    ws.on_upgrade(move |sock| async move {
+        let (mut tx, mut client) = sock.split();
+        let mut closing = st.closing.subscribe();
+        let gone_after = st.ws_ping * 2;
+        let mut heard = tokio::time::Instant::now();
+        let mut tick = tokio::time::interval_at(heard + st.ws_ping, st.ws_ping);
         loop {
-            let ev = match rx.recv().await {
-                Ok(ev) => ev,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::warn!(dropped = n, "client event stream lagged");
-                    continue;
+            let (msg, last) = tokio::select! {
+                biased;
+                m = client.next() => match m {
+                    // The next read after a Close sends the answer.
+                    Some(Ok(_)) => {
+                        heard = tokio::time::Instant::now();
+                        continue;
+                    }
+                    _ => return,
+                },
+                ev = rx.recv() => {
+                    let ev = match ev {
+                        Ok(ev) => ev,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                            tracing::warn!(dropped = n, "client event stream lagged");
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    // A scoped token streams its own sandbox only; host-level events
+                    // (empty `sandbox_id`) stay with the admin.
+                    if !a.allows(&ev.sandbox_id) {
+                        continue;
+                    }
+                    let Ok(txt) = serde_json::to_string(&ev) else { continue };
+                    (AxMsg::Text(txt.into()), only.is_some() && ev.r#type == EventType::SandboxDestroyed)
                 }
-                Err(_) => break,
+                _ = tick.tick() => {
+                    let destroyed = match &only {
+                        Some(id) => st.live_get(id).await.is_none(),
+                        None => false,
+                    };
+                    if destroyed || heard.elapsed() >= gone_after {
+                        break;
+                    }
+                    (AxMsg::Ping(Default::default()), false)
+                }
+                _ = async { drop(closing.wait_for(|c| *c).await) } => break,
             };
-            // A scoped token streams its own sandbox only; host-level events
-            // (empty `sandbox_id`) stay with the admin.
-            if !a.allows(&ev.sandbox_id) {
-                continue;
+            if !matches!(tokio::time::timeout(gone_after, tx.send(msg)).await, Ok(Ok(()))) {
+                return;
             }
-            let Ok(txt) = serde_json::to_string(&ev) else { continue };
-            if sock.send(AxMsg::Text(txt.into())).await.is_err() {
+            if last {
                 break;
             }
         }
+        // Drop a client that does not answer the close.
+        let _ = tokio::time::timeout(CLOSE_WAIT, async {
+            let _ = tx.close().await;
+            while let Some(Ok(_)) = client.next().await {}
+        })
+        .await;
     })
 }
+
+const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 type GuestEvents = tokio_tungstenite::WebSocketStream<Conn>;
 
@@ -2005,7 +2209,7 @@ async fn agent_http(
         Err(r) => return r,
     };
     let corr = Corr::from_headers(req.headers());
-    st.touch(&id, &corr).await;
+    let busy = st.touch(&id, &corr).await;
     let started = std::time::Instant::now();
     let method = req.method().clone();
     let path = query_path(req.uri());
@@ -2045,15 +2249,20 @@ async fn agent_http(
         req
     };
 
+    let session = rest.strip_prefix("sessions/").and_then(|r| r.strip_suffix("/exec"));
     let resp = match send(&st, &conn, token.as_deref(), &pq, req).await {
         Ok(r) => r,
         Err(e) => {
-            st.emit(&id, &corr, EventType::Error, json!({"msg": e.to_string()}));
-            return (StatusCode::BAD_GATEWAY, e.to_string()).into_response();
+            let (why, answer) = guest_failed(&st, busy.as_ref(), &e).await;
+            st.emit(&id, &corr, EventType::Error, json!({"msg": why}));
+            if method == axum::http::Method::POST && (rest == "exec" || session.is_some()) {
+                exec_cut(&st, &id, &corr, started.elapsed().as_millis() as i64, &why);
+            }
+            return answer;
         }
     };
 
-    match (rest.as_str(), &method) {
+    let resp = match (rest.as_str(), &method) {
         ("exec", &axum::http::Method::POST) => {
             let (parts, body) = resp.into_parts();
             let bytes = axum::body::to_bytes(body, 64 * 1024 * 1024).await.unwrap_or_default();
@@ -2079,8 +2288,55 @@ async fn agent_http(
             st.emit(&id, &corr, EventType::FileWrite, json!({"path": path, "bytes": req_bytes}));
             resp
         }
+        // An `async` session command continues without a request.
+        _ if session.is_some() && resp.status() == StatusCode::ACCEPTED => {
+            let (parts, body) = resp.into_parts();
+            let bytes = axum::body::to_bytes(body, 64 * 1024).await.unwrap_or_default();
+            let started: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            if let (Some(sid), Some(cid), Some(b)) = (session, started["command_id"].as_str(), &busy) {
+                hold_command(st.clone(), InFlight::new(&b.0, &corr, Some(now_ms())), sid.to_string(), cid.to_string());
+            }
+            Response::from_parts(parts, axum::body::Body::from(bytes))
+        }
         _ => resp,
-    }
+    };
+    held(resp, busy)
+}
+
+fn held(resp: Response, busy: Option<InFlight>) -> Response {
+    resp.map(|b| {
+        axum::body::Body::new(b.map_frame(move |f| {
+            let _ = &busy;
+            f
+        }))
+    })
+}
+
+const COMMAND_POLL: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 50 } else { 5000 });
+/// Stop the wait after this many polls in a row fail, because a loaded guest can miss one.
+const COMMAND_MISSES: u32 = 12;
+
+fn hold_command(st: AppState, busy: InFlight, sid: String, cid: String) {
+    tokio::spawn(async move {
+        let l = &busy.0;
+        let mut misses = 0;
+        while misses < COMMAND_MISSES {
+            tokio::time::sleep(COMMAND_POLL).await;
+            if st.live_get(&l.sb.id).await.is_none() {
+                return;
+            }
+            // A microVM command continues after a resume or a wake.
+            if !l.running() {
+                continue;
+            }
+            match crate::backend::command_running(&l.sb.connector, l.sb.agent_token.as_deref(), &sid, &cid).await {
+                Ok(true) => misses = 0,
+                Ok(false) => return,
+                Err(_) => misses += 1,
+            }
+        }
+        tracing::warn!(sandbox_id = %l.sb.id, sid, cid, "guest does not answer for a running command; not held");
+    });
 }
 
 async fn agent_ws(
@@ -2101,11 +2357,13 @@ async fn agent_ws(
         Err(r) => return r,
     };
     let corr = Corr::from_headers(&headers);
-    st.touch(&id, &corr).await;
+    let busy = st.touch(&id, &corr).await;
     // Everything after `/agent` is the agent path.
     let rest = uri.path().split_once("/agent/").map(|(_, r)| r.to_string()).unwrap_or_default();
-    ws.on_upgrade(move |client| relay(st, id, conn, token, rest, corr, client))
+    ws.on_upgrade(move |client| relay(st, id, conn, token, rest, corr, busy, client))
 }
+
+const RELAY_DIAL: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 300 } else { 30_000 });
 
 #[allow(clippy::too_many_arguments)]
 async fn relay(
@@ -2115,15 +2373,9 @@ async fn relay(
     token: Option<String>,
     rest: String,
     corr: Corr,
+    busy: Option<InFlight>,
     client: WebSocket,
 ) {
-    let io = match conn.connect().await {
-        Ok(io) => io,
-        Err(e) => {
-            st.emit(&id, &corr, EventType::Error, json!({"msg": e.to_string()}));
-            return;
-        }
-    };
     // The correlation headers have to reach the agent too: in-guest telemetry
     // attributes a grandchild to the tool call by reading them off this upgrade.
     let mut request = match tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
@@ -2142,10 +2394,18 @@ async fn relay(
     if let Some(Ok(t)) = token.as_deref().map(str::parse) {
         request.headers_mut().insert(proto::HDR_AGENT_TOKEN, t);
     }
-    let upstream = match tokio_tungstenite::client_async(request, io).await {
-        Ok((s, _)) => s,
+    let dial = async {
+        let io = conn.connect().await?;
+        anyhow::Ok(
+            tokio_tungstenite::client_async(request, io).await.map_err(|e| anyhow::anyhow!("ws upgrade: {e}"))?.0,
+        )
+    };
+    // The relay sees a client hang-up only when it runs, so the dial needs its own end.
+    let dialled = tokio::time::timeout(RELAY_DIAL, dial).await;
+    let upstream = match dialled.unwrap_or_else(|_| Err(anyhow::anyhow!("ws upgrade: timed out"))) {
+        Ok(s) => s,
         Err(e) => {
-            st.emit(&id, &corr, EventType::Error, json!({"msg": format!("ws upgrade: {e}")}));
+            st.emit(&id, &corr, EventType::Error, json!({"msg": e.to_string()}));
             return;
         }
     };
@@ -2154,13 +2414,25 @@ async fn relay(
     let (mut uw, mut ur) = upstream.split();
     let started = std::time::Instant::now();
     let is_exec = rest == "exec/ws";
+    let running = std::sync::atomic::AtomicBool::new(false);
+    let bytes_out = std::sync::atomic::AtomicUsize::new(0);
+    let ended = |f: &str| {
+        if let Ok(ExecFrame::Exit { code, duration_ms, .. }) = serde_json::from_str::<ExecFrame>(f) {
+            running.store(false, Ordering::Relaxed);
+            let data =
+                json!({"exit": code, "duration_ms": duration_ms, "bytes_out": bytes_out.load(Ordering::Relaxed)});
+            st.emit(&id, &corr, EventType::ExecEnd, data);
+        }
+    };
 
+    // Both return `true` if the client left.
     let c2u = async {
         while let Some(Ok(m)) = cr.next().await {
             if is_exec {
                 if let AxMsg::Text(t) = &m {
                     // The `start` frame is the streaming equivalent of a POST body.
                     if let Ok(ExecFrame::Start { cmd, cwd, pty, .. }) = serde_json::from_str::<ExecFrame>(t) {
+                        running.store(true, Ordering::Relaxed);
                         st.emit(
                             &id,
                             &corr,
@@ -2175,37 +2447,31 @@ async fn relay(
                 AxMsg::Binary(b) => TgMsg::Binary(b),
                 AxMsg::Ping(b) => TgMsg::Ping(b),
                 AxMsg::Pong(b) => TgMsg::Pong(b),
-                AxMsg::Close(_) => break,
+                AxMsg::Close(_) => {
+                    // The next read sends the answer.
+                    let _ = tokio::time::timeout(CLOSE_WAIT, cr.next()).await;
+                    break;
+                }
             };
             if uw.send(out).await.is_err() {
-                break;
+                return false;
             }
         }
-        let _ = uw.close().await;
+        true
     };
 
     let u2c = async {
-        let mut bytes_out = 0usize;
         while let Some(Ok(m)) = ur.next().await {
             let out = match m {
                 TgMsg::Text(t) => {
-                    bytes_out += t.len();
+                    bytes_out.fetch_add(t.len(), Ordering::Relaxed);
                     if is_exec {
-                        if let Ok(ExecFrame::Exit { code, duration_ms, .. }) = serde_json::from_str::<ExecFrame>(&t) {
-                            st.emit(
-                                &id,
-                                &corr,
-                                EventType::ExecEnd,
-                                json!({
-                                    "exit": code, "duration_ms": duration_ms, "bytes_out": bytes_out,
-                                }),
-                            );
-                        }
+                        ended(&t);
                     }
                     AxMsg::Text(t.as_str().into())
                 }
                 TgMsg::Binary(b) => {
-                    bytes_out += b.len();
+                    bytes_out.fetch_add(b.len(), Ordering::Relaxed);
                     AxMsg::Binary(b)
                 }
                 TgMsg::Ping(b) => AxMsg::Ping(b),
@@ -2213,16 +2479,44 @@ async fn relay(
                 TgMsg::Close(_) | TgMsg::Frame(_) => break,
             };
             if cw.send(out).await.is_err() {
-                break;
+                return true;
             }
         }
-        if is_exec && bytes_out == 0 {
+        if is_exec && bytes_out.load(Ordering::Relaxed) == 0 {
             tracing::debug!(id, elapsed_ms = started.elapsed().as_millis() as u64, "exec ws produced no output");
         }
-        let _ = cw.close().await;
+        false
     };
 
-    tokio::join!(c2u, u2c);
+    // Stop when one end is gone, although the other end can stay open.
+    let client_left = tokio::select! {
+        left = c2u => left,
+        left = u2c => left,
+    };
+    let mut why = None;
+    if client_left {
+        drop((cw, cr, busy));
+        // The guest closes stdin and the command continues, but no end report follows.
+        let _ = tokio::time::timeout(CLOSE_WAIT, uw.close()).await;
+        why = Some("the client left before the command ended".to_string());
+    } else {
+        if running.load(Ordering::Relaxed) {
+            why = guest_gone(&st, busy.as_ref()).await;
+        }
+        drop(busy);
+        // A close reason holds at most 123 bytes.
+        let reason = why.as_deref().map(|w| w.split(';').next().unwrap_or(w).chars().take(120).collect::<String>());
+        let frame = reason.map(|r| axum::extract::ws::CloseFrame { code: 1011, reason: r.into() });
+        let _ = tokio::time::timeout(CLOSE_WAIT, async {
+            let _ = cw.send(AxMsg::Close(frame)).await;
+            while let Some(Ok(_)) = cr.next().await {}
+        })
+        .await;
+    }
+    if running.load(Ordering::Relaxed) {
+        let why = why.as_deref().unwrap_or("the connection to the sandbox ended");
+        exec_cut(&st, &id, &corr, started.elapsed().as_millis() as i64, why);
+    }
 }
 
 /// How long all the parks together may take. systemd gives us
@@ -2238,8 +2532,9 @@ async fn park(st: &AppState, l: &Arc<Live>) -> anyhow::Result<()> {
     transition(st, l, Verb::Stop, "daemon_shutdown").await?;
     let mut rec = crate::livetable::LiveRecord::from(&**l);
     rec.resume_on_start = true;
-    crate::livetable::write_rec(&st.cfg, &rec)?;
-    Ok(())
+    let r = crate::livetable::write_rec(&st.cfg, &rec);
+    st.record_written(&r);
+    Ok(r?)
 }
 
 /// Parks what can come back and destroys the rest. Called on shutdown.
@@ -2301,6 +2596,7 @@ pub async fn shutdown(st: &AppState) {
     }
     st.pool.drain().await;
     st.scans.stop(st.pool.backend()).await;
+    st.closing.send_replace(true);
 }
 
 /// For a removed host: unlike `shutdown`, it parks nothing and the daemon continues.
@@ -2318,20 +2614,20 @@ pub async fn evacuate(st: &AppState) {
 /// A resume that fails leaves the sandbox `stopped`: the next request wakes it
 /// transparently, which is the same retry with a better error path.
 pub async fn resume_parked(st: &AppState, ids: &[String]) -> usize {
-    let jobs = ids.iter().map(|id| async move {
-        let Some(l) = st.live_get(id).await else { return false };
+    let jobs = ids.iter().cloned().map(|id| async move {
+        let Some(l) = st.live_get(&id).await else { return 0 };
         match transition(st, &l, Verb::Start, "daemon_restart").await {
-            Ok(()) => true,
+            Ok(()) => 1,
             Err(e) => {
                 tracing::warn!(error = %e, sandbox_id = %id, "parked sandbox did not resume; it stays stopped");
                 // Clears the flag (`From<&Live>` writes it false), so the next
                 // shutdown does not keep trying to resurrect it.
-                st.persist(&l);
-                false
+                let _ = st.persist(&l);
+                0
             }
         }
     });
-    futures_util::future::join_all(jobs).await.into_iter().filter(|r| *r).count()
+    futures_util::stream::iter(jobs).buffer_unordered(8).fold(0, |n, one| async move { n + one }).await
 }
 
 #[cfg(test)]
@@ -2612,7 +2908,7 @@ mod tests {
         let st = state();
         assert!(agent_conn(&st, "sbx_missing").await.is_err());
         assert!(st.list().await.is_empty());
-        st.touch("sbx_missing", &Corr::default()).await;
+        assert!(st.touch("sbx_missing", &Corr::default()).await.is_none());
     }
 
     /// The timer table of §3a, in one place. `s` is seconds as milliseconds.
@@ -2805,6 +3101,8 @@ mod tests {
             isolation: Isolation::Native,
             backend: st.pool.backend().clone(),
             last_activity: AtomicI64::new(now_ms()),
+            in_flight: Default::default(),
+            reaping: Default::default(),
             ttl_secs: 3600,
             name: id.into(),
             labels: Default::default(),
@@ -3289,7 +3587,15 @@ mod tests {
         let r = create_inner(st.clone(), HeaderMap::new(), json!({"template": "node22"}).to_string().into()).await;
         let id = serde_json::from_str::<CreateSandboxResp>(&reply(r).await.1).unwrap().id;
         assert_eq!(images(&api.lock().unwrap().pods[&pod_name(&id)].0).0, want);
-        assert_eq!(crate::scan::run(&st, "node22").await.unwrap().image_digest, want, "a later scan stays on it");
+        // All fake pods have one address, so a pool refill can take it from the scan.
+        let mut scanned = crate::scan::run(&st, "node22").await;
+        for _ in 0..3 {
+            if scanned.is_ok() {
+                break;
+            }
+            scanned = crate::scan::run(&st, "node22").await;
+        }
+        assert_eq!(scanned.unwrap().image_digest, want, "a later scan stays on it");
         assert!(destroy_inner(&st, &id, "requested").await);
         let _ = std::fs::remove_dir_all(&st.cfg.state_dir);
     }
@@ -3477,12 +3783,8 @@ mod tests {
         let scoped = hmac_token::mint(&st.cfg.token, "sbx_a", (now_ms() / 1000) as u64 + 60);
 
         for token in [&scoped, &st.cfg.token] {
-            let subscribed = st.bus.receiver_count();
             let url = format!("{base}/sandboxes/sbx_a/events/ws?token={token}");
             let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
-            while st.bus.receiver_count() == subscribed {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
             for id in ["sbx_b", "", "sbx_a"] {
                 st.emit(id, &Corr::default(), EventType::Error, json!({"msg": id}));
             }
@@ -3691,19 +3993,19 @@ mod tests {
         let st = state_with("api-park", Caps::default(), Arc::new(Parkable));
         let _ = std::fs::remove_dir_all(crate::livetable::dir(&st.cfg));
         let keep = live_for(&st, "sbx_park").await;
-        st.persist(&keep);
+        st.persist(&keep).unwrap();
         // Same sandbox, made ephemeral: `adopt` is the one way to build a `Live`
         // with different timers without another constructor.
         let eph = live_for(&st, "sbx_eph").await;
         let rec =
             crate::livetable::LiveRecord { auto_delete_secs: Some(0), ..crate::livetable::LiveRecord::from(&*eph) };
         assert!(st.adopt(&rec, st.pool.backend().clone()).await);
-        st.persist(&st.live_get("sbx_eph").await.expect("live"));
+        st.persist(&st.live_get("sbx_eph").await.expect("live")).unwrap();
 
         shutdown(&st).await;
 
         let table: HashMap<String, crate::livetable::LiveRecord> =
-            crate::livetable::load_all(&st.cfg).into_iter().map(|r| (r.id.clone(), r)).collect();
+            crate::livetable::load_all(&st.cfg).0.into_iter().map(|r| (r.id.clone(), r)).collect();
         let parked = table.get("sbx_park").expect("the running sandbox is parked, not destroyed");
         assert_eq!(parked.state, SandboxState::Stopped);
         assert!(parked.resume_on_start, "and the next start restores it");
@@ -3749,7 +4051,7 @@ mod tests {
         let st = state_with("api-told", Caps::default(), order.clone());
         let _ = std::fs::remove_dir_all(crate::livetable::dir(&st.cfg));
         let l = live_for(&st, "sbx_told").await;
-        st.persist(&l);
+        st.persist(&l).unwrap();
         shutdown(&st).await;
         assert_eq!(l.state(), SandboxState::Stopped, "it was parked");
         assert_eq!(order.0.load(Ordering::SeqCst), 2, "and the backend had been told before the park ran");
@@ -3795,7 +4097,7 @@ mod tests {
             a.claims.remove(&pod_name(&lost));
         }
 
-        let records = crate::livetable::load_all(&st.cfg);
+        let records = crate::livetable::load_all(&st.cfg).0;
         let claims = next.claims(&records).await.unwrap();
         let (adopt, gone) = crate::livetable::plan(&st.cfg, records, |_| false, |id| claims.contains(&pod_name(id)));
         assert_eq!(gone.iter().map(|r| &r.id).collect::<Vec<_>>(), [&lost]);
@@ -3883,13 +4185,13 @@ mod tests {
         );
         assert_eq!(api.lock().unwrap().claims.keys().collect::<Vec<_>>(), [&pod_name(&kept)]);
         assert!(api.lock().unwrap().pods.is_empty());
-        assert_eq!(crate::livetable::load_all(&st.cfg)[0].state, SandboxState::Stopped);
+        assert_eq!(crate::livetable::load_all(&st.cfg).0[0].state, SandboxState::Stopped);
 
         evicted.store(false, Ordering::SeqCst);
         assert!(agent_conn(&st, &kept).await.is_ok(), "use brings it back");
         assert_eq!(st.live_get(&kept).await.unwrap().state(), SandboxState::Ready);
 
-        let records = crate::livetable::load_all(&st.cfg);
+        let records = crate::livetable::load_all(&st.cfg).0;
         assert_eq!((records.len(), records[0].state), (1, SandboxState::Ready));
         let claims = next.claims(&records).await.unwrap();
         let (adopt, lost) = crate::livetable::plan(&st.cfg, records, |_| false, |id| claims.contains(&pod_name(id)));
@@ -3900,13 +4202,13 @@ mod tests {
         let st = state_with("api-k8s-crash", Caps { vm: true, ..Default::default() }, next.clone());
         assert!(st.adopt(&adopt[0], next).await);
         assert_eq!(st.live_get(&kept).await.unwrap().state(), SandboxState::Stopped);
-        assert_eq!(crate::livetable::load_all(&st.cfg)[0].state, SandboxState::Stopped, "and on disk");
+        assert_eq!(crate::livetable::load_all(&st.cfg).0[0].state, SandboxState::Stopped, "and on disk");
         assert!(agent_conn(&st, &kept).await.is_ok());
 
-        api.lock().unwrap().fail_deletes(1);
+        api.lock().unwrap().fail_deletes(2);
         shutdown(&st).await;
         assert_eq!(api.lock().unwrap().claims.len(), 1);
-        assert_eq!(crate::livetable::load_all(&st.cfg).len(), 1);
+        assert_eq!(crate::livetable::load_all(&st.cfg).0.len(), 1);
         let _ = std::fs::remove_dir_all(&st.cfg.state_dir);
     }
 
@@ -3961,7 +4263,7 @@ mod tests {
             assert_eq!((a.pods.len(), a.claims.len()), (0, 1));
         }
         assert!(!wake.await.unwrap());
-        let left = crate::livetable::load_all(&st.cfg);
+        let left = crate::livetable::load_all(&st.cfg).0;
         assert_eq!((left.len(), left[0].state), (1, SandboxState::Stopped));
         let _ = std::fs::remove_dir_all(&st.cfg.state_dir);
     }
@@ -3998,7 +4300,7 @@ mod tests {
 
         assert_eq!(resume_parked(&st, &["sbx_res".to_string()]).await, 1);
         assert_eq!(l.state(), SandboxState::Ready);
-        let back = crate::livetable::load_all(&st.cfg);
+        let back = crate::livetable::load_all(&st.cfg).0;
         assert_eq!(back.len(), 1);
         assert!(!back[0].resume_on_start, "a started sandbox is no longer parked");
         // An id that did not come back at all is skipped, not a panic.
@@ -4024,6 +4326,477 @@ mod tests {
 
         l.set_state(SandboxState::Ready);
         assert!(agent_conn(&st, "sbx_wake").await.is_ok());
+    }
+
+    async fn served(tag: &str) -> (AppState, Arc<Live>, std::net::SocketAddr) {
+        use agent_core::{rules::Rules, serve, spawn::Hardened, Ctx, Emitter};
+        let listen = || tokio::net::TcpListener::bind("127.0.0.1:0");
+        let guest = listen().await.unwrap();
+        let conn = Connector::Tcp(guest.local_addr().unwrap());
+        let ctx = Ctx::new(Hardened::default(), Emitter::null(), Rules::guest("/tmp", "/tmp/nohome"));
+        // The route accepts an upgrade and never answers.
+        let mute = Router::new().route("/proxy/1/", any(std::future::pending::<Response>));
+        let app = Router::new().merge(mute).fallback_service(serve::app(ctx, serve::bus()));
+        tokio::spawn(async move { axum::serve(guest, app).await.unwrap() });
+
+        let st = state_with(tag, Caps::default(), Arc::new(Parkable));
+        let l = live_at(&st, "sbx_b", conn, None, None, "").await;
+        let api = listen().await.unwrap();
+        let addr = api.local_addr().unwrap();
+        let app = router(st.clone());
+        tokio::spawn(async move { axum::serve(api, app).await.unwrap() });
+        (st, l, addr)
+    }
+
+    type Client = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+    async fn dial(st: &AppState, addr: std::net::SocketAddr, path: &str) -> Client {
+        let url = format!("ws://{addr}{path}?token={}", st.cfg.token);
+        tokio_tungstenite::connect_async(url).await.unwrap().0
+    }
+
+    /// Uses its own socket, so a drop is a client hang-up.
+    async fn post_raw(
+        st: &AppState,
+        addr: std::net::SocketAddr,
+        path: &str,
+        body: serde_json::Value,
+    ) -> tokio::net::TcpStream {
+        use tokio::io::AsyncWriteExt;
+        let (mut s, body) = (tokio::net::TcpStream::connect(addr).await.unwrap(), body.to_string());
+        let head = format!(
+            "POST /sandboxes/sbx_b/agent/{path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            st.cfg.token,
+            body.len()
+        );
+        s.write_all(head.as_bytes()).await.unwrap();
+        s
+    }
+
+    async fn answer(mut s: tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        out
+    }
+
+    async fn holds(l: &Arc<Live>, n: usize) {
+        eventually(&format!("{n} in flight"), || async { l.in_flight() == n }).await;
+    }
+
+    fn until_file(tag: &str) -> (String, std::path::PathBuf) {
+        let f = std::env::temp_dir().join(format!("sbx-until-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&f);
+        (format!("while [ ! -e '{}' ]; do sleep 0.05; done", f.display()), f)
+    }
+
+    const HOUR: i64 = 3_600_000;
+
+    async fn reaped(st: &AppState, now: i64) {
+        futures_util::future::join_all(reap(st, now).await).await;
+    }
+
+    #[tokio::test]
+    async fn a_guest_that_never_answers_delays_no_other_sandbox() {
+        let mute = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let conn = Connector::Tcp(mute.local_addr().unwrap());
+        let t = std::time::Instant::now();
+        assert!(crate::backend::guest_usage(&conn, None).await.is_none());
+        assert!(t.elapsed() < crate::backend::ASK_TOTAL + std::time::Duration::from_secs(1), "{:?}", t.elapsed());
+
+        struct Slow(Connector);
+        impl crate::backend::Backend for Slow {
+            fn name(&self) -> &'static str {
+                "slow"
+            }
+            fn create(&self, _s: Spec) -> crate::backend::BoxFut<'_, anyhow::Result<Sandbox>> {
+                Box::pin(async { anyhow::bail!("no") })
+            }
+            fn destroy(&self, _s: &Sandbox) -> crate::backend::BoxFut<'_, anyhow::Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn usage(&self, sb: &Sandbox) -> crate::backend::BoxFut<'_, Option<proto::SandboxUsage>> {
+                let mute = sb.id == "sbx_0";
+                Box::pin(async move {
+                    match mute {
+                        true => crate::backend::guest_usage(&self.0, None).await,
+                        false => Some(Default::default()),
+                    }
+                })
+            }
+            fn stop(&self, sb: &Sandbox) -> crate::backend::BoxFut<'_, anyhow::Result<()>> {
+                let mute = sb.id == "sbx_0";
+                Box::pin(async move {
+                    match mute {
+                        true => std::future::pending().await,
+                        false => Ok(()),
+                    }
+                })
+            }
+        }
+        let st = state_with("slow-stop", Caps::default(), Arc::new(Slow(conn.clone())));
+        for n in 0..20 {
+            live_at(&st, &format!("sbx_{n}"), conn.clone(), None, None, "").await;
+        }
+        let pull = tokio::spawn({
+            let st = st.clone();
+            async move { pull_usage(&st).await }
+        });
+        let quick = |what: &'static str, is: fn(&Live) -> bool| {
+            let st = st.clone();
+            async move {
+                let t = std::time::Instant::now();
+                eventually(what, || async { st.live.lock().await.values().filter(|l| is(l)).count() == 19 }).await;
+                assert!(t.elapsed() < std::time::Duration::from_secs(2), "{what}: {:?}", t.elapsed());
+            }
+        };
+        quick("usage", |l| l.usage.lock().unwrap().is_some()).await;
+        for _ in 0..2 {
+            let t = std::time::Instant::now();
+            drop(reap(&st, now_ms() + HOUR).await);
+            assert!(t.elapsed() < std::time::Duration::from_secs(1), "the reaper waits for nobody");
+        }
+        quick("stops", |l| l.state() == SandboxState::Stopped).await;
+        pull.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_create_whose_record_cannot_be_written_fails_and_leaves_nothing() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let guest = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, Router::new().fallback(|| async { "ok" })).await.unwrap() });
+        let backend = Arc::new(Shape { name: "podman", stops: true, mounts: false, guest });
+        let mut st = state_with("full-disk", Caps { vm: true, ..Default::default() }, backend);
+        let mut cfg = (*st.cfg).clone();
+        cfg.state_dir = "/dev/null/full".into();
+        st.cfg = Arc::new(cfg);
+        let mut rx = st.bus.subscribe();
+        let body = json!({"template": "base"}).to_string();
+        let r = create_inner(st.clone(), HeaderMap::new(), body.into()).await;
+        let (status, why) = reply(r).await;
+        assert!(status.is_server_error() && why.contains("state directory"), "{status} {why}");
+        assert!(st.live.lock().await.is_empty());
+        let gone = async { while rx.recv().await.unwrap().r#type != EventType::SandboxDestroyed {} };
+        tokio::time::timeout(std::time::Duration::from_secs(5), gone).await.expect("the backend destroyed it");
+        assert!(st.metrics.render(&Gauges::default()).contains("sbx_state_write_failing 1"));
+    }
+
+    #[tokio::test]
+    async fn an_exec_longer_than_auto_stop_is_not_stopped_and_the_idle_clock_starts_at_its_end() {
+        let (st, l, addr) = served("busy-exec").await;
+        let (cmd, done) = until_file("exec");
+        let s = post_raw(&st, addr, "exec", json!({"cmd": cmd, "cwd": "/tmp"})).await;
+        holds(&l, 1).await;
+        reaped(&st, now_ms() + HOUR).await;
+        assert_eq!((l.state(), l.idle_secs(now_ms() + HOUR)), (SandboxState::Ready, 0));
+
+        let before = now_ms();
+        std::fs::write(&done, "").unwrap();
+        assert!(answer(s).await.starts_with("HTTP/1.1 200"));
+        holds(&l, 0).await;
+        assert!(l.last_activity.load(Ordering::Relaxed) >= before, "stamped when the work ended");
+        reaped(&st, now_ms() + 1_790_000).await;
+        assert_eq!(l.state(), SandboxState::Ready, "the whole idle time starts at the end");
+        reaped(&st, now_ms() + 1_801_000).await;
+        assert_eq!(l.state(), SandboxState::Stopped);
+        let _ = std::fs::remove_file(done);
+    }
+
+    #[tokio::test]
+    async fn work_holds_the_idle_ttl_but_not_max_age_nor_a_stop() {
+        let st = state_with("busy-ttl", Caps::default(), Arc::new(Parkable));
+        let conn = || Connector::Tcp("127.0.0.1:1".parse().unwrap());
+        let with = |id: &'static str, max_age| {
+            let st = st.clone();
+            async move {
+                let l = Arc::into_inner({
+                    let l = live_at(&st, id, conn(), None, None, "").await;
+                    st.live.lock().await.remove(id);
+                    l
+                });
+                let l = Arc::new(Live { auto_stop_secs: Some(0), max_age_secs: max_age, ..l.unwrap() });
+                st.live.lock().await.insert(id.into(), l.clone());
+                l
+            }
+        };
+        let ttl = with("sbx_ttl", None).await;
+        let busy = InFlight::new(&ttl, &Corr::default(), None);
+        reaped(&st, now_ms() + 2 * HOUR).await;
+        assert!(st.live_get("sbx_ttl").await.is_some());
+        drop(busy);
+        reaped(&st, now_ms() + 2 * HOUR).await;
+        assert!(st.live_get("sbx_ttl").await.is_none());
+
+        let old = with("sbx_old", Some(60)).await;
+        let _busy = InFlight::new(&old, &Corr::default(), None);
+        reaped(&st, now_ms() + 61_000).await;
+        assert!(st.live_get("sbx_old").await.is_none(), "a hard cap stays hard");
+
+        let l = live_at(&st, "sbx_stop", conn(), None, None, "").await;
+        let _busy = InFlight::new(&l, &Corr::default(), None);
+        let r = lifecycle(st.clone(), Auth { admin: true, sandbox: None }, "sbx_stop".into(), Verb::Stop).await;
+        assert_eq!((r.status(), l.state()), (StatusCode::NO_CONTENT, SandboxState::Stopped));
+
+        let l = live_at(&st, "sbx_paused", conn(), None, None, "").await;
+        let _busy = InFlight::new(&l, &Corr::default(), None);
+        l.set_state(SandboxState::Paused);
+        reaped(&st, now_ms() + HOUR).await;
+        assert_eq!(l.state(), SandboxState::Stopped, "a paused guest does no work");
+    }
+
+    #[tokio::test]
+    async fn an_open_websocket_holds_the_sandbox_until_either_end_is_gone() {
+        let (st, l, addr) = served("busy-ws").await;
+        let start = |cmd: &str| {
+            let f = json!({"type": "start", "cmd": cmd, "cwd": "/tmp", "env": {}, "pty": {"cols": 80, "rows": 24}});
+            TgMsg::Text(f.to_string().into())
+        };
+        let path = "/sandboxes/sbx_b/agent/exec/ws";
+
+        let mut shell = dial(&st, addr, path).await;
+        shell.send(start("exec sleep 30")).await.unwrap();
+        holds(&l, 1).await;
+        reaped(&st, now_ms() + HOUR).await;
+        assert_eq!(l.state(), SandboxState::Ready);
+        drop(shell);
+        holds(&l, 0).await;
+
+        let mut deaf = dial(&st, addr, path).await;
+        holds(&l, 1).await;
+        deaf.send(start("true")).await.unwrap();
+        holds(&l, 0).await;
+        drop(deaf);
+    }
+
+    #[tokio::test]
+    async fn a_hang_up_and_every_failure_release_the_sandbox() {
+        let (st, l, addr) = served("busy-err").await;
+        let (cmd, done) = until_file("hangup");
+        let s = post_raw(&st, addr, "exec", json!({"cmd": cmd, "cwd": "/tmp"})).await;
+        holds(&l, 1).await;
+        drop(s);
+        holds(&l, 0).await;
+        std::fs::write(&done, "").unwrap();
+        let _ = std::fs::remove_file(done);
+
+        let exp = (now_ms() / 1000) as u64 + 60;
+        let url = format!("ws://{addr}/preview/sbx_b/1/");
+        let mut req = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(url).unwrap();
+        let token = crate::preview::mint(&st.cfg.token, "sbx_b", 1, exp);
+        req.headers_mut().insert("x-sbx-preview", token.parse().unwrap());
+        let ws = tokio_tungstenite::connect_async(req).await.unwrap().0;
+        holds(&l, 1).await;
+        holds(&l, 0).await;
+        drop(ws);
+
+        let gone = live_for(&st, "sbx_gone").await;
+        let ws = dial(&st, addr, "/sandboxes/sbx_gone/agent/exec/ws").await;
+        holds(&gone, 0).await;
+        drop(ws);
+        let req = Request::builder().method("POST").body(axum::body::Body::from("{}")).unwrap();
+        let auth = Auth { admin: true, sandbox: None };
+        let r = agent_http(State(st.clone()), auth, Path(("sbx_gone".into(), "exec".into())), req).await;
+        assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+        drop(r);
+        holds(&gone, 0).await;
+    }
+
+    #[tokio::test]
+    async fn an_event_stream_ends_with_its_client_its_sandbox_or_the_daemon() {
+        let (mut st, _, _) = served("ws-end").await;
+        st.ws_ping = std::time::Duration::from_millis(200);
+        let api = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = api.local_addr().unwrap();
+        let app = router(st.clone());
+        tokio::spawn(async move { axum::serve(api, app).await.unwrap() });
+        let base = st.bus.receiver_count();
+        let subs = |n: usize| {
+            let bus = st.bus.clone();
+            async move { eventually(&format!("{n} subscribers"), || async { bus.receiver_count() == base + n }).await }
+        };
+        async fn end(ws: &mut Client) {
+            let closed = async { while ws.next().await.is_some_and(|m| m.is_ok()) {} };
+            tokio::time::timeout(std::time::Duration::from_secs(1), closed).await.expect("no close");
+        }
+        let (root, own) = ("/events/ws", "/sandboxes/sbx_b/events/ws");
+        for path in [root, own] {
+            let mut polite = dial(&st, addr, path).await;
+            subs(1).await;
+            polite.close(None).await.unwrap();
+            end(&mut polite).await;
+            subs(0).await;
+
+            // The client reads nothing, so it answers no ping.
+            let mute = dial(&st, addr, path).await;
+            subs(1).await;
+            subs(0).await;
+            drop(mute);
+        }
+
+        let (mut all, mut one) = (dial(&st, addr, root).await, dial(&st, addr, own).await);
+        subs(2).await;
+        let alive = async {
+            loop {
+                tokio::select! { _ = all.next() => {}, _ = one.next() => {} }
+            }
+        };
+        assert!(tokio::time::timeout(st.ws_ping * 5, alive).await.is_err());
+        subs(2).await;
+        destroy_inner(&st, "sbx_b", "requested").await;
+        let last = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if let TgMsg::Text(t) = one.next().await.unwrap().unwrap() {
+                    break t;
+                }
+            }
+        });
+        assert!(last.await.unwrap().contains("sandbox.destroyed"), "its last event");
+        end(&mut one).await;
+        subs(1).await;
+        shutdown(&st).await;
+        end(&mut all).await;
+        subs(0).await;
+    }
+
+    #[tokio::test]
+    async fn a_client_that_closes_an_exec_is_answered_while_the_command_runs() {
+        let (st, _, addr) = served("ws-exec-close").await;
+        let (cmd, done) = until_file("close");
+        let mut rx = st.bus.subscribe();
+        let mut ws = dial(&st, addr, "/sandboxes/sbx_b/agent/exec/ws").await;
+        let f = json!({"type": "start", "cmd": cmd, "cwd": "/tmp", "env": {}});
+        ws.send(TgMsg::Text(f.to_string().into())).await.unwrap();
+        while rx.recv().await.unwrap().r#type != EventType::ExecStart {}
+        ws.close(None).await.unwrap();
+        let closed = async { while ws.next().await.is_some_and(|m| m.is_ok()) {} };
+        tokio::time::timeout(std::time::Duration::from_secs(1), closed).await.expect("no close");
+        let end = async {
+            loop {
+                let e = rx.recv().await.unwrap();
+                if e.r#type == EventType::ExecEnd {
+                    break e;
+                }
+            }
+        };
+        let e = tokio::time::timeout(std::time::Duration::from_secs(5), end).await.expect("the trace closes");
+        assert!(e.data["exit"].is_null() && e.data["error"].as_str().unwrap().contains("client left"), "{}", e.data);
+        std::fs::write(&done, "").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let _ = std::fs::remove_file(done);
+    }
+
+    #[tokio::test]
+    async fn an_exec_that_kills_its_pod_says_why_and_closes_its_trace() {
+        use crate::backend::kubernetes::tests as fake;
+        for (reason, storage, says, state) in [
+            ("OOMKilled", true, "ran out of memory and was stopped (limit 2048 MiB); its files are kept", true),
+            ("OOMKilled", false, "ran out of memory and was stopped (limit 2048 MiB); it is gone", false),
+            ("Evicted", true, "stopped by the cluster (Evicted); its files are kept", true),
+        ] {
+            let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let d = dead.clone();
+            let status = move |_: &serde_json::Value, _| match d.load(Ordering::SeqCst) {
+                true => json!({"phase": "Failed", "containerStatuses":
+                               [{"name": "sandbox", "state": {"terminated": {"exitCode": 137, "reason": reason}}}]}),
+                false => fake::running(),
+            };
+            let class = if storage { "local-path" } else { "" };
+            let (k, _) = fake::fake_cluster_with(status, |k| k.storage_class = class.into(), 200).await;
+            let st = on_cluster(&format!("api-k8s-gone-{reason}-{storage}"), k);
+            let r = create_inner(st.clone(), HeaderMap::new(), json!({"template": "base"}).to_string().into()).await;
+            let id = serde_json::from_str::<CreateSandboxResp>(&reply(r).await.1).unwrap().id;
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let guest = Connector::Tcp(l.local_addr().unwrap());
+            tokio::spawn(async move {
+                while let Ok((mut s, _)) = l.accept().await {
+                    let _ = tokio::io::AsyncReadExt::read(&mut s, &mut [0u8; 4096]).await;
+                    dead.store(true, Ordering::SeqCst);
+                }
+            });
+            let old = st.live.lock().await.remove(&id).unwrap();
+            let sb = Sandbox { connector: guest.clone(), ..old.sb.clone() };
+            let live = live_at(&st, &id, guest, None, None, "s1").await;
+            st.live.lock().await.remove(&id);
+            let mut live = Arc::into_inner(live).unwrap();
+            (live.sb, live.backend) = (sb, old.backend.clone());
+            let live = Arc::new(live);
+            st.live.lock().await.insert(id.clone(), live.clone());
+
+            let mut rx = st.bus.subscribe();
+            let req = Request::builder()
+                .method("POST")
+                .header(proto::HDR_PI_SESSION, "s1")
+                .header(proto::HDR_TOOL_CALL_ID, "tc1")
+                .body(axum::body::Body::from(json!({"cmd": "hog", "cwd": "/w"}).to_string()))
+                .unwrap();
+            let _async = InFlight::new(&live, &Corr { pi_session: "s1".into(), tool_call_id: "tc0".into() }, Some(1));
+            let only = reason == "OOMKilled" && storage;
+            if only {
+                live.in_flight.lock().unwrap().clear();
+            }
+            let auth = Auth { admin: true, sandbox: None };
+            let r = agent_http(State(st.clone()), auth, Path((id.clone(), "exec".into())), req).await;
+            let (code, body) = reply(r).await;
+            assert!(code == StatusCode::BAD_GATEWAY && body.contains(says), "{code} {body}");
+            assert!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["error"].is_string());
+            let now = st.live_get(&id).await.map(|l| l.state());
+            assert_eq!(now, state.then_some(SandboxState::Stopped));
+
+            let (mut alerts, mut ends) = (Vec::new(), Vec::new());
+            while let Ok(e) = rx.try_recv() {
+                match e.r#type {
+                    EventType::SecurityAlert => alerts.push(e),
+                    EventType::ExecEnd => {
+                        ends.push((e.tool_call_id, e.data["exit"].is_null(), e.data["error"].is_string()))
+                    }
+                    _ => {}
+                }
+            }
+            let want = if only { vec!["tc1"] } else { vec!["tc0", "tc1"] };
+            assert_eq!(ends, want.iter().map(|t| (t.to_string(), true, true)).collect::<Vec<_>>());
+            assert_eq!(alerts.len(), usize::from(reason == "OOMKilled"));
+            if let Some(a) = alerts.first() {
+                assert_eq!(
+                    (a.data["rule"].as_str(), a.data["resource"].as_str()),
+                    (Some("resource.limit"), Some("memory"))
+                );
+                assert_eq!((a.data["limit_mib"].as_u64(), a.data["scope"].as_str()), (Some(2048), Some("sandbox")));
+                assert_eq!((a.pi_session.as_str(), a.tool_call_id.as_str()), ("s1", if only { "tc1" } else { "" }));
+            }
+            let _ = std::fs::remove_dir_all(&st.cfg.state_dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_response_body_holds_the_sandbox_until_it_is_dropped() {
+        let st = state();
+        let l = live_for(&st, "sbx_body").await;
+        let r = held("x".into_response(), st.touch("sbx_body", &Corr::default()).await);
+        assert_eq!(l.in_flight(), 1);
+        drop(r);
+        assert_eq!(l.in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_async_session_command_holds_the_sandbox_and_an_idle_session_does_not() {
+        let (st, l, addr) = served("busy-session").await;
+        let r = answer(post_raw(&st, addr, "sessions", json!({"id": "s1", "cwd": "/tmp"})).await).await;
+        assert!(r.starts_with("HTTP/1.1 201"), "{r}");
+        holds(&l, 0).await;
+
+        let (cmd, done) = until_file("session");
+        let r = answer(post_raw(&st, addr, "sessions/s1/exec", json!({"cmd": cmd, "async": true})).await).await;
+        assert!(r.starts_with("HTTP/1.1 202") && r.contains("command_id"), "{r}");
+        holds(&l, 1).await;
+        tokio::time::sleep(COMMAND_POLL * 6).await;
+        reaped(&st, now_ms() + HOUR).await;
+        assert_eq!((l.state(), l.in_flight()), (SandboxState::Ready, 1));
+
+        std::fs::write(&done, "").unwrap();
+        holds(&l, 0).await;
+        reaped(&st, now_ms() + HOUR).await;
+        assert_eq!(l.state(), SandboxState::Stopped, "the shell is still open, with nothing to do");
+        let _ = std::fs::remove_file(done);
     }
 
     /// The 409 for a verb this tier does not have names the verb (§3a).

@@ -1,9 +1,11 @@
 //! The vm tier on Kubernetes: one pod per sandbox, through the plain REST API.
 
 pub mod build;
+mod lease;
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,8 +29,13 @@ const READY_WAIT: Duration = Duration::from_secs(600);
 /// A destroyed pod takes seconds to free its share of the node.
 const UNSCHEDULABLE_WAIT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(200);
+/// Retry time for a 429 or 5xx.
+const RETRY_FOR: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 15_000 });
 /// Keep this inside the shutdown park budget, together with the calls around it.
-const GONE_WAIT: Duration = Duration::from_secs(20);
+const GONE_WAIT: Duration = Duration::from_millis(if cfg!(test) { 1000 } else { 20_000 });
+const FORCED_WAIT: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 5_000 });
+/// A create writes the claim before the sandbox has a record.
+const CLAIM_MIN_AGE_SECS: i64 = 600;
 const PODS: &str = "pods";
 const CLAIMS: &str = "persistentvolumeclaims";
 /// Claim annotation: what `start` needs to make the pod again, and its MAC.
@@ -86,10 +93,14 @@ pub struct Kubernetes {
     mounts: Vec<String>,
     /// Pod name to its current address.
     table: super::RelayTable,
+    pub pods: Arc<crate::proxy::Pods>,
     /// Includes pods not yet posted. A listed pod that is not here has no owner.
     owned: Mutex<HashMap<String, Option<Instant>>>,
     /// Includes claims not yet posted. A listed claim that is not here has no owner.
     volumes: Mutex<HashSet<String>>,
+    /// When true, a claim that is not in `volumes` can still have an owner.
+    pub records_missing: AtomicBool,
+    lease: lease::Lease,
     dead: Mutex<HashMap<String, Option<String>>>,
     stopping: tokio::sync::watch::Sender<bool>,
     agent_port: u16,
@@ -152,6 +163,30 @@ fn phase(pod: &Value) -> Phase {
     }
     let waiting = containers().find_map(|c| c["state"]["waiting"]["reason"].as_str());
     Phase::Waiting(format!("{} {}", text(&st["phase"]), waiting.unwrap_or_default()).trim().to_string())
+}
+
+fn pace(since: Instant) -> Duration {
+    if since.elapsed() < Duration::from_secs(5) {
+        return POLL;
+    }
+    Duration::from_secs(1)
+}
+
+/// A claim without a readable creation time is never old.
+fn old_enough(claim: &Value, now: i64) -> bool {
+    let created = claim["metadata"]["creationTimestamp"].as_str().and_then(unix_secs);
+    created.is_some_and(|t| now - t >= CLAIM_MIN_AGE_SECS)
+}
+
+/// Parses only the Kubernetes form `2026-12-31T08:00:00Z`, with Hinnant's days-from-civil.
+fn unix_secs(ts: &str) -> Option<i64> {
+    let n: Vec<i64> = ts.strip_suffix('Z')?.split(['-', 'T', ':']).map(|p| p.parse().ok()).collect::<Option<_>>()?;
+    let [y, m, d, h, min, s] = n[..] else { return None };
+    let y = if m <= 2 { y - 1 } else { y };
+    let (era, doy) = (y.div_euclid(400), (153 * ((m + 9) % 12) + 2) / 5 + d - 1);
+    let yoe = y.rem_euclid(400);
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    Some(days * 86_400 + h * 3600 + min * 60 + s)
 }
 
 fn end_reason(pod: &Value) -> Option<String> {
@@ -261,13 +296,17 @@ impl Kubernetes {
             .parse()
             .map_err(|_| anyhow::anyhow!("SBX_K8S_POD_IP {:?} is not this pod's address", k8s.pod_ip))?;
         let ca = if k8s.api_url.starts_with("https://") { k8s.ca_file.as_str() } else { "" };
+        let pods = Arc::new(crate::proxy::Pods::default());
         Ok(Self {
             http: crate::events::http_client_with(crate::tls::client_config(ca)?),
             mounts: mount_points(&k8s.workspace_roots)?,
             pod_ip,
-            table: Default::default(),
+            table: pods.table.clone(),
+            pods,
             owned: Default::default(),
             volumes: Default::default(),
+            records_missing: Default::default(),
+            lease: Default::default(),
             dead: Default::default(),
             stopping: tokio::sync::watch::channel(false).0,
             agent_port: proto::GUEST_AGENT_PORT,
@@ -281,7 +320,38 @@ impl Kubernetes {
         self.request(method, &format!("api/v1/namespaces/{}/{path}", self.k8s.namespace), body).await
     }
 
+    /// Retries a 429 or 5xx, and changes nothing without the lease.
     async fn request(&self, method: &str, path: &str, body: Option<&Value>) -> anyhow::Result<(u16, Bytes)> {
+        let started = Instant::now();
+        let (mut wait, mut unsure) = (POLL, false);
+        loop {
+            if method != "GET" {
+                self.may_change(RETRY_FOR.saturating_sub(started.elapsed())).await?;
+            }
+            let left = CALL_TIMEOUT.saturating_sub(started.elapsed());
+            let (status, after, reply) = tokio::time::timeout(left, self.exchange(method, path, body))
+                .await
+                .map_err(|_| anyhow::anyhow!("kubernetes API {} did not answer", self.k8s.api_url))??;
+            // Names are random, so a 409 after a 5xx means that the first POST succeeded.
+            if unsure && method == "POST" && status == 409 {
+                return Ok((201, Bytes::new()));
+            }
+            let pause = after.map_or(wait, |a| a.max(wait));
+            if !matches!(status, 429 | 500..=599) || started.elapsed() + pause >= RETRY_FOR {
+                return Ok((status, reply));
+            }
+            unsure |= status != 429;
+            tokio::time::sleep(pause).await;
+            wait = (wait * 2).min(Duration::from_secs(2));
+        }
+    }
+
+    async fn exchange(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> anyhow::Result<(u16, Option<Duration>, Bytes)> {
         // The kubelet rotates the token, so read it each time.
         let token = tokio::fs::read_to_string(&self.k8s.token_file)
             .await
@@ -292,16 +362,12 @@ impl Kubernetes {
             .header("authorization", format!("Bearer {}", token.trim()))
             .header("content-type", "application/json")
             .body(Full::new(Bytes::from(body.map(Value::to_string).unwrap_or_default())))?;
-        let exchange = async {
-            let resp = self.http.request(req).await.map_err(|e| {
-                anyhow::Error::from(e).context(format!("kubernetes API {} is not reachable", self.k8s.api_url))
-            })?;
-            let status = resp.status().as_u16();
-            anyhow::Ok((status, resp.into_body().collect().await?.to_bytes()))
-        };
-        tokio::time::timeout(CALL_TIMEOUT, exchange)
-            .await
-            .map_err(|_| anyhow::anyhow!("kubernetes API {} did not answer", self.k8s.api_url))?
+        let resp = self.http.request(req).await.map_err(|e| {
+            anyhow::Error::from(e).context(format!("kubernetes API {} is not reachable", self.k8s.api_url))
+        })?;
+        let status = resp.status().as_u16();
+        let after = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse().ok());
+        Ok((status, after.map(Duration::from_secs), resp.into_body().collect().await?.to_bytes()))
     }
 
     async fn list(&self, what: &str, query: &str) -> anyhow::Result<Value> {
@@ -430,9 +496,15 @@ impl Kubernetes {
                 }
             }
         }
+        if self.records_missing.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let claims = self.list_claims().await?;
-        let mut orphans: Vec<String> =
-            claims.iter().filter_map(|c| c["metadata"]["name"].as_str().map(String::from)).collect();
+        let mut orphans: Vec<String> = claims
+            .iter()
+            .filter(|c| old_enough(c, crate::events::now_ms() / 1000))
+            .filter_map(|c| c["metadata"]["name"].as_str().map(String::from))
+            .collect();
         orphans.retain(|n| !self.volumes.lock().unwrap().contains(n));
         for name in orphans {
             match self.remove_claim(&name).await {
@@ -487,18 +559,26 @@ impl Kubernetes {
 
     /// Waits until the pod name and its volume are free.
     async fn end(&self, name: &str) -> anyhow::Result<()> {
-        if !self.delete(PODS, name).await? {
+        if !self.delete(PODS, name).await? || self.gone(name, GONE_WAIT).await {
             return Ok(());
         }
+        tracing::warn!(pod = %name, "a deleted pod is still there, its node may be down; removing it without its node");
+        self.delete(PODS, &format!("{name}?gracePeriodSeconds=0")).await?;
+        anyhow::ensure!(
+            self.gone(name, FORCED_WAIT).await,
+            "pod {name} is stuck on a node that does not answer: remove the pod, or bring its node back"
+        );
+        Ok(())
+    }
+
+    async fn gone(&self, name: &str, within: Duration) -> bool {
+        let started = Instant::now();
         let gone = async {
             while !matches!(self.call("GET", &format!("{PODS}/{name}"), None).await, Ok((404, _))) {
-                tokio::time::sleep(POLL).await;
+                tokio::time::sleep(pace(started)).await;
             }
         };
-        if tokio::time::timeout(GONE_WAIT, gone).await.is_err() {
-            tracing::warn!(pod = %name, "a deleted pod is still there; its node may be down");
-        }
-        Ok(())
+        tokio::time::timeout(within, gone).await.is_ok()
     }
 
     /// Derived from the worker token, so a restarted worker does not store it.
@@ -765,7 +845,7 @@ impl Kubernetes {
                 404 => anyhow::bail!("pod {name} was deleted while it was starting"),
                 _ => last = format!("API answered {status}: {}", String::from_utf8_lossy(&body)),
             }
-            tokio::time::sleep(POLL).await;
+            tokio::time::sleep(pace(started)).await;
         }
         anyhow::bail!("pod {name} not ready within {READY_WAIT:?}: {last}")
     }
@@ -828,11 +908,13 @@ impl Kubernetes {
         pod["metadata"]["labels"]["qafas.dev/probe"] = json!("true");
         tracing::info!(pod = %name, image = %self.cfg.template_image, "checking that NetworkPolicy is enforced");
         self.claim(&name)?;
+        *self.pods.seen.lock().unwrap() = Some(HashSet::new());
         let ran = async {
             self.post(PODS, &pod).await?;
             self.settle(&name, true).await
         }
         .await;
+        let seen = self.pods.seen.lock().unwrap().take().unwrap_or_default();
         self.discard(&name).await;
         let ran = ran.map_err(|e| e.context("the NetworkPolicy probe did not run"))?;
         let end = &ran["status"]["containerStatuses"][0]["state"]["terminated"];
@@ -847,6 +929,15 @@ impl Kubernetes {
                     );
                 }
                 tracing::info!("NetworkPolicy is enforced");
+                match ran["status"]["podIP"].as_str().and_then(|ip| ip.parse::<IpAddr>().ok()) {
+                    Some(own) => anyhow::ensure!(
+                        seen.contains(&own),
+                        "pod source addresses are rewritten on this cluster: the probe pod is {own}, but the egress \
+                         proxy saw connections from {seen:?} only. Per-sandbox egress rules cannot work: turn off \
+                         source NAT (masquerade) for traffic between pods"
+                    ),
+                    None => tracing::warn!("the probe pod reported no address; pod source addresses are not checked"),
+                }
                 Ok(())
             }
             Some(10) => anyhow::bail!(
@@ -1081,6 +1172,40 @@ impl Backend for Kubernetes {
 
     fn death(&self, sb: &Sandbox) -> Option<String> {
         self.dead.lock().unwrap().get(&pod_name(&sb.id)).cloned().flatten()
+    }
+
+    fn why_gone<'a>(&'a self, sb: &'a Sandbox) -> BoxFut<'a, Option<String>> {
+        let name = pod_name(&sb.id);
+        Box::pin(async move {
+            let unnamed = || "Error".to_string();
+            let look = async {
+                loop {
+                    if let Some(why) = self.dead.lock().unwrap().get(&name).cloned() {
+                        return Some(why.unwrap_or_else(unnamed));
+                    }
+                    match self.call("GET", &format!("{PODS}/{name}"), None).await {
+                        Ok((404, _)) => return None,
+                        Ok((200, body)) => {
+                            let pod: Value = serde_json::from_slice(&body).ok()?;
+                            if !pod["metadata"]["deletionTimestamp"].is_null() {
+                                return None;
+                            }
+                            if matches!(phase(&pod), Phase::Exited(_)) {
+                                let why = end_reason(&pod);
+                                if !matches!(self.owned.lock().unwrap().get(&name), Some(Some(_))) {
+                                    return None;
+                                }
+                                self.dead.lock().unwrap().insert(name.clone(), why.clone());
+                                return Some(why.unwrap_or_else(unnamed));
+                            }
+                        }
+                        _ => {}
+                    }
+                    tokio::time::sleep(POLL).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(3), look).await.ok().flatten()
+        })
     }
 }
 
@@ -1355,6 +1480,8 @@ pub(crate) mod tests {
         calls: Vec<(String, String, String)>,
         failing_deletes: usize,
         lingers: usize,
+        busy: usize,
+        node_down: Option<bool>,
         no_claims: bool,
         pub posted_jobs: Vec<Value>,
         pub jobs: HashMap<String, Value>,
@@ -1406,7 +1533,8 @@ pub(crate) mod tests {
             match (method, name) {
                 ("POST", "") if self.no_claims => (403, json!({"message": "exceeded quota: disks"})),
                 ("POST", "") => {
-                    let claim: Value = serde_json::from_slice(body).unwrap();
+                    let mut claim: Value = serde_json::from_slice(body).unwrap();
+                    claim["metadata"]["creationTimestamp"] = json!("2026-01-01T00:00:00Z");
                     self.claims.insert(claim["metadata"]["name"].as_str().unwrap().into(), claim.clone());
                     (201, claim)
                 }
@@ -1425,6 +1553,7 @@ pub(crate) mod tests {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let api = Arc::new(Mutex::new(Api::default()));
         let (log, status) = (api.clone(), Arc::new(status));
+        let busy = api.clone();
         let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
             let (log, status) = (log.clone(), status.clone());
             async move {
@@ -1481,6 +1610,12 @@ pub(crate) mod tests {
                         }
                         None => (404, json!({})),
                     },
+                    ("DELETE", n) if api.pods.contains_key(n) && api.node_down.is_some() => {
+                        if parts.uri.query() == Some("gracePeriodSeconds=0") && api.node_down == Some(false) {
+                            api.pods.remove(n);
+                        }
+                        (200, json!({}))
+                    }
                     ("DELETE", n) if api.lingers > 0 && api.pods.contains_key(n) => {
                         api.pods.get_mut(n).unwrap().0["metadata"]["deletionTimestamp"] = json!("2026-12-30T00:00:00Z");
                         (200, json!({}))
@@ -1491,6 +1626,23 @@ pub(crate) mod tests {
                 (axum::http::StatusCode::from_u16(code).unwrap(), reply.to_string())
             }
         });
+        let app = app.layer(axum::middleware::from_fn(move |req, next: axum::middleware::Next| {
+            let refuse = {
+                let mut a = busy.lock().unwrap();
+                let refuse = a.busy > 0;
+                a.busy = a.busy.saturating_sub(1);
+                refuse
+            };
+            async move {
+                match refuse {
+                    true => axum::response::IntoResponse::into_response((
+                        axum::http::StatusCode::TOO_MANY_REQUESTS,
+                        [("retry-after", "0")],
+                    )),
+                    false => next.run(req).await,
+                }
+            }
+        }));
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut c = config(&format!("http://{}", l.local_addr().unwrap()));
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
@@ -1672,6 +1824,35 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn the_network_probe_must_be_seen_at_its_own_address() {
+        for (own, passes) in [("127.0.0.1", true), ("10.42.0.50", false)] {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy = l.local_addr().unwrap();
+            let (k, _) = fake_api(None, move |_, reads| match reads {
+                1 => {
+                    std::net::TcpStream::connect(proxy).unwrap();
+                    json!({"phase": "Running", "podIP": own})
+                }
+                _ => json!({"phase": "Succeeded", "podIP": own, "containerStatuses":
+                            [{"name": "probe", "state": {"terminated": {"exitCode": 0, "message": "0\n"}}}]}),
+            })
+            .await;
+            let policy = crate::proxy::Policy::from_policy(&Default::default());
+            let mut ctx = crate::proxy::ProxyCtx::new(policy, "h".into(), "t".into());
+            ctx.pods = Some(k.pods.clone());
+            tokio::spawn(crate::proxy::serve(l, Arc::new(ctx)));
+            match k.probe_network().await {
+                Ok(()) => assert!(passes),
+                Err(e) => {
+                    let e = format!("{e:#}");
+                    assert!(!passes && e.contains("source addresses are rewritten") && e.contains("127.0.0.1"), "{e}");
+                }
+            }
+            assert!(k.pods.seen.lock().unwrap().is_none(), "recorded only while the probe runs");
+        }
+    }
+
+    #[tokio::test]
     async fn a_pod_nobody_owns_is_removed_and_a_failed_delete_is_tried_again() {
         let (mut k, api) = fake_api(None, |_, _| json!({"phase": "Running", "podIP": "127.0.0.1"})).await;
         k.agent_port = guest().await;
@@ -1691,7 +1872,7 @@ pub(crate) mod tests {
         let list = api.lock().unwrap().calls.iter().find(|(m, u, _)| m == "GET" && u.contains('?')).unwrap().1.clone();
         assert!(list.ends_with("?labelSelector=qafas.dev/role%3Dsandbox,qafas.dev/host%3Deast"), "{list}");
 
-        api.lock().unwrap().failing_deletes = 2;
+        api.lock().unwrap().failing_deletes = 4;
         assert!(k.destroy(&sb).await.is_err());
         k.reconcile().await;
         assert_eq!(names(), ["sbx-sbx-booting", "sbx-sbx-mine"], "failed twice");
@@ -1849,7 +2030,7 @@ pub(crate) mod tests {
         k.reconcile_pods().await.unwrap();
         assert_eq!(names(&api.lock().unwrap().claims), ["sbx-sbx-live", "sbx-sbx-stopped"]);
 
-        api.lock().unwrap().failing_deletes = 2;
+        api.lock().unwrap().failing_deletes = 4;
         assert!(k.destroy(&live).await.is_err());
         assert_eq!(api.lock().unwrap().claims.len(), 2);
         k.reconcile_pods().await.unwrap();
@@ -1859,6 +2040,53 @@ pub(crate) mod tests {
         assert_eq!(next.claims(&[record(&sb)]).await.unwrap(), HashSet::from(["sbx-sbx-stopped".to_string()]));
         next.reconcile_pods().await.unwrap();
         assert!(api.lock().unwrap().claims.is_empty(), "no record held it");
+    }
+
+    #[tokio::test]
+    async fn a_young_claim_and_one_whose_record_can_be_missing_are_kept() {
+        let (k, api) = fake_cluster(|_, _| running()).await;
+        for id in ["sbx_old", "sbx_young"] {
+            k.post(CLAIMS, &k.work_claim(&spec(id)).unwrap()).await.unwrap();
+        }
+        let now = crate::events::rfc3339_millis(crate::events::now_ms() - 60_000);
+        let now = format!("{}Z", now.split('.').next().unwrap());
+        api.lock().unwrap().claims.get_mut("sbx-sbx-young").unwrap()["metadata"]["creationTimestamp"] = json!(now);
+        k.records_missing.store(true, Ordering::Relaxed);
+        k.reconcile_pods().await.unwrap();
+        assert_eq!(api.lock().unwrap().claims.len(), 2);
+        k.records_missing.store(false, Ordering::Relaxed);
+        k.reconcile_pods().await.unwrap();
+        assert_eq!(names(&api.lock().unwrap().claims), ["sbx-sbx-young"]);
+
+        for (ts, want) in [("1970-01-01T00:00:00Z", Some(0)), ("2024-02-29T12:34:56Z", Some(1_709_210_096))] {
+            assert_eq!(unix_secs(ts), want);
+        }
+        assert_eq!((unix_secs("yesterday"), unix_secs("2024-02-29")), (None, None));
+        assert!(!old_enough(&json!({"metadata": {}}), i64::MAX));
+    }
+
+    #[tokio::test]
+    async fn a_pod_on_a_dead_node_is_forced_away_or_named() {
+        let (k, api) = fake_cluster(|_, _| running()).await;
+        let sb = k.create(spec("sbx_1")).await.unwrap();
+        api.lock().unwrap().node_down = Some(false);
+        k.start(&sb).await.unwrap();
+        api.lock().unwrap().node_down = Some(true);
+        let e = k.start(&sb).await.unwrap_err().to_string();
+        assert!(e.contains("pod sbx-sbx-1 is stuck on a node that does not answer"), "{e}");
+        assert_eq!(api.lock().unwrap().claims.len(), 1, "its files stay");
+    }
+
+    #[tokio::test]
+    async fn a_busy_api_server_is_asked_again() {
+        let (k, api) = fake_cluster(|_, _| running()).await;
+        api.lock().unwrap().busy = 1;
+        let sb = k.create(spec("sbx_1")).await.unwrap();
+        api.lock().unwrap().busy = 1;
+        k.reconcile_pods().await.unwrap();
+        api.lock().unwrap().failing_deletes = 1;
+        k.destroy(&sb).await.unwrap();
+        assert!(api.lock().unwrap().pods.is_empty() && api.lock().unwrap().claims.is_empty());
     }
 
     fn record(sb: &Sandbox) -> LiveRecord {

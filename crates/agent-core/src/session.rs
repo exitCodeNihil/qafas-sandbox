@@ -587,7 +587,11 @@ async fn stream_logs(cmd: Arc<Cmd>, mut sock: WebSocket) {
     }
     if !done {
         loop {
-            let f = match rx.recv().await {
+            let next = tokio::select! {
+                f = rx.recv() => f,
+                _ = crate::hung_up(&mut sock) => return,
+            };
+            let f = match next {
                 Ok(f) => f,
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     tracing::warn!(dropped = n, "session attach stream lagged");

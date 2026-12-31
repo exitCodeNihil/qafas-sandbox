@@ -152,6 +152,7 @@ async fn main() -> anyhow::Result<()> {
                 None,
                 None,
                 Vec::new(),
+                None,
             )
             .await
         }
@@ -215,9 +216,29 @@ async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
         false => None,
     };
 
+    if let Some(k) = &kube {
+        tokio::select! {
+            _ = k.take_lease() => {}
+            _ = terminate() => return Ok(()),
+        }
+        let k = k.clone();
+        tokio::spawn(async move {
+            let holder = k.keep_lease().await;
+            tracing::error!(holder, "another worker took this host id's lease; stopping without a cleanup");
+            std::process::exit(1);
+        });
+    }
+
     // The persisted sandbox table, read before anything sweeps: it is the only
     // Read before any sweep: it says which jails, archives, claims and /30 slots have an owner.
-    let records = livetable::load_all(&cfg);
+    let (records, complete) = livetable::load_all(&cfg);
+    if let (Some(k), false) = (&kube, complete) {
+        tracing::error!(
+            dir = %livetable::dir(&cfg).display(),
+            "not every sandbox record is readable; no volume claim is swept until a start that reads them all",
+        );
+        k.records_missing.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let claims = match &kube {
         Some(k) => k.claims(&records).await?,
         None => Default::default(),
@@ -269,7 +290,7 @@ async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
 
     // Before any pod exists: start the egress proxy and prove that NetworkPolicy holds.
     if let Some(k) = &kube {
-        spawn_proxy(&state, tls.as_ref(), intercept.clone(), k.own_addresses().await?);
+        spawn_proxy(&state, tls.as_ref(), intercept.clone(), k.own_addresses().await?, Some(k.pods.clone()));
         let canary = tokio::net::TcpListener::bind(("0.0.0.0", backend::kubernetes::CANARY_PORT)).await?;
         tokio::spawn(async move { axum::serve(canary, axum::Router::new().fallback(|| async { "canary" })).await });
         k.probe_network().await?;
@@ -290,6 +311,7 @@ async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
     state.metrics.spawn(bus.clone());
     events::spawn_egress_rules(bus.clone(), cfg.host_id.clone());
     api::spawn_reaper(state.clone());
+    api::spawn_usage(state.clone());
 
     // A microVM pool is not tied to a workspace, so it can be warm before the
     // first request — but v4 captures `base`'s memory first, so the pool fills
@@ -376,7 +398,7 @@ async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
     // The Firecracker backend has no proxy container to run for it.
     #[cfg(target_os = "linux")]
     if caps.remote && !caps.vm {
-        spawn_proxy(&state, tls.as_ref(), intercept, Vec::new());
+        spawn_proxy(&state, tls.as_ref(), intercept, Vec::new(), None);
     }
 
     tracing::info!(
@@ -384,18 +406,21 @@ async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
         tls = cfg.tls, "qafas listening",
     );
     let app = api::router(state.clone());
-    let tunnel = tunnel::spawn(&cfg, app.clone(), terminate())?;
+    let tunnel = tunnel::spawn(&cfg, app.clone(), state.metrics.tunnel.clone(), terminate())?;
     match tls {
         Some(t) => {
             let rustls_cfg = axum_server::tls_rustls::RustlsConfig::from_pem(t.cert_pem, t.key_pem).await?;
             let handle = axum_server::Handle::new();
             tokio::spawn({
-                let (handle, state) = (handle.clone(), state.clone());
+                let (handle, state, kube) = (handle.clone(), state.clone(), kube.clone());
                 async move {
                     terminate().await;
                     let since = std::time::Instant::now();
                     tracing::info!("shutting down; parking or destroying sandboxes");
                     api::shutdown(&state).await;
+                    if let Some(k) = &kube {
+                        k.release_lease().await;
+                    }
                     // The flusher posts once a second: give the park/destroy
                     // events one tick to reach the control plane before exit.
                     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
@@ -405,8 +430,7 @@ async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
             // With connect info: `/metrics` is open to a loopback peer only (§3 v4).
             // TCP_NODELAY on both listeners, as on the guest agent's: replies stream
             // through here in several writes.
-            let tls = axum_server::tls_rustls::RustlsAcceptor::new(rustls_cfg)
-                .acceptor(axum_server::accept::NoDelayAcceptor::new());
+            let tls = axum_server::tls_rustls::RustlsAcceptor::new(rustls_cfg).acceptor(Tuned);
             axum_server::bind(cfg.listen)
                 .acceptor(tls)
                 .handle(handle)
@@ -416,7 +440,7 @@ async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
         None => {
             use axum::serve::ListenerExt;
             let listener = tokio::net::TcpListener::bind(cfg.listen).await?.tap_io(|tcp| {
-                let _ = tcp.set_nodelay(true);
+                tune(tcp);
             });
             let (grace_tx, grace_rx) = tokio::sync::oneshot::channel();
             let serve = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
@@ -425,6 +449,9 @@ async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
                     let since = std::time::Instant::now();
                     tracing::info!("shutting down; parking or destroying sandboxes");
                     api::shutdown(&state).await;
+                    if let Some(k) = &kube {
+                        k.release_lease().await;
+                    }
                     // The flusher posts once a second: give the park/destroy
                     // events one tick to reach the control plane before exit.
                     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
@@ -439,11 +466,46 @@ async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Keepalive ends dead client connections, which else keep a sandbox awake.
+fn tune(tcp: &tokio::net::TcpStream) {
+    use std::os::fd::AsRawFd;
+    #[cfg(target_os = "macos")]
+    const IDLE: libc::c_int = libc::TCP_KEEPALIVE;
+    #[cfg(not(target_os = "macos"))]
+    const IDLE: libc::c_int = libc::TCP_KEEPIDLE;
+    let _ = tcp.set_nodelay(true);
+    for (level, name, value) in [
+        (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+        (libc::IPPROTO_TCP, IDLE, 30),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 10),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3),
+    ] {
+        let value: libc::c_int = value;
+        let len = std::mem::size_of_val(&value) as libc::socklen_t;
+        unsafe { libc::setsockopt(tcp.as_raw_fd(), level, name, std::ptr::from_ref(&value).cast(), len) };
+    }
+}
+
+#[derive(Clone)]
+struct Tuned;
+
+impl<S> axum_server::accept::Accept<tokio::net::TcpStream, S> for Tuned {
+    type Stream = tokio::net::TcpStream;
+    type Service = S;
+    type Future = std::future::Ready<std::io::Result<(Self::Stream, S)>>;
+
+    fn accept(&self, tcp: Self::Stream, service: S) -> Self::Future {
+        tune(&tcp);
+        std::future::ready(Ok((tcp, service)))
+    }
+}
+
 fn spawn_proxy(
     state: &api::AppState,
     tls: Option<&tls::Tls>,
     intercept: Option<Arc<intercept::Intercept>>,
     deny: Vec<std::net::IpAddr>,
+    pods: Option<Arc<proxy::Pods>>,
 ) {
     let cfg = &state.cfg;
     let (policy, token, host_id) = (cfg.policy.clone(), cfg.token.clone(), cfg.host_id.clone());
@@ -452,7 +514,9 @@ fn spawn_proxy(
     let peer = Some(state.peer_lookup());
     tokio::spawn(async move {
         let listen = SocketAddr::from(([0, 0, 0, 0], proto::EGRESS_PROXY_PORT));
-        if let Err(e) = proxy::run(listen, &policy, Some(sink), sink_ca, token, host_id, peer, intercept, deny).await {
+        if let Err(e) =
+            proxy::run(listen, &policy, Some(sink), sink_ca, token, host_id, peer, intercept, deny, pods).await
+        {
             tracing::error!(error = %e, "in-process egress proxy died");
         }
     });

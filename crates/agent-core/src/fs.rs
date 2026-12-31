@@ -203,6 +203,8 @@ pub async fn tar_get(Query(q): Query<PathQ>) -> Response {
     tokio::task::spawn_blocking(move || {
         let mut b = tar::Builder::new(sink);
         b.follow_symlinks(false);
+        // The SDK extractors refuse GNU sparse members.
+        b.sparse(false);
         let r = if src.is_dir() {
             b.append_dir_all(".", &src)
         } else {
@@ -230,6 +232,25 @@ mod tests {
     fn peak_rss_kb() -> Option<u64> {
         let s = std::fs::read_to_string("/proc/self/status").ok()?;
         s.lines().find(|l| l.starts_with("VmHWM:"))?.split_whitespace().nth(1)?.parse().ok()
+    }
+
+    #[tokio::test]
+    async fn a_file_with_holes_is_a_plain_member() {
+        let root = std::env::temp_dir().join(format!("sbx-fs-holes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::File::create(root.join("holes")).unwrap().set_len(1 << 20).unwrap();
+        for path in [root.clone(), root.join("holes")] {
+            let r = tar_get(Query(PathQ { path: path.display().to_string() })).await;
+            let body = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+            let mut a = tar::Archive::new(&body[..]);
+            let kinds: Vec<_> = a.entries().unwrap().map(|e| e.unwrap().header().entry_type()).collect();
+            assert!(
+                kinds.contains(&tar::EntryType::Regular) && !kinds.contains(&tar::EntryType::GNUSparse),
+                "{kinds:?}"
+            );
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// v4 §2: `PUT /fs/tar` extracts from the stream. 64 MiB of zeros go in and

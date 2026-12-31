@@ -6,7 +6,7 @@
 //! its own, so name resolution happens here, on the allowed side of the
 //! boundary, and only for an allowed name, so DNS tunnelling is not possible.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -161,7 +161,7 @@ impl Policy {
     #[cfg(test)]
     fn decide(&self, host: &str, ips: &[IpAddr]) -> Result<&'static str, String> {
         let via = self.listed(host, &[])?;
-        self.check_addresses(ips).map(|()| via)
+        self.check_addresses(ips.to_vec()).map(|_| via)
     }
 
     /// Checks the name before DNS; `Ok` is the allow source (`baseline` or `sandbox`), `Err` the deny reason.
@@ -176,12 +176,16 @@ impl Policy {
         }
     }
 
-    /// Also applies to route hosts.
-    pub fn check_addresses(&self, ips: &[IpAddr]) -> Result<(), String> {
+    /// Never dial an unspecified address, because it reaches this host.
+    pub fn check_addresses(&self, mut ips: Vec<IpAddr>) -> Result<Vec<IpAddr>, String> {
         if ips.is_empty() {
             return Err("dns resolution failed".into());
         }
-        for ip in ips {
+        ips.retain(|ip| !ip.to_canonical().is_unspecified());
+        if ips.is_empty() {
+            return Err("resolves only to unspecified addresses".into());
+        }
+        for ip in &ips {
             let opened = openable(*ip) && self.allow_private.iter().any(|c| in_cidr(*ip, *c));
             if is_private(*ip) && !opened {
                 return Err(format!("resolves to non-public address {ip}"));
@@ -190,7 +194,7 @@ impl Policy {
                 return Err(format!("address {ip} in deny_cidrs_extra"));
             }
         }
-        Ok(())
+        Ok(ips)
     }
 }
 
@@ -225,8 +229,37 @@ pub type PeerLookup = Arc<dyn Fn(IpAddr) -> BoxFuture<'static, Result<Option<Pee
 /// as failed. Loopback or the container bridge: milliseconds.
 const PEER_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// A Kubernetes proxy serves only the pods of its worker.
+#[derive(Default)]
+pub struct Pods {
+    pub table: crate::backend::RelayTable,
+    pub seen: Mutex<Option<HashSet<IpAddr>>>,
+    logged: Mutex<Option<Instant>>,
+}
+
+impl Pods {
+    fn connected(&self, ip: IpAddr) {
+        if let Some(seen) = self.seen.lock().unwrap().as_mut() {
+            seen.insert(ip);
+        }
+    }
+
+    fn knows(&self, ip: IpAddr) -> bool {
+        self.table.lock().unwrap().values().any(|held| *held == ip)
+    }
+
+    fn log_unknown(&self, ip: IpAddr) {
+        let mut logged = self.logged.lock().unwrap();
+        if logged.is_none_or(|t| t.elapsed() >= LOG_EVERY) {
+            *logged = Some(Instant::now());
+            tracing::warn!(peer = %ip, "egress refused: this address is not one of this worker's pods");
+        }
+    }
+}
+
 pub struct ProxyCtx {
     pub policy: Policy,
+    pub pods: Option<Arc<Pods>>,
     /// The shared proxies' (vm, remote) per-peer lookup. `None` on the native
     /// tier, whose proxy belongs to one sandbox and has its globs in `policy`.
     pub peer: Option<PeerLookup>,
@@ -252,6 +285,7 @@ impl ProxyCtx {
     pub fn new(policy: Policy, host_id: String, token: String) -> Self {
         Self {
             policy,
+            pods: None,
             peer: None,
             sink: None,
             emit: None,
@@ -300,7 +334,7 @@ pub fn http_peer(sink: &str, http: HttpClient, token: String) -> Option<PeerLook
 /// `peer`: the daemon's own lookup when the proxy runs in its process (the
 /// remote tier); `None` derives the HTTP one from `sink` (the container).
 /// `intercept` likewise: the daemon's, or `None` for `SBX_ROUTES_JSON`.
-/// `deny` adds addresses to the deny list of the policy file.
+/// `deny` adds addresses to the policy deny list; `pods` limits who is served.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     listen: SocketAddr,
@@ -312,8 +346,10 @@ pub async fn run(
     peer: Option<PeerLookup>,
     intercept: Option<Arc<crate::intercept::Intercept>>,
     deny: Vec<IpAddr>,
+    pods: Option<Arc<Pods>>,
 ) -> anyhow::Result<()> {
     let mut ctx = ProxyCtx::new(Policy::load(policy).deny(&deny), host_id, token);
+    ctx.pods = pods;
     if let Some(pem) = sink_ca {
         ctx.http = crate::events::http_client_with(crate::tls::pinned_config(&pem)?);
     }
@@ -355,7 +391,7 @@ impl Drop for Held {
     }
 }
 
-const BUSY_LOG_EVERY: Duration = Duration::from_secs(60);
+const LOG_EVERY: Duration = Duration::from_secs(60);
 
 /// Read the client bytes before close, else a reset can overtake the answer.
 async fn refuse_busy(mut sock: TcpStream) {
@@ -378,8 +414,11 @@ pub async fn serve(l: TcpListener, ctx: Arc<ProxyCtx>) -> anyhow::Result<()> {
         // A relay forwards whatever arrives as it arrives; Nagle would hold a
         // short tail back for the peer's delayed ACK. Both sides, as on the relay.
         let _ = sock.set_nodelay(true);
+        if let Some(pods) = &ctx.pods {
+            pods.connected(peer.ip().to_canonical());
+        }
         let Some(held) = Held::take(&open, peer.ip().to_canonical(), ctx.max_per_peer) else {
-            if logged.is_none_or(|t| t.elapsed() >= BUSY_LOG_EVERY) {
+            if logged.is_none_or(|t| t.elapsed() >= LOG_EVERY) {
                 logged = Some(Instant::now());
                 tracing::warn!(peer = %peer.ip(), max = ctx.max_per_peer, "too many open connections from one peer; refusing more");
             }
@@ -515,6 +554,11 @@ async fn handle(mut sock: TcpStream, peer: SocketAddr, ctx: &Arc<ProxyCtx>) -> a
         anyhow::bail!("unsupported proxy request: {first:?}");
     };
 
+    if let Some(pods) = ctx.pods.as_ref().filter(|p| !p.knows(peer.ip().to_canonical())) {
+        pods.log_unknown(peer.ip().to_canonical());
+        return deny(&mut sock, peer, ctx, &host, port, "unknown peer").await;
+    }
+
     // D34: a route host, for a sandbox the route applies to, is the
     // interceptor's whatever the lists say; for anyone else it is not there.
     if let Some(ic) = ctx.intercept.clone() {
@@ -525,15 +569,7 @@ async fn handle(mut sock: TcpStream, peer: SocketAddr, ctx: &Arc<ProxyCtx>) -> a
 
     let (via, ips) = match verdict(ctx, peer.ip(), &host, resolve(&host, port)).await {
         Ok(v) => v,
-        Err(reason) => {
-            sock.write_all(
-                b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 24\r\nConnection: close\r\n\r\nblocked by egress policy",
-            )
-            .await?;
-            emit(ctx, peer, EventType::EgressDeny, json!({"host": host, "port": port, "bytes": 0, "reason": reason}))
-                .await;
-            return Ok(());
-        }
+        Err(reason) => return deny(&mut sock, peer, ctx, &host, port, &reason).await,
     };
 
     let Some(mut up) = upstream(&mut sock, peer, ctx, &host, port, &ips).await else { return Ok(()) };
@@ -555,6 +591,19 @@ async fn handle(mut sock: TcpStream, peer: SocketAddr, ctx: &Arc<ProxyCtx>) -> a
     let ms = opened.elapsed().as_millis() as u64;
     let data = json!({"host": host, "port": port, "bytes": a + b, "via": via, "duration_ms": ms});
     emit(ctx, peer, EventType::EgressAllow, data).await;
+    Ok(())
+}
+
+async fn deny(
+    sock: &mut TcpStream,
+    peer: SocketAddr,
+    ctx: &ProxyCtx,
+    host: &str,
+    port: u16,
+    reason: &str,
+) -> anyhow::Result<()> {
+    sock.write_all(crate::intercept::FORBIDDEN).await?;
+    emit(ctx, peer, EventType::EgressDeny, json!({"host": host, "port": port, "bytes": 0, "reason": reason})).await;
     Ok(())
 }
 
@@ -587,9 +636,7 @@ async fn verdict(
             _ => return Err(r),
         },
     };
-    let ips = ips.await;
-    ctx.policy.check_addresses(&ips)?;
-    Ok((via, ips))
+    Ok((via, ctx.policy.check_addresses(ips.await)?))
 }
 
 /// The upstream socket, or `None` once the client has its 502 and the stream
@@ -797,6 +844,36 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), before, "a listed name or an address deny asks nobody");
     }
 
+    #[tokio::test]
+    async fn on_kubernetes_only_the_workers_own_pods_are_served() {
+        let pods = Arc::new(Pods::default());
+        let reasons: Arc<Mutex<Vec<String>>> = Default::default();
+        let mut ctx = ProxyCtx::new(policy(), "h".into(), "t".into());
+        let r = reasons.clone();
+        ctx.emit = Some(Arc::new(move |_, d| r.lock().unwrap().push(d["reason"].as_str().unwrap().into())));
+        ctx.pods = Some(pods.clone());
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(serve(l, Arc::new(ctx)));
+        let ask = || async move {
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            c.write_all(b"CONNECT evil.example:443 HTTP/1.1\r\n\r\n").await.unwrap();
+            let mut reply = String::new();
+            c.read_to_string(&mut reply).await.unwrap();
+            assert!(reply.starts_with("HTTP/1.1 403"), "{reply:?}");
+        };
+        ask().await;
+        pods.table.lock().unwrap().insert("sbx-a".into(), "127.0.0.1".parse().unwrap());
+        ask().await;
+        for _ in 0..100 {
+            if reasons.lock().unwrap().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(*reasons.lock().unwrap(), ["unknown peer", NOT_LISTED], "a known pod gets the ordinary policy");
+    }
+
     /// An unlisted name must cause no DNS query, which can leak data.
     #[tokio::test]
     async fn only_a_listed_name_is_ever_resolved() {
@@ -977,6 +1054,35 @@ mod tests {
         // deny_cidrs_extra.
         assert!(p.decide("github.com", &["203.0.113.7".parse().unwrap()]).is_err());
         assert!(p.decide("github.com", &["203.0.114.7".parse().unwrap()]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_unspecified_address_is_ignored_and_never_dialled() {
+        let ip = |s: &str| -> IpAddr { s.parse().unwrap() };
+        let ctx = ProxyCtx::new(policy(), "h".into(), "t".into());
+        let approved = async |ips: &[&str]| {
+            let ips: Vec<IpAddr> = ips.iter().map(|s| ip(s)).collect();
+            super::verdict(&ctx, ip("10.89.0.2"), "github.com", async { ips }).await.map(|(_, dialled)| dialled)
+        };
+        let only = Err("resolves only to unspecified addresses".to_string());
+        let public = Ok(vec![ip("93.184.216.34")]);
+        assert_eq!(approved(&["::", "93.184.216.34"]).await, public);
+        assert_eq!(approved(&["93.184.216.34", "0.0.0.0", "::ffff:0.0.0.0"]).await, public);
+        assert_eq!(approved(&["::"]).await, only);
+        assert_eq!(approved(&["0.0.0.0", "::ffff:0.0.0.0"]).await, only);
+        assert_eq!(approved(&[]).await, Err("dns resolution failed".into()));
+        for bad in ["10.0.0.1", "127.0.0.1", "::1", "169.254.169.254", "0.0.0.1", "64:ff9b::", "2002::"] {
+            let want = Err(format!("resolves to non-public address {}", ip(bad)));
+            assert_eq!(approved(&["::", bad, "93.184.216.34"]).await, want);
+        }
+        assert!(approved(&["::", "203.0.113.7"]).await.unwrap_err().contains("deny_cidrs_extra"));
+
+        let open = Policy::from_policy(&EgressPolicy {
+            allow: vec!["*".into()],
+            allow_private_cidrs: vec!["0.0.0.0/0".into(), "::/0".into()],
+            ..Default::default()
+        });
+        assert_eq!(open.check_addresses(vec![ip("::"), ip("0.0.0.0"), ip("10.0.0.1")]), Ok(vec![ip("10.0.0.1")]));
     }
 
     /// The forwarded head is origin-form, carries the client's own headers, and
