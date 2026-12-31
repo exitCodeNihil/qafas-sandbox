@@ -45,7 +45,14 @@ jobs:
       - name: rust — fmt, tests
         run: |
           cargo fmt --all --check
-          cargo test --workspace
+          set +e; cargo test --workspace 2>&1 | tee test.log; rc=${PIPESTATUS[0]}; set -e
+          if [ "$rc" != 0 ]; then
+            # One annotation with the failure report: a log needs a sign-in, an annotation does not.
+            { awk '/^failures:/{p=1} p' test.log | head -120; grep -B2 -A14 -E '^error' test.log | head -80; } > failed.txt
+            msg=$(sed -e 's/%/%25/g' failed.txt | sed -e ':a' -e 'N' -e '$!ba' -e 's/\r/%0D/g' -e 's/\n/%0A/g')
+            echo "::error title=cargo test failed::${msg}"
+          fi
+          exit "$rc"
 
       - name: rust — release binaries for both musl targets (what a release ships)
         run: make guest-agent qafas-linux
