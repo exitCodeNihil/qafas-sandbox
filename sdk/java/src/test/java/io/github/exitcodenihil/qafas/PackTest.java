@@ -165,8 +165,8 @@ class PackTest {
     @Test
     void unpackSkipsSymlinksThatEscape(@TempDir Path base) throws IOException {
         Path dest = base.resolve("dest");
-        assertEquals(java.util.List.of(new Pack.Skipped("l", "outside")), Pack.unpack(tarWith("l", TarConstants.LF_SYMLINK, "../outside"), dest, false));
-        assertEquals(java.util.List.of(new Pack.Skipped("l", "outside")), Pack.unpack(tarWith("l", TarConstants.LF_SYMLINK, "/etc/passwd"), dest, false));
+        assertEquals(java.util.List.of(new Pack.Skipped("l", "outside")), Pack.unpack(tarWith("l", TarConstants.LF_SYMLINK, "../outside"), dest, false, false));
+        assertEquals(java.util.List.of(new Pack.Skipped("l", "outside")), Pack.unpack(tarWith("l", TarConstants.LF_SYMLINK, "/etc/passwd"), dest, false, false));
         assertFalse(Files.exists(dest.resolve("l"), java.nio.file.LinkOption.NOFOLLOW_LINKS));
     }
 
@@ -230,8 +230,9 @@ class PackTest {
 
     @Test
     void gitHooksAndConfigAreNotWrittenButObjectsAre(@TempDir Path dest) throws IOException {
-        java.util.List<String> bad = java.util.List.of(".git/config", ".git/hooks/pre-commit", ".git/info/attributes", "sub/.GIT/Config");
-        java.util.List<String> good = java.util.List.of(".git/objects/ab/cd", "config");
+        java.util.List<String> bad = java.util.List.of(".git/config", ".git/hooks/pre-commit", ".git/info/attributes", "sub/.GIT/Config",
+                ".git/rebase-merge/git-rebase-todo", ".git/sequencer/todo", ".git/anything");
+        java.util.List<String> good = java.util.List.of(".git/objects/ab/cd", ".git/index", ".git/info/exclude", "config");
         java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
         try (org.apache.commons.compress.archivers.tar.TarArchiveOutputStream tar =
                 new org.apache.commons.compress.archivers.tar.TarArchiveOutputStream(buf)) {
@@ -242,12 +243,41 @@ class PackTest {
         }
         Files.createDirectories(dest.resolve(".git/hooks"));
         Files.writeString(dest.resolve(".git/hooks/pre-commit"), "mine");
-        java.util.List<Pack.Skipped> skipped = Pack.unpack(buf.toByteArray(), dest, false);
+        java.util.List<Pack.Skipped> skipped = Pack.unpack(buf.toByteArray(), dest, false, false);
         assertEquals(bad, skipped.stream().map(Pack.Skipped::path).toList());
         assertEquals("mine", Files.readString(dest.resolve(".git/hooks/pre-commit")));
         assertFalse(Files.exists(dest.resolve(".git/config")));
         for (String name : good) assertTrue(Files.isRegularFile(dest.resolve(name)), name);
         Pack.unpackTar(buf.toByteArray(), dest, true);
         assertEquals("", Files.readString(dest.resolve(".git/hooks/pre-commit")));
+    }
+
+    @Test
+    void localFilesTheUploadLeavesOutAreKeptAndHardLinksBindOnlyWrittenFiles(@TempDir Path dest) throws IOException {
+        java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
+        try (org.apache.commons.compress.archivers.tar.TarArchiveOutputStream tar =
+                new org.apache.commons.compress.archivers.tar.TarArchiveOutputStream(buf)) {
+            for (String name : new String[] {".git/config", "build/new", "build/out", "app.js"}) {
+                tar.putArchiveEntry(new org.apache.commons.compress.archivers.tar.TarArchiveEntry(name));
+                tar.closeArchiveEntry();
+            }
+            org.apache.commons.compress.archivers.tar.TarArchiveEntry hard =
+                    new org.apache.commons.compress.archivers.tar.TarArchiveEntry("hard", TarConstants.LF_LINK);
+            hard.setLinkName(".git/config");
+            tar.putArchiveEntry(hard);
+            tar.closeArchiveEntry();
+        }
+        for (String name : new String[] {".git/config", "build/out", "app.js"}) {
+            Files.createDirectories(dest.resolve(name).getParent());
+            Files.writeString(dest.resolve(name), "mine");
+        }
+        java.util.List<Pack.Skipped> skipped = Pack.unpack(buf.toByteArray(), dest, false, false);
+        assertEquals(java.util.List.of(new Pack.Skipped(".git/config", "git"), new Pack.Skipped("build/out", "local"),
+                new Pack.Skipped("hard", "link")), skipped);
+        assertEquals("mine", Files.readString(dest.resolve("build/out")));
+        assertEquals("", Files.readString(dest.resolve("app.js")));
+        assertFalse(Files.exists(dest.resolve("hard")));
+        Pack.unpackTar(buf.toByteArray(), dest, false, true);
+        assertEquals("", Files.readString(dest.resolve("build/out")));
     }
 }

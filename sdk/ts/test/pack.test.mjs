@@ -257,8 +257,12 @@ test("git hooks and config are not written, whatever the spelling; objects and r
 	const bad = [
 		".git/hooks/pre-commit", ".git/config", ".git/config.worktree", ".git/modules/m/hooks/post-checkout", ".git/modules/m/config",
 		".git/info/attributes", ".git/commondir", "sub/.GIT/Hooks/pre-push", "a/.git", ".g\u200cit/config", ".git/hoo\u212as/x",
+		".git/rebase-merge/git-rebase-todo", ".git/rebase-apply/next", ".git/sequencer/todo", ".git/worktrees/w/gitdir", ".git/anything", ".git/refs/x/.git/config",
 	];
-	const good = [".git/objects/ab/cd", ".git/refs/heads/main", ".git/HEAD", "config", "hooks/x", ".gitignore"];
+	const good = [
+		".git/objects/ab/cd", ".git/refs/heads/main", ".git/logs/HEAD", ".git/HEAD", ".git/index", ".git/packed-refs", ".git/info/exclude",
+		".git/modules/m/HEAD", ".git/worktrees/w/index", "config", "hooks/x", ".gitignore",
+	];
 	const dest = await mkdtemp(join(tmpdir(), "sbx-git-"));
 	await mkdir(join(dest, ".git/hooks"), { recursive: true });
 	await writeFile(join(dest, ".git/hooks/pre-commit"), "mine");
@@ -269,7 +273,7 @@ test("git hooks and config are not written, whatever the spelling; objects and r
 	assert.equal(await readFile(join(dest, ".git/hooks/pre-commit"), "utf8"), "mine");
 	for (const n of good) assert.equal(await readFile(join(dest, n), "utf8"), "evil", n);
 	await assert.rejects(() => lstat(join(dest, ".git/config")));
-	assert.match(skippedNotice(skipped), /^12 git hook or config file\(s\) were not copied/);
+	assert.match(skippedNotice(skipped), /^18 git hook, config or state file\(s\) were not copied/);
 
 	// A download of `.git` itself can still change it.
 	assert.equal((await unpackTar(tarOf(file("config")), join(dest, ".git"))).skipped.length, 1);
@@ -277,4 +281,43 @@ test("git hooks and config are not written, whatever the spelling; objects and r
 	assert.equal((await unpackTar(tarOf(file(".git/config")), dest)).skipped.length, 0);
 	assert.equal((await unpackTar(tar, dest, { allowGitConfig: true }).catch(() => ({ skipped: [] }))).skipped.length, 0);
 	assert.equal(await readFile(join(dest, ".git/hooks/pre-commit"), "utf8"), "evil");
+});
+
+test("a local file the upload leaves out is kept; a new one and an uploaded one are written", async () => {
+	const file = (name, body) => member({ name, typeflag: "0" }, body);
+	const dest = await mkdtemp(join(tmpdir(), "sbx-local-"));
+	await mkdir(join(dest, "build"));
+	await mkdir(join(dest, "real"));
+	for (const [name, body] of [[".env", "mine"], ["build/out", "mine"], ["app.js", "old"], [".sbxignore", "notes.txt\n"], ["notes.txt", "mine"], ["same.log", "x"]]) await writeFile(join(dest, name), body);
+	await symlink("real", join(dest, "node_modules"));
+	const tar = tarOf(file(".ENV", "theirs"), file("build/out", "theirs"), file("build/new", "theirs"), file("app.js", "new"), file("notes.txt", "theirs"), file("same.log", "x"), member({ name: "node_modules/", typeflag: "5" }), file("node_modules/p", "theirs"));
+	const { skipped, written } = await unpackTar(tar, dest);
+	assert.deepEqual(skipped.map((k) => `${k.reason} ${k.path}`).sort(), ["local .ENV", "local build/out", "local node_modules", "local node_modules/p", "local notes.txt"]);
+	assert.equal(written, 2);
+	for (const [name, body] of [[".env", "mine"], ["build/out", "mine"], ["build/new", "theirs"], ["app.js", "new"], ["notes.txt", "mine"]]) assert.equal(await readFile(join(dest, name), "utf8"), body, name);
+	assert.match(skippedNotice(skipped), /5 file\(s\) kept your local copy/);
+	await unpackTar(tarOf(file(".env", "theirs")), dest, { overwriteIgnored: true });
+	assert.equal(await readFile(join(dest, ".env"), "utf8"), "theirs");
+	assert.deepEqual((await readdir(dest)).filter((n) => n.startsWith(".sbx-pull")), []);
+});
+
+test("a hard link is only made to a file this extraction wrote", async () => {
+	const dest = await mkdtemp(join(tmpdir(), "sbx-hard-"));
+	await mkdir(join(dest, ".git"));
+	await writeFile(join(dest, ".git/config"), "secret");
+	const hard = member({ name: "x", typeflag: "1", linkname: ".git/config" });
+	const { skipped } = await unpackTar(tarOf(member({ name: ".git/config", typeflag: "0" }, "theirs"), hard), dest);
+	assert.deepEqual(skipped.map((k) => `${k.reason} ${k.path}`), ["git .git/config", "link x"]);
+	await assert.rejects(() => lstat(join(dest, "x")));
+});
+
+test("a write that fails leaves the old file", async () => {
+	const dest = await mkdtemp(join(tmpdir(), "sbx-atomic-"));
+	await writeFile(join(dest, "a"), "old");
+	const archive = tarOf(member({ name: "a", typeflag: "0" }, "new"));
+	// The member data cannot be read, as after a disk or network fault.
+	const broken = { length: archive.length, subarray: (s, e) => (s === 512 && e === 515 ? assert.fail("read failed") : archive.subarray(s, e)) };
+	await assert.rejects(() => unpackTar(broken, dest), /read failed/);
+	assert.equal(await readFile(join(dest, "a"), "utf8"), "old");
+	assert.deepEqual(await readdir(dest), ["a"]);
 });

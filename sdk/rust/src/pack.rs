@@ -213,17 +213,26 @@ pub(crate) fn abspath(p: &Path) -> PathBuf {
 /// member, symlink target or hardlink target that would land outside it. Defence in depth: the
 /// tar is the response to our own request, but a compromised host is exactly who this guards against.
 pub fn unpack_tar(data: &[u8], dest: impl AsRef<Path>) -> Result<()> {
-    unpack_tar_with(data, dest, false)
+    unpack_tar_with(data, dest, false, false)
 }
 
-/// `allow_git_config` writes git hooks and config, which git runs on this machine.
-pub fn unpack_tar_with(data: &[u8], dest: impl AsRef<Path>, allow_git_config: bool) -> Result<()> {
-    let skipped = unpack(data, dest.as_ref(), allow_git_config)?;
-    for (reason, what) in [("outside", "link(s) that point outside the folder"), ("git", "git hook or config file(s)")]
-    {
+/// `allow_git_config` writes all of `.git`; `overwrite_ignored` replaces unuploaded local files.
+pub fn unpack_tar_with(
+    data: &[u8],
+    dest: impl AsRef<Path>,
+    allow_git_config: bool,
+    overwrite_ignored: bool,
+) -> Result<()> {
+    let skipped = unpack(data, dest.as_ref(), allow_git_config, overwrite_ignored)?;
+    for (reason, what) in [
+        ("outside", "link(s) that point outside the folder were not copied"),
+        ("git", "git hook, config or state file(s) were not copied"),
+        ("local", "local file(s) were kept"),
+        ("link", "hard link(s) to a file not copied were skipped"),
+    ] {
         let paths: Vec<&str> = skipped.iter().filter(|k| k.1 == reason).map(|k| k.0.as_str()).collect();
         if !paths.is_empty() {
-            eprintln!("qafas: {} {what} were not copied: {}", paths.len(), paths[..paths.len().min(3)].join(", "));
+            eprintln!("qafas: {} {what}: {}", paths.len(), paths[..paths.len().min(3)].join(", "));
         }
     }
     Ok(())
@@ -237,6 +246,23 @@ fn git_name(s: &str) -> String {
     s.chars().filter(|c| !ignorable(c)).collect::<String>().to_uppercase().to_lowercase()
 }
 
+// Git only reads this data; other `.git` files can make it run commands.
+const GIT_DATA_FILES: [&str; 12] = [
+    "head",
+    "orig_head",
+    "fetch_head",
+    "merge_head",
+    "cherry_pick_head",
+    "revert_head",
+    "index",
+    "packed-refs",
+    "shallow",
+    "description",
+    "commit_editmsg",
+    "merge_msg",
+];
+const GIT_DATA_DIRS: [&str; 3] = ["objects", "refs", "logs"];
+
 fn git_sensitive(path: &Path, kind: tar::EntryType) -> bool {
     let p: Vec<String> = path.components().map(|c| git_name(&c.as_os_str().to_string_lossy())).collect();
     let Some(at) = p.iter().position(|s| s == ".git") else { return false };
@@ -244,51 +270,161 @@ fn git_sensitive(path: &Path, kind: tar::EntryType) -> bool {
     if p.last().is_some_and(|s| s == ".git") {
         return !kind.is_dir();
     }
-    let after = &p[at + 1..];
-    let last = after.last().map(String::as_str).unwrap_or("");
-    kind.is_symlink()
-        || after.iter().any(|s| s == "hooks")
-        || matches!(last, "config" | "config.worktree" | "commondir" | "gitdir")
-        || (last == "attributes" && after.len() > 1 && after[after.len() - 2] == "info")
+    let mut after: Vec<&str> = p[at + 1..].iter().map(String::as_str).collect();
+    if kind.is_symlink() || after.contains(&".git") {
+        return true;
+    }
+    while after.len() > 1 && matches!(after[0], "modules" | "worktrees") {
+        after.drain(..2);
+    }
+    if kind.is_dir() {
+        return after
+            .first()
+            .is_some_and(|d| !GIT_DATA_DIRS.contains(d) && !matches!(*d, "info" | "modules" | "worktrees"));
+    }
+    match after[..] {
+        [file] => !GIT_DATA_FILES.contains(&file),
+        ["info", "exclude" | "refs"] => false,
+        [top, ..] => !GIT_DATA_DIRS.contains(&top),
+        [] => false,
+    }
 }
 
-fn same_on_disk(target: &Path, entry: &mut tar::Entry<'_, &[u8]>) -> bool {
+struct Member<'a> {
+    name: String,
+    link: String,
+    kind: tar::EntryType,
+    mode: u32,
+    mtime: u64,
+    body: &'a [u8],
+}
+
+impl Member<'_> {
+    fn parts(&self) -> Vec<&str> {
+        self.name.split('/').filter(|p| !p.is_empty() && *p != ".").collect()
+    }
+}
+
+fn same_on_disk(target: &Path, m: &Member) -> bool {
     let Ok(meta) = fs::symlink_metadata(target) else { return false };
-    let kind = entry.header().entry_type();
-    if kind.is_dir() {
+    if m.kind.is_dir() {
         return meta.is_dir();
     }
-    if kind.is_symlink() {
-        return fs::read_link(target).ok().as_deref() == entry.link_name().ok().flatten().as_deref();
+    if m.kind.is_symlink() {
+        return fs::read_link(target).is_ok_and(|l| l == Path::new(&m.link));
     }
-    let mut want = Vec::new();
-    meta.is_file()
-        && std::io::Read::read_to_end(entry, &mut want).is_ok()
-        && fs::read(target).is_ok_and(|have| have == want)
+    meta.is_file() && meta.len() == m.body.len() as u64 && fs::read(target).is_ok_and(|have| have == m.body)
 }
 
-fn unpack(data: &[u8], dest: &Path, allow_git_config: bool) -> Result<Vec<Skipped>> {
-    check_tar(data)?;
-    fs::create_dir_all(dest)?;
-    let dest_abs = abspath(dest);
-    let root = dest_abs.canonicalize()?;
-    let (skip, mut skipped) = check_members(data, &dest_abs, (!allow_git_config).then_some(root.as_path()))?;
-    let mut ar = tar::Archive::new(data);
-    for (i, entry) in ar.entries()?.enumerate() {
-        let mut entry = entry?;
-        if let Some(why) = skip.get(&i) {
-            let name = entry.path()?.into_owned();
-            if *why == "git" && !same_on_disk(&lexclean(&root.join(&name)), &mut entry) {
-                skipped.push((name.to_string_lossy().into_owned(), "git"));
-            }
+/// Ignore case, so `.ENV` cannot replace `.env`.
+fn upload_rules(dest: &Path) -> Vec<Rule> {
+    let mut lines: Vec<String> = DEFAULT_IGNORE.iter().map(|s| s.to_string()).collect();
+    if let Ok(b) = fs::read(dest.join(".sbxignore")) {
+        lines.extend(String::from_utf8_lossy(&b).lines().map(str::to_owned));
+    }
+    lines.iter().filter_map(|l| compile(&l.to_lowercase())).collect()
+}
+
+fn local_only(root: &Path, m: &Member, rules: &[Rule]) -> bool {
+    let parts = m.parts();
+    for i in 1..=parts.len() {
+        let Ok(meta) = fs::symlink_metadata(root.join(parts[..i].join("/"))) else { return false };
+        let is_dir = i < parts.len() || m.kind.is_dir();
+        if is_dir && meta.is_dir() {
             continue;
         }
-        let name = entry.path()?.into_owned();
-        check_on_disk(&dest_abs, &name, entry.header().entry_type().is_dir())?;
-        // `false`: tar skipped it, because a parent leaves `dest` through a link on disk.
-        if !entry.unpack_in(dest)? {
-            return Err(outside(&name));
+        let excluded = (1..=i).any(|n| is_ignored(rules, &parts[..n].join("/").to_lowercase(), is_dir || n < i));
+        if excluded {
+            return true;
         }
+    }
+    false
+}
+
+/// Renames a new file, so the old content stays until the new one is complete.
+fn replace(target: &Path, m: &Member, link_source: &Path, n: usize) -> std::io::Result<()> {
+    let temp = target.with_file_name(format!(".sbx-pull-{}-{n}", std::process::id()));
+    let written = (|| {
+        if m.kind.is_symlink() {
+            symlink(&m.link, &temp)?;
+        } else if m.kind.is_hard_link() {
+            fs::hard_link(link_source, &temp)?;
+        } else {
+            let mut file = fs::File::options().write(true).create_new(true).open(&temp)?;
+            std::io::Write::write_all(&mut file, m.body)?;
+            set_mode(&file, (m.mode & 0o755) | 0o600)?;
+            file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(m.mtime))?;
+        }
+        if fs::symlink_metadata(target).is_ok_and(|meta| meta.is_dir()) {
+            fs::remove_dir(target)?;
+        }
+        fs::rename(&temp, target)
+    })();
+    // A rename onto another name of the same file does nothing.
+    let _ = fs::remove_file(&temp);
+    written
+}
+
+#[cfg(unix)]
+fn symlink(link: &str, at: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(link, at)
+}
+
+#[cfg(not(unix))]
+fn symlink(_link: &str, _at: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(unix)]
+fn set_mode(file: &fs::File, mode: u32) -> std::io::Result<()> {
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn set_mode(_file: &fs::File, _mode: u32) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn unpack(data: &[u8], dest: &Path, allow_git_config: bool, overwrite_ignored: bool) -> Result<Vec<Skipped>> {
+    check_tar(data)?;
+    fs::create_dir_all(dest)?;
+    let root = abspath(dest).canonicalize()?;
+    let mut all = Vec::new();
+    let mut ar = tar::Archive::new(data);
+    for entry in ar.entries()? {
+        let entry = entry?;
+        let (start, size) = (entry.raw_file_position() as usize, entry.size() as usize);
+        all.push(Member {
+            name: entry.path()?.to_string_lossy().into_owned(),
+            link: entry.link_name()?.map(|l| l.to_string_lossy().into_owned()).unwrap_or_default(),
+            kind: entry.header().entry_type(),
+            mode: entry.header().mode()?,
+            mtime: entry.header().mtime()?,
+            body: data.get(start..start + size).ok_or_else(|| refuse("truncated member"))?,
+        });
+    }
+    let (chosen, mut skipped) = plan(&all, &root, allow_git_config, overwrite_ignored)?;
+    let mut wrote = HashSet::new();
+    for (n, (i, body_of)) in chosen.into_iter().enumerate() {
+        let m = Member { body: all[body_of].body, name: all[i].name.clone(), link: all[i].link.clone(), ..all[i] };
+        let name = Path::new(&m.name);
+        check_on_disk(&root, name, m.kind.is_dir())?;
+        let target = root.join(m.parts().join("/"));
+        if m.kind.is_dir() {
+            fs::create_dir_all(&target)?;
+            continue;
+        }
+        let link: Vec<&str> = m.link.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+        let link = link.join("/");
+        if m.kind.is_hard_link() && !wrote.contains(&link) {
+            skipped.push((m.name.clone(), "link"));
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        replace(&target, &m, &root.join(&link), n)?;
+        wrote.insert(m.parts().join("/"));
     }
     Ok(skipped)
 }
@@ -422,33 +558,28 @@ fn leaves(key: &[String], target: &str, links: &HashSet<Vec<String>>) -> bool {
     false
 }
 
-fn check_members(
-    data: &[u8],
-    dest_abs: &Path,
-    git_root: Option<&Path>,
-) -> Result<(HashMap<usize, &'static str>, Vec<Skipped>)> {
-    let mut all = Vec::new();
-    let mut ar = tar::Archive::new(data);
-    for entry in ar.entries()? {
-        let entry = entry?;
-        let name = entry.path()?.to_string_lossy().into_owned();
-        let link = entry.link_name()?.map(|l| l.to_string_lossy().into_owned()).unwrap_or_default();
-        all.push((name, link, entry.header().entry_type()));
-    }
-    let links: HashSet<Vec<String>> = all.iter().filter(|m| m.2.is_symlink()).map(|m| tar_parts(&m.0)).collect();
+type Plan = (Vec<(usize, usize)>, Vec<Skipped>);
+
+/// Returns what to write, as (member, content source), and what to skip.
+fn plan(all: &[Member], root: &Path, allow_git_config: bool, overwrite_ignored: bool) -> Result<Plan> {
+    let links: HashSet<Vec<String>> = all.iter().filter(|m| m.kind.is_symlink()).map(|m| tar_parts(&m.name)).collect();
     let out: HashSet<Vec<String>> = all
         .iter()
-        .filter(|m| m.2.is_symlink() && leaves(&tar_parts(&m.0), &m.1, &links))
-        .map(|m| tar_parts(&m.0))
+        .filter(|m| m.kind.is_symlink() && leaves(&tar_parts(&m.name), &m.link, &links))
+        .map(|m| tar_parts(&m.name))
         .collect();
     let under = |set: &HashSet<Vec<String>>, key: &[String]| (1..key.len()).any(|i| set.contains(&key[..i]));
-    let (mut files, mut gone, mut skip, mut skipped) = (HashSet::new(), HashSet::new(), HashMap::new(), Vec::new());
-    for (i, (name, link, kind)) in all.iter().enumerate() {
+    let rules = upload_rules(root);
+    let (mut files, mut gone) = (HashMap::new(), HashSet::new());
+    let (mut chosen, mut skipped) = (Vec::new(), Vec::new());
+    for (i, m) in all.iter().enumerate() {
+        let Member { name, link, kind, .. } = m;
         let refused = || outside(Path::new(name));
         let key = tar_parts(name);
         if name.starts_with('/') || key.iter().any(|p| p == "..") {
             return Err(refused());
         }
+        let mut body_of = i;
         let mut drop = under(&out, &key);
         if !drop {
             if under(&links, &key) || (!kind.is_symlink() && links.contains(&key)) {
@@ -459,29 +590,41 @@ fn check_members(
                 let target = tar_parts(link);
                 if link.starts_with('/') || target.iter().any(|p| p == "..") || gone.contains(&target) {
                     drop = true;
-                } else if !files.contains(&target) {
-                    return Err(refused());
+                } else {
+                    body_of = *files.get(&target).ok_or_else(refused)?;
                 }
             }
         }
         if drop {
             gone.insert(key);
-            skip.insert(i, "outside");
             skipped.push((name.clone(), "outside"));
             continue;
         }
         if kind.is_file() || kind.is_hard_link() {
-            files.insert(key);
+            files.insert(key, body_of);
         } else {
             files.remove(&key);
         }
-        if git_root.is_some_and(|root| git_sensitive(&lexclean(&root.join(name)), *kind)) {
-            skip.insert(i, "git");
+        let parts = m.parts();
+        if parts.is_empty() {
             continue;
         }
-        check_on_disk(dest_abs, Path::new(name), kind.is_dir())?;
+        let target = root.join(parts.join("/"));
+        let content = Member { body: all[body_of].body, name: name.clone(), link: link.clone(), ..*m };
+        if !allow_git_config && git_sensitive(&root.join(parts.join("/")), *kind) {
+            if !kind.is_dir() && !same_on_disk(&target, &content) {
+                skipped.push((name.clone(), "git"));
+            }
+        } else if !overwrite_ignored && local_only(root, m, &rules) {
+            if !same_on_disk(&target, &content) {
+                skipped.push((name.clone(), "local"));
+            }
+        } else {
+            check_on_disk(root, Path::new(name), kind.is_dir())?;
+            chosen.push((i, body_of));
+        }
     }
-    Ok((skip, skipped))
+    Ok((chosen, skipped))
 }
 
 #[cfg(test)]
@@ -792,7 +935,7 @@ mod tests {
             }
         }
         let mut skipped: Vec<String> =
-            unpack(&b.into_inner().unwrap(), &dest, false).unwrap().into_iter().map(|k| k.0).collect();
+            unpack(&b.into_inner().unwrap(), &dest, false, false).unwrap().into_iter().map(|k| k.0).collect();
         skipped.sort();
         assert_eq!(skipped, ["abs", "abs/passwd", "sneaky", "sneaky/x", "up"]);
         assert_eq!(fs::read_dir(&dest).unwrap().count(), 3);
@@ -803,6 +946,10 @@ mod tests {
     fn git_hooks_and_config_are_not_written_but_objects_are() {
         let dest = tmp("git");
         let bad = [
+            ".git/anything",
+            ".git/rebase-merge/git-rebase-todo",
+            ".git/sequencer/todo",
+            ".git/worktrees/w/gitdir",
             ".git/config",
             ".git/hooks/pre-commit",
             ".git/info/attributes",
@@ -810,7 +957,14 @@ mod tests {
             "a/.git",
             "sub/.GIT/Config",
         ];
-        let good = [".git/objects/ab/cd", ".git/refs/heads/main", "config"];
+        let good = [
+            ".git/objects/ab/cd",
+            ".git/refs/heads/main",
+            ".git/index",
+            ".git/info/exclude",
+            ".git/modules/m/HEAD",
+            "config",
+        ];
         let mut b = tar::Builder::new(Vec::new());
         for name in bad.iter().chain(&good) {
             let mut h = tar::Header::new_gnu();
@@ -820,14 +974,48 @@ mod tests {
         }
         let data = b.into_inner().unwrap();
         write(&dest, ".git/hooks/pre-commit", "mine");
-        let mut skipped = unpack(&data, &dest, false).unwrap();
+        let mut skipped = unpack(&data, &dest, false, false).unwrap();
         skipped.sort();
-        assert_eq!(skipped, bad.map(|n| (n.to_string(), "git")));
+        let mut want = bad.map(|n| (n.to_string(), "git"));
+        want.sort();
+        assert_eq!(skipped, want);
         assert_eq!(fs::read_to_string(dest.join(".git/hooks/pre-commit")).unwrap(), "mine");
         assert!(!dest.join(".git/config").exists());
         assert!(good.iter().all(|n| dest.join(n).is_file()));
-        unpack_tar_with(&data, &dest, true).unwrap();
+        unpack_tar_with(&data, &dest, true, false).unwrap();
         assert_eq!(fs::read_to_string(dest.join(".git/hooks/pre-commit")).unwrap(), "x");
+        fs::remove_dir_all(dest).unwrap();
+    }
+
+    #[test]
+    fn local_files_the_upload_leaves_out_are_kept_and_hard_links_bind_only_written_files() {
+        let dest = tmp("local");
+        let mut b = tar::Builder::new(Vec::new());
+        for name in [".git/config", "build/new", "build/out", "app.js"] {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(1);
+            h.set_mode(0o644);
+            b.append_data(&mut h, name, &b"x"[..]).unwrap();
+        }
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Link);
+        h.set_size(0);
+        h.set_mode(0o644);
+        b.append_link(&mut h, "hard", ".git/config").unwrap();
+        let data = b.into_inner().unwrap();
+        for name in [".git/config", "build/out", "app.js"] {
+            write(&dest, name, "mine");
+        }
+        let mut skipped = unpack(&data, &dest, false, false).unwrap();
+        skipped.sort();
+        let want = [(".git/config", "git"), ("build/out", "local"), ("hard", "link")];
+        assert_eq!(skipped, want.map(|(p, r)| (p.to_string(), r)));
+        for (name, body) in [("build/out", "mine"), ("build/new", "x"), ("app.js", "x")] {
+            assert_eq!(fs::read_to_string(dest.join(name)).unwrap(), body, "{name}");
+        }
+        assert!(dest.join("hard").symlink_metadata().is_err());
+        unpack_tar_with(&data, &dest, false, true).unwrap();
+        assert_eq!(fs::read_to_string(dest.join("build/out")).unwrap(), "x");
         fs::remove_dir_all(dest).unwrap();
     }
 }

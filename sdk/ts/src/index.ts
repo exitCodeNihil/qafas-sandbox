@@ -5,6 +5,7 @@
 // fetch + Node's global WebSocket (undici-based; verified it forwards a non-standard
 // `headers` option to the upgrade request, which is how the scoped token gets there —
 // there is no browser here, so we don't need the query-token trick SSE needs).
+import { randomBytes } from "node:crypto";
 import { mkdir as fsMkdir, readFile as fsReadFile, stat as fsStat, writeFile as fsWriteFile } from "node:fs/promises";
 import { dirname, isAbsolute, relative } from "node:path";
 import { Readable } from "node:stream";
@@ -30,14 +31,16 @@ import type {
 } from "./types.js";
 
 export { normaliseFingerprint, trustHost } from "./tls.js";
-export { DEFAULT_IGNORE, packWorkspace, packWorkspaceStream, skippedNotice, unpackTar, validateTar, workspaceFilter } from "./pack.js";
-export type { Packed, PackedStream, Skipped, TarMember } from "./pack.js";
+export { DEFAULT_IGNORE, packWorkspace, packWorkspaceStream, skippedNotice, unpackTar, unpackTarFile, validateTar, workspaceFilter } from "./pack.js";
+export type { Packed, PackedStream, Skipped, TarMember, TarSource } from "./pack.js";
 export type { TrustOpts } from "./tls.js";
 export { Image } from "./image.js";
 export type * from "./types.js";
 
 /** `X-Sbx-Client` default: which library is talking, so host logs can attribute a request. SDK minor tracks contract version (v4). */
 export const CLIENT_ID = "sdk-ts/0.4";
+const CREATE_RETRY_MS = 5_000;
+const CREATE_TIMEOUT_MS = 600_000;
 
 /**
  * Daytona/E2B-style tier name ↔ this project's `isolation`. Purely a client-side
@@ -362,12 +365,12 @@ export class SandboxClient {
 	 * Downloads `remotePath` (file or directory) to `localPath`. Mirrors `upload()`'s
 	 * boundary guard, on the remote side of the path this time.
 	 */
-	async download(remotePath: string, localPath: string, opts?: { allowOutside?: boolean; toolCallId?: string; allowGitConfig?: boolean }): Promise<{ skipped: Skipped[] }> {
+	async download(remotePath: string, localPath: string, opts?: { allowOutside?: boolean; toolCallId?: string; allowGitConfig?: boolean; overwriteIgnored?: boolean }): Promise<{ skipped: Skipped[] }> {
 		assertInsideWorkspace(remotePath, this.workspacePath, opts?.allowOutside);
 		const st = await this.stat(remotePath, opts?.toolCallId);
 		if (st.is_dir) {
 			await fsMkdir(localPath, { recursive: true });
-			return unpackTar(await this.downloadTar(remotePath, opts?.toolCallId), localPath, { allowGitConfig: opts?.allowGitConfig });
+			return unpackTar(await this.downloadTar(remotePath, opts?.toolCallId), localPath, { allowGitConfig: opts?.allowGitConfig, overwriteIgnored: opts?.overwriteIgnored });
 		}
 		await fsMkdir(dirname(localPath), { recursive: true });
 		await fsWriteFile(localPath, await this.readFile(remotePath, opts?.toolCallId));
@@ -714,11 +717,20 @@ export async function acquire(baseUrl: string, cwd: string | undefined, piSessio
 	const url = isQafas ? `${baseUrl}/sandboxes` : `${baseUrl}/api/sandboxes`;
 	const token = isQafas ? (process.env.SBX_TOKEN ?? "") : controlPlaneToken(opts.apiKey);
 
-	const res = await fetch(url, {
+	if (!isQafas) req.request_id = randomBytes(16).toString("base64url");
+	const init = {
 		method: "POST",
 		headers: { Authorization: `Bearer ${token}`, "content-type": "application/json", [HDR_CLIENT]: opts.client ?? CLIENT_ID },
 		body: JSON.stringify(req),
-	});
+	};
+	const deadline = Date.now() + CREATE_TIMEOUT_MS;
+	let res = await fetch(url, init);
+	// The same request id returns the same sandbox.
+	while (!isQafas && res.status === 504 && Date.now() + CREATE_RETRY_MS < deadline) {
+		await res.text();
+		await new Promise((r) => setTimeout(r, CREATE_RETRY_MS));
+		res = await fetch(url, init);
+	}
 	if (!res.ok) throw new SandboxApiError(res.status, await res.text());
 	const resp = (await res.json()) as CreateSandboxResp;
 

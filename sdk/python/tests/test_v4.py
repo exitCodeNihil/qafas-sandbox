@@ -160,6 +160,25 @@ class TestSandboxCreateDelete(unittest.TestCase):
                 finally:
                     srv.close()
 
+    def test_a_504_is_repeated_with_the_same_request_id(self):
+        ids = []
+
+        def create(h):
+            ids.append(json.loads(h.raw_body)["request_id"])
+            if len(ids) == 1:
+                return 504, {"error": "the sandbox is still starting"}
+            return 201, {"id": "sbx_1", "endpoint": f"{srv.url}/sandboxes/sbx_1/agent", "token": "tok",
+                         "backend": "kubernetes", "workspace_path": "/w"}
+
+        srv = FakeServer({"GET /healthz": (200, {"ok": True}), "POST /api/sandboxes": create})
+        try:
+            self.assertEqual(acquire(srv.url, None, "sess").id, "sbx_1")
+            self.assertEqual(len(ids), 2)
+            self.assertEqual(ids[0], ids[1])
+            self.assertRegex(ids[0], r"^[A-Za-z0-9_-]{22,64}$")
+        finally:
+            srv.close()
+
     def test_host_id_against_a_worker_is_refused(self):
         srv = FakeServer({"GET /healthz": (200, {"ok": True, "backend": "podman"})})
         try:

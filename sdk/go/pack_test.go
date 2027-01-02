@@ -264,8 +264,9 @@ func skippedPaths(skipped []skippedMember, reason string) []string {
 
 func TestUnpackLeavesGitHooksAndConfig(t *testing.T) {
 	reg := func(name string) *tar.Header { return &tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0o755} }
-	bad := []string{".git/config", ".git/hooks/pre-commit", ".git/info/attributes", ".git/modules/m/hooks/x", "a/.git", "sub/.GIT/Config"}
-	good := []string{".git/objects/ab/cd", ".git/refs/heads/main", "config"}
+	bad := []string{".git/anything", ".git/config", ".git/hooks/pre-commit", ".git/info/attributes", ".git/modules/m/hooks/x",
+		".git/rebase-merge/git-rebase-todo", ".git/sequencer/todo", ".git/worktrees/w/gitdir", "a/.git", "sub/.GIT/Config"}
+	good := []string{".git/objects/ab/cd", ".git/refs/heads/main", ".git/index", ".git/info/exclude", ".git/modules/m/HEAD", "config"}
 	var hs []*tar.Header
 	for _, n := range append(slices.Clone(bad), good...) {
 		hs = append(hs, reg(n))
@@ -296,5 +297,44 @@ func TestUnpackLeavesGitHooksAndConfig(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(filepath.Join(dest, ".git/hooks/pre-commit")); string(b) != "x" {
 		t.Fatalf("hook = %q", b)
+	}
+}
+
+func TestUnpackKeepsLocalFilesTheUploadLeavesOut(t *testing.T) {
+	reg := func(name string) *tar.Header { return &tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0o644} }
+	data := tarOf(t, reg("build/new"), reg("build/out"), reg("app.js"))
+	dest := t.TempDir()
+	write(t, dest, "build/out", "mine")
+	write(t, dest, "app.js", "mine")
+	skipped, err := unpackTar(data, dest)
+	if err != nil || !slices.Equal(skippedPaths(skipped, "local"), []string{"build/out"}) {
+		t.Fatalf("skipped = %v, %v", skipped, err)
+	}
+	for name, want := range map[string]string{"build/out": "mine", "build/new": "x", "app.js": "x"} {
+		if b, _ := os.ReadFile(filepath.Join(dest, name)); string(b) != want {
+			t.Fatalf("%s = %q", name, b)
+		}
+	}
+	if err := UnpackTar(data, dest, UnpackOptions{OverwriteIgnored: true}); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dest, "build/out")); string(b) != "x" {
+		t.Fatalf("build/out = %q", b)
+	}
+	if left, _ := filepath.Glob(filepath.Join(dest, "*", ".sbx-pull-*")); len(left) > 0 {
+		t.Fatalf("temp files left: %v", left)
+	}
+}
+
+func TestUnpackNeverLinksAFileItDidNotWrite(t *testing.T) {
+	dest := t.TempDir()
+	write(t, dest, ".git/config", "secret")
+	skipped, err := unpackTar(tarOf(t, &tar.Header{Name: ".git/config", Typeflag: tar.TypeReg, Mode: 0o644},
+		&tar.Header{Name: "x", Typeflag: tar.TypeLink, Linkname: ".git/config"}), dest)
+	if err != nil || !slices.Equal(skippedPaths(skipped, "link"), []string{"x"}) {
+		t.Fatalf("skipped = %v, %v", skipped, err)
+	}
+	if _, err := os.Lstat(filepath.Join(dest, "x")); err == nil {
+		t.Fatal("x was linked to the local config")
 	}
 }

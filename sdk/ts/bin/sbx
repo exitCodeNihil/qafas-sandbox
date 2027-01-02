@@ -2,18 +2,20 @@
 // sbx: a tiny CLI over qafas-sandbox, for scripting/debugging outside pi.
 // design: hand-rolled argv parsing (no yargs/commander) — six subcommands, a handful
 // of flags each; a parser dependency would be for parity, not a bug.
-import { mkdir } from "node:fs/promises";
-import { resolve as resolvePath } from "node:path";
-import { acquire, controlPlaneToken, SandboxClient, skippedNotice, trustHost, unpackTar, workspaceFilter } from "../dist/index.js";
+import { closeSync, existsSync, openSync, writeSync } from "node:fs";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve as resolvePath } from "node:path";
+import { acquire, controlPlaneToken, SandboxClient, skippedNotice, trustHost, unpackTarFile, workspaceFilter } from "../dist/index.js";
 import { runMcpServer } from "../dist/mcp.js";
 
 const [, , cmd, ...rest] = process.argv;
 
 function usage() {
 	console.error(`usage:
-  sbx run [--isolation native|vm|remote] [--trust trusted|untrusted] [--tools node@22,rg] [--size micro|mini|medium|high] [--limits cpus=1,mem_mib=1024,disk_mib=512[,pids=256]] [--host <id>] [--pull [--skip-ignored] [--allow-git-config]] [--url <base>] -- <cmd...>
-  sbx shell [<sandbox_id>] [--isolation ...] [--size ...] [--host <id>] [--keep | --pull [--skip-ignored] [--allow-git-config]] [--url <base>]
-  sbx pull <sandbox_id> [--to <dir>] [--skip-ignored] [--allow-git-config] [--url <base>]
+  sbx run [--isolation native|vm|remote] [--trust trusted|untrusted] [--tools node@22,rg] [--size micro|mini|medium|high] [--limits cpus=1,mem_mib=1024,disk_mib=512[,pids=256]] [--host <id>] [--pull [pull options]] [--url <base>] -- <cmd...>
+  sbx shell [<sandbox_id>] [--isolation ...] [--size ...] [--host <id>] [--keep | --pull [pull options]] [--url <base>]
+  sbx pull <sandbox_id> [--to <dir>] [pull options] [--url <base>]
   sbx ls [--url <base>]
   sbx events <sandbox_id> [--follow] [--url <base>]
   sbx doctor [--url <base>]
@@ -21,9 +23,15 @@ function usage() {
 
 pull, --pull: where the folder was uploaded as a copy (Kubernetes, remote), bring it back. Files from
 the sandbox replace local files of the same path; local files the sandbox does not have are left
-alone; nothing is deleted. Everything comes back, build output included; --skip-ignored leaves out
-what the upload leaves out (node_modules, build, .env, .sbxignore rules). Git hooks and config under
-.git are not copied, because git would run them on this machine; --allow-git-config copies them.`);
+alone; nothing is deleted. Everything comes back, build output included, but a local file that the
+upload leaves out (.env, node_modules, build, .sbxignore rules) is kept when it differs. Under .git
+only history comes back (objects, refs, logs, HEAD, index); hooks, config and rebase state do not.
+
+pull options:
+  --skip-ignored        leave out everything the upload leaves out
+  --overwrite-ignored   also replace the local files the upload leaves out
+  --allow-git-config    trust this sandbox's .git: copy all of it (git can then run its commands here)
+  --max-size <n[K|M|G]> refuse an archive above this size (default 2G)`);
 	process.exit(2);
 }
 
@@ -42,7 +50,7 @@ function parseArgs(argv) {
 		if (a.startsWith("--")) {
 			const [key, inlineVal] = a.slice(2).split(/=(.*)/s);
 			if (inlineVal !== undefined) flags[key] = inlineVal;
-			else if (["keep", "pull", "follow", "skip-ignored", "allow-git-config"].includes(key)) flags[key] = "true";
+			else if (["keep", "pull", "follow", "skip-ignored", "allow-git-config", "overwrite-ignored"].includes(key)) flags[key] = "true";
 			else if (argv[i + 1] !== undefined && !argv[i + 1].startsWith("--")) flags[key] = argv[++i];
 			else flags[key] = "true";
 		} else {
@@ -85,24 +93,58 @@ async function adminGet(base, path, token) {
 	return res.json();
 }
 
-async function unpackWorkspace(tar, workspacePath, dest, flags) {
-	let ignored = 0;
-	let filter;
-	if (flags["skip-ignored"]) {
-		const keep = await workspaceFilter(workspacePath);
-		filter = (path, isDir) => keep(path, isDir) || (!isDir && ignored++, false);
+function maxSize(flag = "2G") {
+	const m = /^(\d+)([KMG]?)$/i.exec(flag);
+	if (!m) throw new Error(`invalid --max-size "${flag}": a number of bytes, or with K, M or G`);
+	return Number(m[1]) * 1024 ** " KMG".indexOf(m[2].toUpperCase() || " ");
+}
+
+/** Streams the archive to a temporary file, then unpacks it. */
+async function unpackWorkspace(receive, workspacePath, dest, flags) {
+	const limit = maxSize(flags["max-size"]);
+	const holder = await mkdtemp(join(dirname(dest), ".sbx-pull-")).catch(() => mkdtemp(join(tmpdir(), "sbx-pull-")));
+	const file = join(holder, "workspace.tar");
+	const fd = openSync(file, "w");
+	try {
+		let size = 0;
+		await receive((chunk) => {
+			size += chunk.length;
+			if (size > limit) throw new Error(`the archive is larger than --max-size (${limit} bytes)`);
+			for (let done = 0; done < chunk.length; ) done += writeSync(fd, chunk, done);
+		});
+		let ignored = 0;
+		let filter;
+		if (flags["skip-ignored"]) {
+			const keep = await workspaceFilter(workspacePath);
+			filter = (path, isDir) => keep(path, isDir) || (!isDir && ignored++, false);
+		}
+		await mkdir(dest, { recursive: true });
+		const { skipped, written } = await unpackTarFile(file, dest, {
+			filter,
+			allowGitConfig: flags["allow-git-config"] === "true",
+			overwriteIgnored: flags["overwrite-ignored"] === "true",
+			ignoreFrom: existsSync(workspacePath) ? workspacePath : undefined,
+		});
+		const lines = [`pulled ${written} file(s) into ${dest}${ignored ? `; ${ignored} ignored file(s) left in the sandbox` : ""}`];
+		const notice = skippedNotice(skipped);
+		if (notice) lines.push(notice);
+		return lines;
+	} finally {
+		closeSync(fd);
+		await rm(holder, { recursive: true, force: true });
 	}
-	const { skipped, written } = await unpackTar(tar, dest, { filter, allowGitConfig: flags["allow-git-config"] === "true" });
-	const lines = [`pulled ${written} file(s) into ${dest}${ignored ? `; ${ignored} ignored file(s) left in the sandbox` : ""}`];
-	const notice = skippedNotice(skipped);
-	if (notice) lines.push(notice);
-	return lines;
 }
 
 /** A failed pull keeps the sandbox, so nothing is lost. */
 async function pullBack(acquired, cwd, flags) {
+	const { client } = acquired;
+	const receive = async (sink) => {
+		const res = await fetch(`${client.endpoint}/fs/tar?path=${encodeURIComponent(cwd)}`, { headers: client.headers() });
+		if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+		for await (const chunk of res.body) sink(chunk);
+	};
 	try {
-		for (const line of await unpackWorkspace(await acquired.client.downloadTar(cwd), cwd, cwd, flags)) console.error(`# ${line}`);
+		for (const line of await unpackWorkspace(receive, cwd, cwd, flags)) console.error(`# ${line}`);
 		return true;
 	} catch (err) {
 		console.error(`sbx: pull failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -111,19 +153,27 @@ async function pullBack(acquired, cwd, flags) {
 	}
 }
 
-function execBytes(base, id, token, cmd, cwd) {
+function execBytes(base, id, token, cmd, cwd, sink) {
 	const ws = new WebSocket(`${base.replace(/^http/, "ws")}/api/sandboxes/${id}/exec/ws`, { headers: { Authorization: `Bearer ${token}` } });
-	const out = [];
 	let errors = "";
 	return new Promise((resolve, reject) => {
+		const fail = (err) => {
+			reject(err);
+			ws.close();
+		};
 		ws.onopen = () => ws.send(JSON.stringify({ type: "start", cmd, cwd, timeout_ms: 600_000 }));
 		ws.onmessage = (ev) => {
 			const f = JSON.parse(String(ev.data));
-			if (f.type === "stdout") out.push(Buffer.from(f.data, "base64"));
-			else if (f.type === "stderr") errors += Buffer.from(f.data, "base64");
+			if (f.type === "stdout") {
+				try {
+					sink(Buffer.from(f.data, "base64"));
+				} catch (err) {
+					fail(err);
+				}
+			} else if (f.type === "stderr") errors += Buffer.from(f.data, "base64");
 			else if (f.type === "exit") {
 				// GNU tar exits 1 when a file changes during the read, but the archive is complete.
-				if (f.code === 0 || f.code === 1) resolve(Buffer.concat(out));
+				if (f.code === 0 || f.code === 1) resolve();
 				else reject(new Error(`tar in the sandbox exited ${f.code}: ${errors.trim()}`));
 				ws.close();
 			}
@@ -149,9 +199,8 @@ async function cmdPull(argv) {
 	}
 	if (sb.workspace_path === "/home/agent") throw new Error(`sandbox ${id} has no workspace folder`);
 	const dest = resolvePath(flags.to ?? ".");
-	const tar = await execBytes(base, id, token, "tar -cf - .", sb.workspace_path);
-	await mkdir(dest, { recursive: true });
-	for (const line of await unpackWorkspace(tar, sb.workspace_path, dest, flags)) console.log(line);
+	const receive = (sink) => execBytes(base, id, token, "tar -cf - .", sb.workspace_path, sink);
+	for (const line of await unpackWorkspace(receive, sb.workspace_path, dest, flags)) console.log(line);
 }
 
 async function cmdRun(argv) {

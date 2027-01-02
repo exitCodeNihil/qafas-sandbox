@@ -266,9 +266,15 @@ public final class Sandbox implements AutoCloseable {
 
     /** {@code allowGitConfig} writes git hooks and config, which git runs on this machine. */
     public void download(String remote, Path local, boolean allowOutside, boolean allowGitConfig) throws IOException {
+        download(remote, local, allowOutside, allowGitConfig, false);
+    }
+
+    /** {@code overwriteIgnored} replaces local files that the upload leaves out. */
+    public void download(String remote, Path local, boolean allowOutside, boolean allowGitConfig, boolean overwriteIgnored)
+            throws IOException {
         assertInsideWorkspace(remote, workspacePath, allowOutside);
         if (stat(remote).isDir()) {
-            Pack.unpackTar(downloadTar(remote), local, allowGitConfig);
+            Pack.unpackTar(downloadTar(remote), local, allowGitConfig, overwriteIgnored);
         } else {
             Path parent = local.toAbsolutePath().getParent();
             if (parent != null) Files.createDirectories(parent);

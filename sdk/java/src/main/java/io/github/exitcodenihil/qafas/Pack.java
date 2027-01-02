@@ -157,67 +157,89 @@ public final class Pack {
      * any member, or symlink target, that would land outside it (the tar comes from a host we do not fully trust).
      */
     public static void unpackTar(byte[] data, Path dest) throws IOException {
-        unpackTar(data, dest, false);
+        unpackTar(data, dest, false, false);
     }
 
-    /** {@code allowGitConfig} writes git hooks and config, which git runs on this machine. */
     public static void unpackTar(byte[] data, Path dest, boolean allowGitConfig) throws IOException {
-        List<Skipped> skipped = unpack(data, dest, allowGitConfig);
-        for (String[] r : new String[][] {{"outside", "link(s) that point outside the folder"}, {"git", "git hook or config file(s)"}}) {
+        unpackTar(data, dest, allowGitConfig, false);
+    }
+
+    /** {@code allowGitConfig} writes all of {@code .git}; {@code overwriteIgnored} replaces unuploaded files. */
+    public static void unpackTar(byte[] data, Path dest, boolean allowGitConfig, boolean overwriteIgnored) throws IOException {
+        List<Skipped> skipped = unpack(data, dest, allowGitConfig, overwriteIgnored);
+        for (String[] r : new String[][] {{"outside", "link(s) that point outside the folder were not copied"},
+                {"git", "git hook, config or state file(s) were not copied"}, {"local", "local file(s) were kept"},
+                {"link", "hard link(s) to a file not copied were skipped"}}) {
             List<String> paths = skipped.stream().filter(k -> k.reason().equals(r[0])).map(Skipped::path).toList();
             if (!paths.isEmpty()) {
                 System.getLogger(Pack.class.getName()).log(System.Logger.Level.WARNING,
-                        paths.size() + " " + r[1] + " were not copied: " + String.join(", ", paths.subList(0, Math.min(3, paths.size()))));
+                        paths.size() + " " + r[1] + ": " + String.join(", ", paths.subList(0, Math.min(3, paths.size()))));
             }
         }
     }
 
     record Skipped(String path, String reason) {}
 
-    static List<Skipped> unpack(byte[] data, Path dest, boolean allowGitConfig) throws IOException {
+    /** For a hard link, {@code body} is the content of its target. */
+    private record Member(TarArchiveEntry entry, byte[] body, List<String> parts) {}
+
+    private record Plan(List<Member> chosen, List<Skipped> skipped) {}
+
+    static List<Skipped> unpack(byte[] data, Path dest, boolean allowGitConfig, boolean overwriteIgnored) throws IOException {
         checkTar(data);
         Files.createDirectories(dest);
-        Path root = dest.toAbsolutePath().normalize();
-        Path real = root.toRealPath();
-        java.util.Map<Integer, Skipped> skip = checkMembers(data, root, allowGitConfig ? null : real);
-        List<Skipped> skipped = new ArrayList<>();
-        try (TarArchiveInputStream tar = new TarArchiveInputStream(new ByteArrayInputStream(data))) {
-            TarArchiveEntry e;
-            for (int i = 0; (e = tar.getNextEntry()) != null; i++) {
-                Skipped left = skip.get(i);
-                if (left != null) {
-                    if (!left.reason().equals("git") || !sameOnDisk(real.resolve(e.getName()).normalize(), e, tar)) skipped.add(left);
-                    continue;
-                }
-                Path target = root.resolve(e.getName()).normalize();
-                if (!target.startsWith(root)) {
-                    throw new IOException("refusing to extract tar member outside destination: " + e.getName());
-                }
-                checkParents(root, e.isDirectory() ? target : target.getParent(), e.getName());
-                if (e.isDirectory()) {
-                    Files.createDirectories(target);
-                } else if (e.isSymbolicLink()) {
-                    Path link = Path.of(e.getLinkName());
-                    Files.createDirectories(target.getParent());
-                    Files.deleteIfExists(target);
-                    Files.createSymbolicLink(target, link);
-                } else if (e.isLink()) {
-                    Path src = root.resolve(e.getLinkName()).normalize();
-                    if (!src.startsWith(root)) {
-                        throw new IOException("refusing to extract tar member outside destination: " + e.getName()
-                                + " -> " + e.getLinkName());
-                    }
-                    Files.createDirectories(target.getParent());
-                    Files.copy(src, target, StandardCopyOption.REPLACE_EXISTING);
-                } else if (e.isFile()) {
-                    Files.createDirectories(target.getParent());
-                    Files.copy(tar, target, StandardCopyOption.REPLACE_EXISTING);
-                    chmod(target, e.getMode());
-                    Files.setLastModifiedTime(target, e.getLastModifiedTime());
-                }
+        Path root = dest.toRealPath();
+        Plan plan = plan(data, root, allowGitConfig, overwriteIgnored);
+        List<Skipped> skipped = plan.skipped();
+        Set<String> wrote = new java.util.HashSet<>();
+        for (Member m : plan.chosen()) {
+            TarArchiveEntry e = m.entry();
+            Path target = root.resolve(String.join("/", m.parts()));
+            checkParents(root, e.isDirectory() ? target : target.getParent(), e.getName());
+            if (e.isDirectory()) {
+                Files.createDirectories(target);
+                continue;
             }
+            String link = e.isLink() ? String.join("/", segments(e.getLinkName())) : "";
+            if (e.isLink() && !wrote.contains(link)) {
+                skipped.add(new Skipped(e.getName(), "link"));
+                continue;
+            }
+            Files.createDirectories(target.getParent());
+            replace(target, m, root.resolve(link));
+            wrote.add(String.join("/", m.parts()));
         }
         return skipped;
+    }
+
+    /** Renames a new file, so the old content stays until the new one is complete. */
+    private static void replace(Path target, Member m, Path linkSource) throws IOException {
+        TarArchiveEntry e = m.entry();
+        Path temp = target.resolveSibling(".sbx-pull-" + java.util.UUID.randomUUID());
+        try {
+            if (e.isSymbolicLink()) {
+                Files.createSymbolicLink(temp, Path.of(e.getLinkName()));
+            } else if (e.isLink()) {
+                Files.createLink(temp, linkSource);
+            } else {
+                Files.write(temp, m.body(), java.nio.file.StandardOpenOption.CREATE_NEW);
+                chmod(temp, (e.getMode() & 0755) | 0600);
+                Files.setLastModifiedTime(temp, e.getLastModifiedTime());
+            }
+            if (Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS)) Files.delete(target);
+            Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE);
+        } finally {
+            // A rename onto another name of the same file does nothing.
+            Files.deleteIfExists(temp);
+        }
+    }
+
+    private static List<String> segments(String name) {
+        List<String> out = new ArrayList<>();
+        for (String p : name.split("/")) {
+            if (!p.isEmpty() && !p.equals(".")) out.add(p);
+        }
+        return out;
     }
 
     private static long tarOctal(byte[] h, int from, int length, String what) throws IOException {
@@ -338,13 +360,15 @@ public final class Pack {
         return false;
     }
 
-    private static java.util.Map<Integer, Skipped> checkMembers(byte[] data, Path root, Path gitRoot) throws IOException {
+    private static Plan plan(byte[] data, Path root, boolean allowGitConfig, boolean overwriteIgnored) throws IOException {
         List<TarArchiveEntry> all = new ArrayList<>();
+        List<byte[]> bodies = new ArrayList<>();
         Set<List<String>> links = new java.util.HashSet<>();
         try (TarArchiveInputStream tar = new TarArchiveInputStream(new ByteArrayInputStream(data))) {
             TarArchiveEntry e;
             while ((e = tar.getNextEntry()) != null) {
                 all.add(e);
+                bodies.add(tar.readAllBytes());
                 if (e.isSymbolicLink()) links.add(tarParts(e.getName()));
             }
         }
@@ -352,11 +376,13 @@ public final class Pack {
         for (TarArchiveEntry e : all) {
             if (e.isSymbolicLink() && leaves(tarParts(e.getName()), e.getLinkName(), links)) out.add(tarParts(e.getName()));
         }
-        Set<List<String>> files = new java.util.HashSet<>();
+        List<Rule> rules = uploadRules(root);
+        java.util.Map<List<String>, byte[]> files = new java.util.HashMap<>();
         Set<List<String>> gone = new java.util.HashSet<>();
-        java.util.Map<Integer, Skipped> skipped = new java.util.LinkedHashMap<>();
+        Plan plan = new Plan(new ArrayList<>(), new ArrayList<>());
         for (int i = 0; i < all.size(); i++) {
             TarArchiveEntry e = all.get(i);
+            byte[] body = bodies.get(i);
             String name = e.getName();
             List<String> key = tarParts(name);
             if (name.startsWith("/") || key.contains("..")) throw outside(name);
@@ -368,25 +394,60 @@ public final class Pack {
                     List<String> target = tarParts(e.getLinkName());
                     if (e.getLinkName().startsWith("/") || target.contains("..") || gone.contains(target)) {
                         drop = true;
-                    } else if (!files.contains(target)) {
-                        throw outside(name);
+                    } else {
+                        body = files.get(target);
+                        if (body == null) throw outside(name);
                     }
                 }
             }
             if (drop) {
                 gone.add(key);
-                skipped.put(i, new Skipped(name, "outside"));
+                plan.skipped().add(new Skipped(name, "outside"));
                 continue;
             }
-            if (e.isLink() || e.isFile() && !e.isSymbolicLink() && !e.isDirectory()) files.add(key);
+            if (e.isLink() || e.isFile() && !e.isSymbolicLink() && !e.isDirectory()) files.put(key, body);
             else files.remove(key);
-            if (gitRoot != null && gitSensitive(gitRoot.resolve(name).normalize(), e)) {
-                skipped.put(i, new Skipped(name, "git"));
-                continue;
+            Member m = new Member(e, body, segments(name));
+            if (m.parts().isEmpty()) continue;
+            Path target = root.resolve(String.join("/", m.parts()));
+            if (!allowGitConfig && gitSensitive(target, e)) {
+                if (!e.isDirectory() && !sameOnDisk(target, m)) plan.skipped().add(new Skipped(name, "git"));
+            } else if (!overwriteIgnored && localOnly(root, m, rules)) {
+                if (!sameOnDisk(target, m)) plan.skipped().add(new Skipped(name, "local"));
+            } else {
+                checkParents(root, e.isDirectory() ? target : target.getParent(), name);
+                plan.chosen().add(m);
             }
-            checkParents(root, root.resolve(e.isDirectory() ? name : parentOf(name)).normalize(), name);
         }
-        return skipped;
+        return plan;
+    }
+
+    /** Ignore case, so {@code .ENV} cannot replace {@code .env}. */
+    private static List<Rule> uploadRules(Path dest) throws IOException {
+        List<String> lines = new ArrayList<>(DEFAULT_IGNORE);
+        Path file = dest.resolve(".sbxignore");
+        if (Files.isRegularFile(file)) lines.addAll(Files.readAllLines(file));
+        List<Rule> rules = new ArrayList<>();
+        for (String line : lines) {
+            Rule r = compile(line.toLowerCase(java.util.Locale.ROOT));
+            if (r != null) rules.add(r);
+        }
+        return rules;
+    }
+
+    private static boolean localOnly(Path root, Member m, List<Rule> rules) {
+        List<String> parts = m.parts();
+        for (int i = 1; i <= parts.size(); i++) {
+            Path path = root.resolve(String.join("/", parts.subList(0, i)));
+            if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return false;
+            boolean isDir = i < parts.size() || m.entry().isDirectory();
+            if (isDir && Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) continue;
+            for (int n = 1; n <= i; n++) {
+                String rel = String.join("/", parts.subList(0, n)).toLowerCase(java.util.Locale.ROOT);
+                if (ignored(rules, rel, isDir || n < i)) return true;
+            }
+        }
+        return false;
     }
 
     /** Compare names as case-insensitive file systems and HFS+ do. */
@@ -394,6 +455,11 @@ public final class Pack {
         return s.replaceAll("[\\u200c-\\u200f\\u202a-\\u202e\\u206a-\\u206f\\ufeff]", "")
                 .toUpperCase(java.util.Locale.ROOT).toLowerCase(java.util.Locale.ROOT);
     }
+
+    // Git only reads this data; other .git files can make it run commands.
+    private static final Set<String> GIT_DATA_FILES = Set.of("head", "orig_head", "fetch_head", "merge_head",
+            "cherry_pick_head", "revert_head", "index", "packed-refs", "shallow", "description", "commit_editmsg", "merge_msg");
+    private static final Set<String> GIT_DATA_DIRS = Set.of("objects", "refs", "logs");
 
     private static boolean gitSensitive(Path path, TarArchiveEntry e) {
         List<String> p = new ArrayList<>();
@@ -403,23 +469,25 @@ public final class Pack {
         // A `.git` file or link redirects the repository.
         if (p.get(p.size() - 1).equals(".git")) return !e.isDirectory();
         List<String> after = p.subList(at + 1, p.size());
-        String last = after.get(after.size() - 1);
-        return e.isSymbolicLink() || after.contains("hooks") || Set.of("config", "config.worktree", "commondir", "gitdir").contains(last)
-                || (last.equals("attributes") && after.size() > 1 && after.get(after.size() - 2).equals("info"));
+        if (e.isSymbolicLink() || after.contains(".git")) return true;
+        while (after.size() > 1 && (after.get(0).equals("modules") || after.get(0).equals("worktrees"))) {
+            after = after.subList(2, after.size());
+        }
+        if (e.isDirectory()) {
+            return !after.isEmpty() && !GIT_DATA_DIRS.contains(after.get(0)) && !Set.of("info", "modules", "worktrees").contains(after.get(0));
+        }
+        if (after.size() == 1) return !GIT_DATA_FILES.contains(after.get(0));
+        return !(GIT_DATA_DIRS.contains(after.get(0))
+                || after.equals(List.of("info", "exclude")) || after.equals(List.of("info", "refs")));
     }
 
-    private static boolean sameOnDisk(Path target, TarArchiveEntry e, TarArchiveInputStream tar) throws IOException {
+    private static boolean sameOnDisk(Path target, Member m) throws IOException {
+        TarArchiveEntry e = m.entry();
         if (e.isDirectory()) return Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS);
         if (e.isSymbolicLink()) return Files.isSymbolicLink(target) && Files.readSymbolicLink(target).toString().equals(e.getLinkName());
-        return Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS) && java.util.Arrays.equals(Files.readAllBytes(target), tar.readAllBytes());
+        return Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS) && java.util.Arrays.equals(Files.readAllBytes(target), m.body());
     }
 
-    private static String parentOf(String name) {
-        int slash = name.lastIndexOf('/');
-        return slash < 0 ? "" : name.substring(0, slash);
-    }
-
-    /** Prevents writes through an existing symlink. */
     private static void checkParents(Path root, Path upTo, String name) throws IOException {
         if (upTo.equals(root)) return;
         Path at = root;

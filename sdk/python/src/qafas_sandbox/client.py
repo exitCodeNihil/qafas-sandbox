@@ -13,13 +13,15 @@ import json
 import logging
 import os
 import re
+import secrets
+import shutil
 import ssl
 import tarfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Union
 
 from .image import Image
 from .types import (
@@ -37,6 +39,10 @@ from .types import (
     SnapshotInfo,
     Trust,
 )
+
+
+CREATE_RETRY_SECS = 5.0
+CREATE_TIMEOUT_SECS = 600.0
 
 
 def _tls_context() -> Optional[ssl.SSLContext]:
@@ -312,13 +318,13 @@ class Sandbox:
                 self.write_file(remote_path, f.read())
 
     def download(self, remote_path: str, local_path: str, allow_outside: bool = False,
-                 allow_git_config: bool = False) -> "List[tuple[str, str]]":
+                 allow_git_config: bool = False, overwrite_ignored: bool = False) -> "List[tuple[str, str]]":
         """Downloads `remote_path` (file or directory) to `local_path`. Mirrors upload()'s
         boundary guard, on the remote side of the path this time. Returns what was skipped (see unpack_tar)."""
         _assert_inside_workspace(remote_path, self.workspace_path, allow_outside)
         st = self.stat(remote_path)
         if st.is_dir:
-            return unpack_tar(self.download_tar(remote_path), local_path, allow_git_config)
+            return unpack_tar(self.download_tar(remote_path), local_path, allow_git_config, overwrite_ignored)
         else:
             parent = os.path.dirname(local_path)
             if parent:
@@ -595,7 +601,18 @@ def acquire(url: Optional[str] = None, cwd: Optional[str] = None, pi_session: Op
     path = "/sandboxes" if is_qafas else "/api/sandboxes"
     tok = token or (os.environ.get("SBX_TOKEN", "") if is_qafas else control_plane_token(api_key))
 
-    resp = _json_request("POST", f"{base}{path}", {"Authorization": f"Bearer {tok}"}, req)
+    if not is_qafas:
+        req["request_id"] = secrets.token_urlsafe(16)
+    deadline = time.monotonic() + CREATE_TIMEOUT_SECS
+    while True:
+        try:
+            resp = _json_request("POST", f"{base}{path}", {"Authorization": f"Bearer {tok}"}, req)
+            break
+        except SandboxError as e:
+            # The same request id returns the same sandbox.
+            if is_qafas or e.status != 504 or time.monotonic() + CREATE_RETRY_SECS >= deadline:
+                raise
+            time.sleep(CREATE_RETRY_SECS)
     sb = Sandbox(
         endpoint=resp["endpoint"],
         token=resp["token"],
@@ -898,16 +915,59 @@ def _git_name(name: str) -> str:
     return re.sub("[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]", "", name).casefold()
 
 
+# Git only reads this data; other `.git` files can make it run commands.
+_GIT_DATA_FILES = ("head", "orig_head", "fetch_head", "merge_head", "cherry_pick_head", "revert_head", "index",
+                   "packed-refs", "shallow", "description", "commit_editmsg", "merge_msg")
+_GIT_DATA_DIRS = ("objects", "refs", "logs")
+
+
 def _git_sensitive(parts: Sequence[str], member: tarfile.TarInfo) -> bool:
-    """What git runs, or what points git at something to run."""
     p = [_git_name(x) for x in parts]
     if ".git" not in p:
         return False
     if p[-1] == ".git":  # a `.git` file or link redirects the repo
         return not member.isdir()
     after = p[p.index(".git") + 1:]
-    return (member.issym() or "hooks" in after or after[-1] in ("config", "config.worktree", "commondir", "gitdir")
-            or after[-2:] == ["info", "attributes"])
+    if member.issym() or ".git" in after:
+        return True
+    while len(after) > 1 and after[0] in ("modules", "worktrees"):
+        after = after[2:]
+    if member.isdir():
+        return bool(after) and after[0] not in _GIT_DATA_DIRS + ("info", "modules", "worktrees")
+    if len(after) == 1:
+        return after[0] not in _GIT_DATA_FILES
+    return not (after[0] in _GIT_DATA_DIRS or after in (["info", "exclude"], ["info", "refs"]))
+
+
+def _excluded_from_upload(dest: str) -> Callable[[str, bool], bool]:
+    """The upload rules of `dest`, without case, so `.ENV` cannot replace `.env`."""
+    lines = list(DEFAULT_IGNORE)
+    try:
+        with open(os.path.join(dest, ".sbxignore")) as f:
+            lines += list(f)
+    except OSError:
+        pass
+    rules = _compile_ignore([line.lower() for line in lines])
+
+    def excluded(rel: str, is_dir: bool) -> bool:
+        parts = rel.lower().split("/")
+        return any(_is_ignored(rules, "/".join(parts[:i]), is_dir or i < len(parts)) for i in range(1, len(parts) + 1))
+
+    return excluded
+
+
+def _local_only(member: tarfile.TarInfo, parts: Sequence[str], root: str, excluded: Callable[[str, bool], bool]) -> bool:
+    """The member would replace something local that the upload never carried."""
+    for i in range(1, len(parts) + 1):
+        path, last = os.path.join(root, *parts[:i]), i == len(parts)
+        if not os.path.lexists(path):
+            return False
+        is_dir = not last or member.isdir()
+        if is_dir and os.path.isdir(path) and not os.path.islink(path):
+            continue
+        if excluded("/".join(parts[:i]), is_dir):
+            return True
+    return False
 
 
 def _same_on_disk(member: tarfile.TarInfo, target: str, archive: tarfile.TarFile) -> bool:
@@ -958,6 +1018,29 @@ def _check_members(members: List[tarfile.TarInfo]) -> "tuple[List[tarfile.TarInf
     return kept, skipped
 
 
+def _replace(target: str, member: tarfile.TarInfo, archive: tarfile.TarFile, link_source: str) -> None:
+    """A new name first, then a rename: the old content stays until the new one is complete."""
+    temp = os.path.join(os.path.dirname(target), ".sbx-pull-" + secrets.token_hex(6))
+    try:
+        if member.issym():
+            os.symlink(member.linkname, temp)
+        elif member.islnk():
+            os.link(link_source, temp)
+        else:
+            source = archive.extractfile(member)
+            with open(temp, "xb") as out:
+                shutil.copyfileobj(source, out)
+            os.chmod(temp, (member.mode & 0o755) | 0o600)
+            os.utime(temp, (member.mtime, member.mtime))
+        if os.path.isdir(target) and not os.path.islink(target):
+            os.rmdir(target)
+        os.replace(temp, target)
+    finally:
+        # A rename onto another name of the same file does nothing.
+        if os.path.lexists(temp):
+            os.remove(temp)
+
+
 def _check_on_disk(member: tarfile.TarInfo, dest_abs: str) -> None:
     """Nothing is written through a symlink that is already there."""
     parts = [p for p in member.name.split("/") if p not in ("", ".")]
@@ -968,40 +1051,57 @@ def _check_on_disk(member: tarfile.TarInfo, dest_abs: str) -> None:
             raise ValueError(f"refusing to extract tar member outside destination: {member.name}")
 
 
-def unpack_tar(data: bytes, dest: str, allow_git_config: bool = False) -> "List[tuple[str, str]]":
+def unpack_tar(data: bytes, dest: str, allow_git_config: bool = False,
+               overwrite_ignored: bool = False) -> "List[tuple[str, str]]":
     """Extracts a tar (as produced by pack_workspace/download_tar) into `dest`, refusing
     the whole archive if any member is malformed, special, or would land outside it (a
-    compromised or misbehaving host is exactly who this guards against). A link that points
-    outside is not created, and git hooks and config are not written unless `allow_git_config`
-    (git would run them on this machine). Both are logged and returned as (path, reason) pairs,
-    reason "outside" or "git"."""
+    compromised or misbehaving host is exactly who this guards against).
+
+    Returns (path, reason) for what was not written: "outside" (a link that points outside),
+    "git" (under `.git` only history is written, unless `allow_git_config`, which trusts the
+    sandbox's `.git`), "local" (a local file that the upload leaves out, by the default rules and
+    `dest/.sbxignore`, is kept unless `overwrite_ignored`) and "link" (a hard link to a file
+    that was not written)."""
     _check_tar(data)
     os.makedirs(dest, exist_ok=True)
     dest_abs = os.path.abspath(dest)
-    # Keep these checks although Python 3.12+ has a member filter, because 3.10 is supported.
-    extract_kwargs = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
+    root = os.path.realpath(dest_abs)
+    excluded = _excluded_from_upload(root)
     with tarfile.open(fileobj=io.BytesIO(data), mode="r") as tar:
         members, outside = _check_members(tar.getmembers())
         skipped = [(name, "outside") for name in outside]
-        if not allow_git_config:
-            root, allowed = os.path.realpath(dest_abs), []
-            for member in members:
-                parts = [p for p in member.name.split("/") if p not in ("", ".")]
-                if not _git_sensitive(root.split(os.sep) + parts, member):
-                    allowed.append(member)
-                elif not _same_on_disk(member, os.path.join(root, *parts), tar):
+        chosen: "List[tuple[tarfile.TarInfo, List[str]]]" = []
+        for member in members:
+            parts = [p for p in member.name.split("/") if p not in ("", ".")]
+            if not parts:
+                continue
+            target = os.path.join(root, *parts)
+            if not allow_git_config and _git_sensitive(root.split(os.sep) + parts, member):
+                if not member.isdir() and not _same_on_disk(member, target, tar):
                     skipped.append((member.name, "git"))
-            members = allowed
-        for member in members:
+            elif not overwrite_ignored and _local_only(member, parts, root, excluded):
+                if not _same_on_disk(member, target, tar):
+                    skipped.append((member.name, "local"))
+            else:
+                chosen.append((member, parts))
+        for member, _ in chosen:
             _check_on_disk(member, dest_abs)
-        for member in members:
+        wrote: "set[tuple[str, ...]]" = set()
+        for member, parts in chosen:
             _check_on_disk(member, dest_abs)
-            target = os.path.normpath(os.path.join(dest_abs, member.name))
-            # Replace an existing link or file, so no write goes through it.
-            if not member.isdir() and os.path.lexists(target) and (os.path.islink(target) or not os.path.isdir(target)):
-                os.remove(target)
-            tar.extract(member, path=dest, **extract_kwargs)
-    for reason, what in (("outside", "link(s) that point outside the folder"), ("git", "git hook or config file(s)")):
+            target = os.path.join(root, *parts)
+            if member.isdir():
+                os.makedirs(target, exist_ok=True)
+                continue
+            link_to = tuple(p for p in member.linkname.split("/") if p not in ("", ".")) if member.islnk() else ()
+            if member.islnk() and link_to not in wrote:
+                skipped.append((member.name, "link"))
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            _replace(target, member, tar, os.path.join(root, *link_to))
+            wrote.add(tuple(parts))
+    for reason, what in (("outside", "link(s) that point outside the folder"), ("git", "git hook, config or state file(s)"),
+                         ("local", "local file(s) kept, not replaced by"), ("link", "hard link(s) to a file not copied")):
         paths = [path for path, why in skipped if why == reason]
         if paths:
             logging.getLogger(__name__).warning("%d %s were not copied: %s", len(paths), what, ", ".join(paths[:3]))

@@ -32,7 +32,7 @@ finally:
 - `runtime` is `"process" | "docker" | "firecracker"` (the wire's `native | vm | remote`, which `isolation` also takes). Omit it and the control plane picks, Firecracker first.
 - Pass a `cwd` as the second argument to start from a local directory: it is mounted at the same path, or tarred and uploaded when the create reply says `workspace_mode: "upload"` (`remote`, Kubernetes; an older worker without the field: `remote` only), unless `upload_workspace=False`.
 - `host_id` picks the host (cluster) to run on, through the control plane.
-- Downloading a directory does not write git hooks or config under `.git` (git would run them on your machine) or links that point outside; both are logged. `allow_git_config=True` allows the git files.
+- Downloading a directory checks the archive first. Under `.git` it writes only history (objects, refs, logs, HEAD, index); `allow_git_config=True` trusts the sandbox's `.git` and writes all of it. It keeps a local file that differs when the upload would leave that path out (the default ignore rules and the destination's `.sbxignore`); `overwrite_ignored=True` replaces it. Links that point outside are skipped. What is skipped is logged.
 - `acquire()` is the same path as a context manager.
 
 ## Connecting

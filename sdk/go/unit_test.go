@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -205,6 +206,7 @@ func TestAcquireRuntimeWinsAndSerialisesFields(t *testing.T) {
 		"auto_stop_secs": float64(0), "max_age_secs": float64(3600), "ttl_secs": float64(0), "tools": []any{"git"},
 		"egress_allow": []any{"*.example.com"}, "limits": map[string]any{"cpus": 1.5, "mem_mib": float64(100), "disk_mib": float64(200), "pids": float64(64)},
 	}
+	delete(body, "request_id")
 	if !reflect.DeepEqual(body, want) {
 		t.Fatalf("body = %v\nwant   %v", body, want)
 	}
@@ -340,6 +342,25 @@ func TestUploadFollowsWorkspaceModeAndSendsHostID(t *testing.T) {
 		if body["host_id"] != "east" || contains(f.calls(), "PUT /sandboxes/sbx_1/agent/fs/tar") != c.upload {
 			t.Errorf("%+v: body = %v, calls = %v", c, body, f.calls())
 		}
+	}
+}
+
+func TestCreateIsRepeatedOn504WithTheSameRequestID(t *testing.T) {
+	var ids []string
+	var f *fake
+	f = newFake(t, map[string]reply{
+		"GET /healthz": static(200, map[string]any{"ok": true}),
+		"POST /api/sandboxes": func(_ *http.Request, b []byte) (int, any) {
+			ids = append(ids, fmt.Sprint(decode(t, b)["request_id"]))
+			if len(ids) == 1 {
+				return 504, map[string]any{"error": "the sandbox is still starting"}
+			}
+			return 201, created(func() string { return f.URL }, "sbx_1", "vm")
+		},
+	})
+	sb, err := Acquire(bg, f.URL, "", "sess", nil)
+	if err != nil || sb.ID != "sbx_1" || len(ids) != 2 || ids[0] != ids[1] || len(ids[0]) < 22 {
+		t.Fatalf("err = %v, ids = %v", err, ids)
 	}
 }
 

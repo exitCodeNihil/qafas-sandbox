@@ -5,11 +5,19 @@ package qafas
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"time"
+)
+
+const (
+	createRetry   = 5 * time.Second
+	createTimeout = 10 * time.Minute
 )
 
 // Daytona/E2B-style tier name <-> this project's `isolation`. Purely a client-side
@@ -226,7 +234,28 @@ func Acquire(ctx context.Context, url, cwd, piSession string, opts *AcquireOptio
 		Info          *SandboxInfo      `json:"info"`
 		WorkspaceMode string            `json:"workspace_mode"`
 	}
-	if err := callJSON(ctx, "POST", url+path, map[string]string{"Authorization": "Bearer " + tok}, req, &resp); err != nil {
+	if !worker {
+		var random [16]byte
+		if _, err := rand.Read(random[:]); err != nil {
+			return nil, err
+		}
+		req["request_id"] = base64.RawURLEncoding.EncodeToString(random[:])
+	}
+	create := func() error {
+		return callJSON(ctx, "POST", url+path, map[string]string{"Authorization": "Bearer " + tok}, req, &resp)
+	}
+	deadline := time.Now().Add(createTimeout)
+	err = create()
+	// The same request id returns the same sandbox.
+	for he := (*Error)(nil); !worker && errors.As(err, &he) && he.Status == 504 && time.Now().Add(createRetry).Before(deadline); he = nil {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(createRetry):
+		}
+		err = create()
+	}
+	if err != nil {
 		return nil, err
 	}
 	if resp.ID == "" || resp.Endpoint == "" {

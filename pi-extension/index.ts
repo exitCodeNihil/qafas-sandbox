@@ -212,26 +212,32 @@ export default function (pi: ExtensionAPI): void {
 		await bs?.close().catch(() => {});
 		const side = browserSidecar;
 		browserSidecar = undefined;
-		if (side) {
-			await pull(side, ctx, true);
-			await side.client.destroy().catch(() => {});
-		}
+		if (side && (await pull(side, ctx, true))) await side.client.destroy().catch(() => {});
 		if (a) {
-			await pull(a, ctx);
-			await a.client.destroy().catch(() => {});
+			if (await pull(a, ctx)) await a.client.destroy().catch(() => {});
 			ctx.ui.setStatus("sandbox", undefined);
 		}
 	});
 
 	// An uploaded workspace is a copy: bring the result back before the sandbox goes away.
 	// `/sandbox pull` does the same by hand; SBX_NO_AUTOPULL=1 opts out.
-	async function pull(result: AcquireResult, ctx: ExtensionContext, newOnly = false): Promise<void> {
-		if (result.workspaceMode !== "upload" || process.env.SBX_NO_AUTOPULL === "1") return;
+	// If the pull fails, the caller must keep the sandbox, which has the only copy.
+	async function pull(result: AcquireResult, ctx: ExtensionContext, newOnly = false): Promise<boolean> {
+		if (result.workspaceMode !== "upload" || process.env.SBX_NO_AUTOPULL === "1") return true;
 		try {
 			const tar = await result.client.downloadTar(CWD);
 			reportSkipped(await unpackTar(tar, CWD, { keepExisting: newOnly }));
+			return true;
 		} catch (err) {
-			ctx.ui.notify(`workspace pull failed: ${err instanceof Error ? err.message : String(err)}`, "error");
+			const base = (pi.getFlag("sandbox-url") as string | undefined) || process.env.SBX_URL || DEFAULT_SANDBOX_URL;
+			const message = `workspace pull failed: ${err instanceof Error ? err.message : String(err)}. Sandbox ${result.id} is kept; get the files with: sbx pull ${result.id} --url ${base}`;
+			process.stderr.write(`sandbox: ${message}\n`);
+			try {
+				ctx.ui.notify(message, "error");
+			} catch {
+				// The UI can be gone at shutdown.
+			}
+			return false;
 		}
 	}
 

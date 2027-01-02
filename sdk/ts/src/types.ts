@@ -148,6 +148,7 @@ export interface CreateSandboxReq {
   size?: SizeName | string | null; // named size; default "medium"
   limits?: SandboxLimits | null; // custom ceilings; with `size` → 400
   host_id?: string; // control plane only
+  request_id?: string; // control plane only; a repeat returns the same sandbox
 }
 
 export interface CreateSandboxResp {

@@ -10,7 +10,9 @@
 // for directories only, a `/` anywhere to anchor to the workspace root.
 
 import { spawn } from "node:child_process";
-import { lstat, mkdir, readdir, readFile, readlink, realpath, rm, rmdir, symlink, utimes, writeFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { lstat, mkdir, readdir, readFile, readlink, realpath, rename, rm, rmdir, symlink, utimes, writeFile } from "node:fs/promises";
 import { dirname, join, sep } from "node:path";
 import type { Readable } from "node:stream";
 
@@ -78,15 +80,23 @@ export function isIgnored(rules: Rule[], relPath: string, isDir: boolean): boole
 	return ignored;
 }
 
-/** False when the upload rules leave out the path or a parent directory. */
-export async function workspaceFilter(cwd: string): Promise<(path: string, isDir: boolean) => boolean> {
+async function uploadRules(cwd: string, fold: (s: string) => string): Promise<(path: string, isDir: boolean) => boolean> {
 	const sbxignore = await readFile(join(cwd, ".sbxignore"), "utf8").catch(() => "");
-	const rules = compileIgnore([...DEFAULT_IGNORE, ...sbxignore.split("\n")]);
+	const rules = compileIgnore([...DEFAULT_IGNORE, ...sbxignore.split("\n")].map(fold));
 	return (path, isDir) => {
-		const parts = path.split("/");
-		return !parts.some((_, i) => isIgnored(rules, parts.slice(0, i + 1).join("/"), isDir || i < parts.length - 1));
+		const parts = fold(path).split("/");
+		return parts.some((_, i) => isIgnored(rules, parts.slice(0, i + 1).join("/"), isDir || i < parts.length - 1));
 	};
 }
+
+/** False when the upload rules leave out the path or a parent directory. */
+export async function workspaceFilter(cwd: string): Promise<(path: string, isDir: boolean) => boolean> {
+	const excluded = await uploadRules(cwd, (s) => s);
+	return (path, isDir) => !excluded(path, isDir);
+}
+
+// Ignore case, so `.ENV` cannot replace `.env`.
+const excludedFromUpload = (cwd: string) => uploadRules(cwd, (s) => s.toLowerCase());
 
 /** Every path under `root` that survives the rules, relative to `root`, sorted by discovery. */
 export async function listWorkspace(root: string, rules: Rule[]): Promise<string[]> {
@@ -165,13 +175,19 @@ const TAR_TYPES: Record<string, string> = {
 	S: "GNU sparse file",
 };
 
+export type TarSource = Pick<Buffer, "length" | "subarray">;
+
 export interface TarMember {
 	path: string;
 	type: "file" | "dir" | "symlink";
 	link: string;
 	mode: number;
 	mtime: number;
+	size: number;
+	/** Hard links only: the member that this copies. */
+	hardlink?: string;
 	data: Buffer;
+	chunks: () => Iterable<Buffer>;
 }
 
 const refuse = (why: string): Error => new Error(`refusing to extract tar: ${why}`);
@@ -208,11 +224,16 @@ function paxRecords(data: Buffer): [string, string][] {
 
 export interface Skipped {
 	path: string;
-	reason: "outside" | "git";
+	/** `local`: your copy stays. `link`: a hard link to a file that was not copied. */
+	reason: "outside" | "git" | "local" | "link";
 }
 
 /** Compare names as case-insensitive file systems and HFS+ do. */
 const gitName = (s: string): string => s.replace(/[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g, "").toUpperCase().toLowerCase();
+
+// Git only reads this data; other `.git` files can make it run commands.
+const GIT_DATA_FILES = ["head", "orig_head", "fetch_head", "merge_head", "cherry_pick_head", "revert_head", "index", "packed-refs", "shallow", "description", "commit_editmsg", "merge_msg"];
+const GIT_DATA_DIRS = ["objects", "refs", "logs"];
 
 function gitSensitive(parts: string[], type: TarMember["type"]): boolean {
 	const p = parts.map(gitName);
@@ -220,9 +241,13 @@ function gitSensitive(parts: string[], type: TarMember["type"]): boolean {
 	if (at < 0) return false;
 	// A `.git` file or link redirects the repository.
 	if (p[p.length - 1] === ".git") return type !== "dir";
-	const after = p.slice(at + 1);
-	const last = after[after.length - 1] ?? "";
-	return type === "symlink" || after.includes("hooks") || ["config", "config.worktree", "commondir", "gitdir"].includes(last) || (last === "attributes" && after[after.length - 2] === "info");
+	let after = p.slice(at + 1);
+	if (type === "symlink" || after.includes(".git")) return true;
+	while (after.length > 1 && (after[0] === "modules" || after[0] === "worktrees")) after = after.slice(2);
+	const [top, next] = after;
+	if (type === "dir") return !(top === undefined || [...GIT_DATA_DIRS, "info", "modules", "worktrees"].includes(top));
+	if (after.length === 1) return !GIT_DATA_FILES.includes(top);
+	return !(GIT_DATA_DIRS.includes(top) || (after.length === 2 && top === "info" && (next === "exclude" || next === "refs")));
 }
 
 const segments = (path: string): string[] => path.split("/").filter((p) => p && p !== ".");
@@ -264,14 +289,14 @@ function checkLinks(members: TarMember[], skipped: Skipped[]): TarMember[] {
 }
 
 /** Throws on any member it cannot account for, so no member can skip the checks. */
-export function validateTar(tar: Buffer): TarMember[] {
+export function validateTar(tar: TarSource): TarMember[] {
 	return parseTar(tar).members;
 }
 
-function parseTar(tar: Buffer): { members: TarMember[]; skipped: Skipped[] } {
+function parseTar(tar: TarSource): { members: TarMember[]; skipped: Skipped[] } {
 	const members: TarMember[] = [];
 	const skipped: Skipped[] = [];
-	const files = new Map<string, TarMember>();
+	const files = new Map<string, { start: number; size: number; mode: number }>();
 	/** Applies to the next member only. */
 	let next: { path?: string; linkpath?: string; size?: number } = {};
 	const override = <K extends keyof typeof next>(k: K, v: (typeof next)[K]) => {
@@ -297,14 +322,14 @@ function parseTar(tar: Buffer): { members: TarMember[]; skipped: Skipped[] } {
 		const start = pos + TAR_BLOCK;
 		pos = start + Math.ceil(size / TAR_BLOCK) * TAR_BLOCK;
 		if (pos > tar.length) throw refuse("truncated member");
-		let data = tar.subarray(start, start + size);
+		let at = { start, size };
 
 		if (type === "L" || type === "K") {
-			override(type === "L" ? "path" : "linkpath", tarField(data, 0, data.length));
+			override(type === "L" ? "path" : "linkpath", tarField(tar.subarray(start, start + size), 0, size));
 			continue;
 		}
 		if (type === "x" || type === "g") {
-			for (const [k, v] of paxRecords(data)) {
+			for (const [k, v] of paxRecords(tar.subarray(start, start + size))) {
 				if (k.startsWith("GNU.sparse")) throw refuse("member is a GNU sparse file");
 				if (type === "g") continue;
 				if (k === "path" || k === "linkpath") override(k, v);
@@ -333,30 +358,57 @@ function parseTar(tar: Buffer): { members: TarMember[]; skipped: Skipped[] } {
 			throw refuse("member without a name");
 		}
 		let mode = tarOctal(header, 100, 8, "mode");
+		let hardlink: string | undefined;
 		if (type === "1") {
-			// Write a copy, so a change to one file does not change the other.
 			if (link.startsWith("/") || link.split("/").includes("..") || skipped.some((k) => k.path === segments(link).join("/"))) {
 				skipped.push({ path, reason: "outside" });
 				continue;
 			}
-			const target = files.get(segments(link).join("/"));
+			hardlink = segments(link).join("/");
+			const target = files.get(hardlink);
 			if (!target) throw refuse(`hard link to something not extracted before it: ${path} -> ${link}`);
-			({ data, mode } = target);
+			at = target;
+			mode = target.mode;
 		}
-		const member: TarMember = { path, type: dir ? "dir" : type === "2" ? "symlink" : "file", link: type === "2" ? link : "", mode, mtime: tarOctal(header, 136, 12, "mtime"), data };
+		const { start: from, size: length } = at;
+		const member: TarMember = {
+			path,
+			type: dir ? "dir" : type === "2" ? "symlink" : "file",
+			link: type === "2" ? link : "",
+			mode,
+			mtime: tarOctal(header, 136, 12, "mtime"),
+			size: length,
+			hardlink,
+			get data() {
+				return tar.subarray(from, from + length);
+			},
+			*chunks() {
+				for (let i = 0; i < length; i += 1 << 20) yield tar.subarray(from + i, from + Math.min(length, i + (1 << 20)));
+			},
+		};
 		if (member.link.includes("\0")) throw refuse(`link name with a NUL: ${path}`);
-		if (member.type === "file") files.set(path, member);
+		if (member.type === "file") files.set(path, { start: from, size: length, mode });
 		else files.delete(path);
 		members.push(member);
 	}
 }
 
 /** Use no system `tar`, so no second parser reads members that the checks did not see. */
-export async function unpackTar(tar: Buffer, destDir: string, opts: { keepExisting?: boolean; filter?: (path: string, isDir: boolean) => boolean; allowGitConfig?: boolean } = {}): Promise<{ skipped: Skipped[]; written: number }> {
+export async function unpackTar(
+	tar: TarSource,
+	destDir: string,
+	opts: {
+		keepExisting?: boolean;
+		filter?: (path: string, isDir: boolean) => boolean;
+		allowGitConfig?: boolean;
+		/** Replace local files that the upload leaves out. */
+		overwriteIgnored?: boolean;
+		/** Its `.sbxignore` says what the upload leaves out; default `destDir`. */
+		ignoreFrom?: string;
+	} = {},
+): Promise<{ skipped: Skipped[]; written: number }> {
 	const parsed = parseTar(tar);
 	const { skipped } = parsed;
-	let members = opts.filter ? parsed.members.filter((m) => opts.filter?.(m.path, m.type === "dir")) : parsed.members;
-	let written = 0;
 	const root = await realpath(destDir);
 	const at = (path: string) => lstat(path).catch(() => undefined);
 	const same = async (m: TarMember): Promise<boolean> => {
@@ -365,15 +417,30 @@ export async function unpackTar(tar: Buffer, destDir: string, opts: { keepExisti
 		if (!st) return false;
 		if (m.type === "dir") return st.isDirectory();
 		if (m.type === "symlink") return st.isSymbolicLink() && (await readlink(target)) === m.link;
-		return st.isFile() && st.size === m.data.length && m.data.equals(await readFile(target));
+		return st.isFile() && st.size === m.size && m.data.equals(await readFile(target));
 	};
-	if (!opts.allowGitConfig) {
-		const allowed: TarMember[] = [];
-		for (const m of members) {
-			if (!gitSensitive(join(root, m.path).split(sep), m.type)) allowed.push(m);
-			else if (!(await same(m))) skipped.push({ path: m.path, reason: "git" });
+	const excluded = opts.overwriteIgnored ? undefined : await excludedFromUpload(opts.ignoreFrom ?? root);
+	/** The local path to keep, if the member replaces a file that was not uploaded. */
+	const localOnly = async (m: TarMember): Promise<boolean> => {
+		const parts = m.path.split("/");
+		for (let i = 1; i <= parts.length; i++) {
+			const sub = parts.slice(0, i).join("/");
+			const last = i === parts.length;
+			const st = await at(join(root, sub));
+			if (!st) return false;
+			if (st.isDirectory() && (!last || m.type === "dir")) continue;
+			if (excluded?.(sub, !last || m.type === "dir")) return true;
 		}
-		members = allowed;
+		return false;
+	};
+	const members: TarMember[] = [];
+	for (const m of parsed.members) {
+		if (opts.filter && !opts.filter(m.path, m.type === "dir")) continue;
+		if (!opts.allowGitConfig && gitSensitive(join(root, m.path).split(sep), m.type)) {
+			if (m.type !== "dir" && !(await same(m))) skipped.push({ path: m.path, reason: "git" });
+		} else if (!opts.keepExisting && (await localOnly(m))) {
+			if (!(await same(m))) skipped.push({ path: m.path, reason: "local" });
+		} else members.push(m);
 	}
 	const reachable = async (m: TarMember): Promise<boolean> => {
 		const parts = m.path.split("/");
@@ -396,6 +463,7 @@ export async function unpackTar(tar: Buffer, destDir: string, opts: { keepExisti
 			}
 		}
 	}
+	const wrote = new Set<string>();
 	for (const m of members) {
 		if (!(await reachable(m))) {
 			if (opts.keepExisting) continue;
@@ -404,23 +472,57 @@ export async function unpackTar(tar: Buffer, destDir: string, opts: { keepExisti
 		const target = join(root, m.path);
 		const st = await at(target);
 		if (st && opts.keepExisting) continue;
+		// Rename a new file, so the old content stays until the new one is complete.
+		const temp = join(dirname(target), `.sbx-pull-${randomBytes(6).toString("hex")}`);
 		if (m.type === "dir") {
-			if (st && !st.isDirectory()) await rm(target);
-			await mkdir(target, { recursive: true });
+			if (st && !st.isDirectory()) {
+				await rename(target, temp);
+				await mkdir(target).catch(async (err) => {
+					await rename(temp, target);
+					throw err;
+				});
+				await rm(temp);
+			} else await mkdir(target, { recursive: true });
+			continue;
+		}
+		if (m.hardlink !== undefined && !wrote.has(m.hardlink)) {
+			skipped.push({ path: m.path, reason: "link" });
 			continue;
 		}
 		await mkdir(dirname(target), { recursive: true });
-		// Remove first, so no write goes through an existing link.
-		if (st) await (st.isDirectory() ? rmdir(target) : rm(target));
-		written++;
-		if (m.type === "symlink") {
-			await symlink(m.link, target);
-			continue;
+		try {
+			if (m.type === "symlink") await symlink(m.link, temp);
+			else {
+				await writeFile(temp, m.chunks(), { flag: "wx", mode: m.mode & 0o777 });
+				await utimes(temp, m.mtime, m.mtime);
+			}
+			if (st?.isDirectory()) await rmdir(target);
+			await rename(temp, target);
+		} catch (err) {
+			await rm(temp, { force: true });
+			throw err;
 		}
-		await writeFile(target, m.data, { flag: "wx", mode: m.mode & 0o777 });
-		await utimes(target, m.mtime, m.mtime);
+		wrote.add(m.path);
 	}
-	return { skipped, written };
+	return { skipped, written: wrote.size };
+}
+
+/** For a large archive, so memory never holds all of it. */
+export async function unpackTarFile(file: string, destDir: string, opts?: Parameters<typeof unpackTar>[2]): Promise<{ skipped: Skipped[]; written: number }> {
+	const fd = openSync(file, "r");
+	try {
+		const source: TarSource = {
+			length: fstatSync(fd).size,
+			subarray: (start = 0, end = 0) => {
+				const out = Buffer.alloc(Math.max(0, end - start));
+				for (let done = 0; done < out.length; ) done += readSync(fd, out, done, out.length - done, start + done);
+				return out;
+			},
+		};
+		return await unpackTar(source, destDir, opts);
+	} finally {
+		closeSync(fd);
+	}
 }
 
 export function skippedNotice(skipped: Skipped[]): string | undefined {
@@ -428,7 +530,12 @@ export function skippedNotice(skipped: Skipped[]): string | undefined {
 		const paths = skipped.filter((k) => k.reason === reason).map((k) => k.path);
 		return paths.length ? `${paths.length} ${what}: ${paths.slice(0, 3).join(", ")}${paths.length > 3 ? ", ..." : ""}` : undefined;
 	};
-	const lines = [line("outside", "link(s) that point outside the folder were not copied"), line("git", "git hook or config file(s) were not copied (git would run them here)")];
+	const lines = [
+		line("outside", "link(s) that point outside the folder were not copied"),
+		line("git", "git hook, config or state file(s) were not copied (git could run them here)"),
+		line("local", "file(s) kept your local copy (the upload leaves them out)"),
+		line("link", "hard link(s) to a file that was not copied were skipped"),
+	];
 	return lines.filter(Boolean).join("; ") || undefined;
 }
 

@@ -82,3 +82,33 @@ test("hostId against a worker is refused before anything is created; sbx refuses
 		server.close();
 	}
 });
+
+test("a create that answers 504 is repeated with the same request_id", async () => {
+	const ids = [];
+	const server = http.createServer((req, res) => {
+		const chunks = [];
+		req.on("data", (c) => chunks.push(c));
+		req.on("end", () => {
+			const send = (status, obj) => {
+				res.writeHead(status, { "content-type": "application/json" });
+				res.end(JSON.stringify(obj));
+			};
+			if (req.url === "/healthz") return send(200, { ok: true });
+			ids.push(JSON.parse(Buffer.concat(chunks).toString()).request_id);
+			if (ids.length === 1) return send(504, { error: "the sandbox is still starting" });
+			const endpoint = `http://127.0.0.1:${server.address().port}/sandboxes/sbx_1/agent`;
+			send(201, { id: "sbx_1", endpoint, token: "t", backend: "kubernetes", workspace_path: "/w" });
+		});
+	});
+	await new Promise((r) => server.listen(0, "127.0.0.1", r));
+	try {
+		const res = await acquire(`http://127.0.0.1:${server.address().port}`, undefined, "s");
+		assert.equal(res.id, "sbx_1");
+		assert.equal(ids.length, 2);
+		assert.equal(ids[0], ids[1]);
+		assert.match(ids[0], /^[A-Za-z0-9_-]{22,64}$/);
+	} finally {
+		server.closeAllConnections();
+		server.close();
+	}
+});

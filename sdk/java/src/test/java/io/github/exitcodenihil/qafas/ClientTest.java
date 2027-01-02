@@ -252,6 +252,24 @@ class ClientTest {
     }
 
     @Test
+    void createIsRepeatedOn504WithTheSameRequestId() throws IOException {
+        try (FakeServer srv = new FakeServer()) {
+            java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+            srv.on("GET /healthz", 200, "{}").on("POST /api/sandboxes", req -> calls.getAndIncrement() == 0
+                    ? new FakeServer.Reply(504, "{\"error\":\"the sandbox is still starting\"}")
+                    : new FakeServer.Reply(201, CREATE_CP.formatted(srv.url)));
+            Qafas.acquire(srv.url, null, "sess");
+            java.util.List<String> ids = new java.util.ArrayList<>();
+            for (FakeServer.Req r : srv.requests) {
+                if (r.method().equals("POST")) ids.add(r.json().get("request_id").getAsString());
+            }
+            assertEquals(2, ids.size());
+            assertEquals(ids.get(0), ids.get(1));
+            assertTrue(ids.get(0).length() >= 22);
+        }
+    }
+
+    @Test
     void hostIdAgainstAWorkerIsRefused() throws IOException {
         try (FakeServer srv = new FakeServer()) {
             srv.on("GET /healthz", 200, "{\"backend\":\"podman\"}");

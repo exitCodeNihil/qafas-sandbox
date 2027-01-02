@@ -6,7 +6,8 @@ use std::path::Path;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
-use base64::{engine::general_purpose::STANDARD, Engine};
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine;
 use futures_util::{stream, SinkExt, Stream as FuturesStream, StreamExt};
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde::de::DeserializeOwned;
@@ -91,6 +92,16 @@ fn qafas_root(endpoint: &str) -> &str {
 }
 
 // ------------------------------------------------------------------ runtime naming
+
+const CREATE_RETRY: Duration = Duration::from_secs(5);
+const CREATE_TIMEOUT: Duration = Duration::from_secs(600);
+
+fn request_id() -> Result<String> {
+    let mut random = [0u8; 16];
+    let filled = rustls::crypto::ring::default_provider().secure_random.fill(&mut random);
+    filled.map_err(|e| Error::Transport(format!("no random bytes: {e:?}")))?;
+    Ok(URL_SAFE_NO_PAD.encode(random))
+}
 
 const RUNTIME_VALUES: &str = "auto|process|docker|firecracker";
 
@@ -373,6 +384,8 @@ pub struct Sandbox {
     pub workspace_mode: Option<String>,
     /// Lets `download` write git hooks and config, which git runs on this machine.
     pub allow_git_config: bool,
+    /// Lets `download` replace local files that the upload leaves out.
+    pub overwrite_ignored: bool,
     pub tools: BTreeMap<String, String>,
     pub missing_tools: Vec<String>,
     /// v5: a named size, or `custom`.
@@ -403,6 +416,7 @@ impl Sandbox {
             isolation: None,
             workspace_mode: None,
             allow_git_config: false,
+            overwrite_ignored: false,
             tools: BTreeMap::new(),
             missing_tools: vec![],
             size: None,
@@ -600,8 +614,8 @@ impl Sandbox {
         let local = local.as_ref().to_path_buf();
         if self.stat(remote).await?.is_dir {
             let tar = self.download_tar(remote).await?;
-            let allow = self.allow_git_config;
-            tokio::task::spawn_blocking(move || unpack_tar_with(&tar, local, allow))
+            let (allow, overwrite) = (self.allow_git_config, self.overwrite_ignored);
+            tokio::task::spawn_blocking(move || unpack_tar_with(&tar, local, allow, overwrite))
                 .await
                 .map_err(|e| Error::Transport(e.to_string()))?
         } else {
@@ -909,8 +923,20 @@ pub async fn acquire(
     } else {
         ("/api/sandboxes", opts.token.clone().unwrap_or_else(|| control_plane_token(opts.api_key.as_deref())))
     };
-    let resp: proto::CreateSandboxResp =
-        typed("POST", &format!("{base}{path}"), &auth(&tok), Some(&Value::Object(req))).await?;
+    if !worker {
+        req.insert("request_id".into(), request_id()?.into());
+    }
+    let (url, headers, body) = (format!("{base}{path}"), auth(&tok), Value::Object(req));
+    let deadline = Instant::now() + CREATE_TIMEOUT;
+    let resp: proto::CreateSandboxResp = loop {
+        match typed("POST", &url, &headers, Some(&body)).await {
+            // The same request id returns the same sandbox.
+            Err(Error::Http { status: 504, .. }) if !worker && Instant::now() + CREATE_RETRY < deadline => {
+                tokio::time::sleep(CREATE_RETRY).await;
+            }
+            r => break r?,
+        }
+    };
 
     let mode = match resp.workspace_mode.as_str() {
         "" if resp.isolation == "remote" => "upload",
@@ -929,6 +955,7 @@ pub async fn acquire(
         isolation: non_empty(resp.isolation),
         workspace_mode: Some(mode),
         allow_git_config: false,
+        overwrite_ignored: false,
         tools: resp.tools,
         missing_tools: resp.missing_tools,
         size: non_empty(resp.size),

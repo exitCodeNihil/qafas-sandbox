@@ -42,6 +42,9 @@ public final class Qafas {
         DEFAULT_SIZES = java.util.Collections.unmodifiableMap(m);
     }
 
+    private static final java.time.Duration CREATE_RETRY = java.time.Duration.ofSeconds(5);
+    private static final java.time.Duration CREATE_TIMEOUT = java.time.Duration.ofMinutes(10);
+
     public static final List<String> RUNTIME_VALUES = List.of("auto", "process", "docker", "firecracker");
     private static final Map<String, String> RUNTIME_TO_ISOLATION =
             Map.of("process", "native", "docker", "vm", "firecracker", "remote");
@@ -131,8 +134,29 @@ public final class Qafas {
 
         String tok = o.token != null && !o.token.isEmpty() ? o.token
                 : worker ? envOr("SBX_TOKEN", "") : controlPlaneToken(o.apiKey);
-        JsonObject r = Http.json("POST", base + (worker ? "/sandboxes" : "/api/sandboxes"),
-                Map.of("Authorization", "Bearer " + tok), req).getAsJsonObject();
+        if (!worker) {
+            byte[] random = new byte[16];
+            new java.security.SecureRandom().nextBytes(random);
+            req.put("request_id", java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(random));
+        }
+        String createUrl = base + (worker ? "/sandboxes" : "/api/sandboxes");
+        JsonObject r;
+        long deadline = System.nanoTime() + CREATE_TIMEOUT.toNanos();
+        while (true) {
+            try {
+                r = Http.json("POST", createUrl, Map.of("Authorization", "Bearer " + tok), req).getAsJsonObject();
+                break;
+            } catch (SandboxException e) {
+                // The same request id returns the same sandbox.
+                if (worker || e.status() != 504 || System.nanoTime() + CREATE_RETRY.toNanos() >= deadline) throw e;
+                try {
+                    Thread.sleep(CREATE_RETRY.toMillis());
+                } catch (InterruptedException stop) {
+                    Thread.currentThread().interrupt();
+                    throw e;
+                }
+            }
+        }
 
         Sandbox sb = new Sandbox(
                 required(r, "endpoint"), required(r, "token"), pi, required(r, "id"), required(r, "backend"),

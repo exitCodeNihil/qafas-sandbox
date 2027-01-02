@@ -98,6 +98,10 @@ test("sbx pull brings back what the upload would carry, over the local files", a
 		const other = join(local, "..", `${local.split("/").at(-1)}-to`);
 		assert.equal((await run(local, url, "pull", "sbx_1", "--to", other)).code, 0);
 		assert.deepEqual((await readdir(other)).sort(), [".env", "build", "kept.txt", "out.txt"]);
+		const small = await run(local, url, "pull", "sbx_1", "--max-size", "1", "--to", `${other}-small`);
+		assert.equal(small.code, 1);
+		assert.match(small.stderr, /larger than --max-size/);
+		await assert.rejects(() => readdir(`${other}-small`));
 		state.backend = "podman";
 		assert.match((await run(local, url, "pull", "sbx_1")).stdout, /is mounted in the sandbox: nothing to pull/);
 	} finally {

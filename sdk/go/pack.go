@@ -3,6 +3,8 @@ package qafas
 import (
 	"archive/tar"
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -360,29 +362,26 @@ func leaves(key []string, target string, links map[string]bool) bool {
 
 // UnpackOptions are the optional choices of UnpackTar and Download.
 type UnpackOptions struct {
-	// AllowGitConfig writes git hooks and config, which git runs on this machine.
+	// AllowGitConfig writes all of .git, so git can run sandbox commands on this machine.
 	AllowGitConfig bool
+	// OverwriteIgnored replaces local files that the upload leaves out.
+	OverwriteIgnored bool
 }
 
 var hfsIgnorable = regexp.MustCompile("[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]")
 
 type skippedMember struct{ path, reason string }
 
-func memberBody(data []byte, i int) io.Reader {
-	tr := tar.NewReader(bytes.NewReader(data))
-	for range i + 1 {
-		if _, err := tr.Next(); err != nil {
-			return bytes.NewReader(nil)
-		}
-	}
-	return tr
-}
-
 // gitName compares names as case-insensitive file systems and HFS+ do.
 func gitName(s string) string {
 	s = strings.ReplaceAll(hfsIgnorable.ReplaceAllString(s, ""), "\ufb01", "fi")
 	return strings.ToLower(strings.ToUpper(s))
 }
+
+// Git only reads this data; other .git files can make it run commands.
+var gitDataFiles = []string{"head", "orig_head", "fetch_head", "merge_head", "cherry_pick_head", "revert_head", "index",
+	"packed-refs", "shallow", "description", "commit_editmsg", "merge_msg"}
+var gitDataDirs = []string{"objects", "refs", "logs"}
 
 func gitSensitive(parts []string, kind byte) bool {
 	p := make([]string, len(parts))
@@ -397,45 +396,90 @@ func gitSensitive(parts []string, kind byte) bool {
 		return kind != tar.TypeDir
 	}
 	after := p[at+1:]
-	switch after[len(after)-1] {
-	case "config", "config.worktree", "commondir", "gitdir":
+	if kind == tar.TypeSymlink || slices.Contains(after, ".git") {
 		return true
-	case "attributes":
-		if len(after) > 1 && after[len(after)-2] == "info" {
-			return true
-		}
 	}
-	return kind == tar.TypeSymlink || slices.Contains(after, "hooks")
+	for len(after) > 1 && (after[0] == "modules" || after[0] == "worktrees") {
+		after = after[2:]
+	}
+	if kind == tar.TypeDir {
+		return len(after) > 0 && !slices.Contains(gitDataDirs, after[0]) && !slices.Contains([]string{"info", "modules", "worktrees"}, after[0])
+	}
+	if len(after) == 1 {
+		return !slices.Contains(gitDataFiles, after[0])
+	}
+	return !slices.Contains(gitDataDirs, after[0]) && !(len(after) == 2 && after[0] == "info" && (after[1] == "exclude" || after[1] == "refs"))
 }
 
-func sameOnDisk(target string, h *tar.Header, body io.Reader) bool {
+// Ignore case, so `.ENV` cannot replace `.env`.
+func excludedFromUpload(dest string) func(parts []string, isDir bool) bool {
+	lines := slices.Clone(DefaultIgnore)
+	if b, err := os.ReadFile(filepath.Join(dest, ".sbxignore")); err == nil {
+		lines = append(lines, strings.Split(string(b), "\n")...)
+	}
+	for i := range lines {
+		lines[i] = strings.ToLower(lines[i])
+	}
+	rules := compileIgnore(lines)
+	return func(parts []string, isDir bool) bool {
+		for i := 1; i <= len(parts); i++ {
+			if isIgnored(rules, strings.ToLower(strings.Join(parts[:i], "/")), isDir || i < len(parts)) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+type member struct {
+	h     *tar.Header
+	body  []byte
+	parts []string // no "." or empty segments
+}
+
+func segments(name string) []string {
+	return slices.DeleteFunc(strings.Split(name, "/"), func(p string) bool { return p == "" || p == "." })
+}
+
+func sameOnDisk(target string, m member) bool {
 	st, err := os.Lstat(target)
 	if err != nil {
 		return false
 	}
-	switch h.Typeflag {
+	switch m.h.Typeflag {
 	case tar.TypeDir:
 		return st.IsDir()
 	case tar.TypeSymlink:
 		link, err := os.Readlink(target)
-		return err == nil && link == h.Linkname
-	case tar.TypeReg:
-		if !st.Mode().IsRegular() || st.Size() != h.Size {
+		return err == nil && link == m.h.Linkname
+	}
+	if !st.Mode().IsRegular() || st.Size() != int64(len(m.body)) {
+		return false
+	}
+	have, err := os.ReadFile(target)
+	return err == nil && bytes.Equal(have, m.body)
+}
+
+func localOnly(root string, m member, excluded func([]string, bool) bool) bool {
+	for i := 1; i <= len(m.parts); i++ {
+		last := i == len(m.parts)
+		st, err := os.Lstat(filepath.Join(root, filepath.Join(m.parts[:i]...)))
+		if err != nil {
 			return false
 		}
-		have, err := os.ReadFile(target)
-		want, err2 := io.ReadAll(body)
-		return err == nil && err2 == nil && bytes.Equal(have, want)
+		isDir := !last || m.h.Typeflag == tar.TypeDir
+		if isDir && st.IsDir() {
+			continue
+		}
+		if excluded(m.parts[:i], isDir) {
+			return true
+		}
 	}
 	return false
 }
 
-func checkMembers(data []byte, destAbs string, allowGitConfig bool) (map[int]bool, []skippedMember, error) {
-	root, err := filepath.EvalSymlinks(destAbs)
-	if err != nil {
-		return nil, nil, err
-	}
-	var all []*tar.Header
+func plan(data []byte, root string, o UnpackOptions) ([]member, []skippedMember, error) {
+	var all []member
 	links := map[string]bool{}
 	tr := tar.NewReader(bytes.NewReader(data))
 	for {
@@ -446,14 +490,18 @@ func checkMembers(data []byte, destAbs string, allowGitConfig bool) (map[int]boo
 		if err != nil {
 			return nil, nil, err
 		}
-		all = append(all, h)
+		body, err := io.ReadAll(tr)
+		if err != nil {
+			return nil, nil, err
+		}
+		all = append(all, member{h, body, segments(h.Name)})
 		if h.Typeflag == tar.TypeSymlink {
 			links[strings.Join(tarParts(h.Name), "/")] = true
 		}
 	}
 	out := map[string]bool{}
-	for _, h := range all {
-		if key := tarParts(h.Name); h.Typeflag == tar.TypeSymlink && leaves(key, h.Linkname, links) {
+	for _, m := range all {
+		if key := tarParts(m.h.Name); m.h.Typeflag == tar.TypeSymlink && leaves(key, m.h.Linkname, links) {
 			out[strings.Join(key, "/")] = true
 		}
 	}
@@ -465,9 +513,12 @@ func checkMembers(data []byte, destAbs string, allowGitConfig bool) (map[int]boo
 		}
 		return false
 	}
-	files, gone, skip := map[string]bool{}, map[string]bool{}, map[int]bool{}
+	excluded := excludedFromUpload(root)
+	files, gone := map[string][]byte{}, map[string]bool{}
+	var chosen []member
 	var skipped []skippedMember
-	for i, h := range all {
+	for _, m := range all {
+		h := m.h
 		refused := fmt.Errorf("refusing to extract tar member outside destination: %s", h.Name)
 		key := tarParts(h.Name)
 		name := strings.Join(key, "/")
@@ -482,46 +533,82 @@ func checkMembers(data []byte, destAbs string, allowGitConfig bool) (map[int]boo
 			drop = out[name]
 			if h.Typeflag == tar.TypeLink {
 				target := tarParts(h.Linkname)
+				body, ok := files[strings.Join(target, "/")]
 				if path.IsAbs(h.Linkname) || slices.Contains(target, "..") || gone[strings.Join(target, "/")] {
 					drop = true
-				} else if !files[strings.Join(target, "/")] {
+				} else if !ok {
 					return nil, nil, refused
 				}
+				m.body = body
 			}
 		}
 		if drop {
-			gone[name], skip[i] = true, true
+			gone[name] = true
 			skipped = append(skipped, skippedMember{h.Name, "outside"})
 			continue
 		}
-		files[name] = h.Typeflag == tar.TypeReg || h.Typeflag == tar.TypeLink
-		var real []string
-		for _, p := range strings.Split(h.Name, "/") {
-			if p != "" && p != "." {
-				real = append(real, p)
-			}
+		if h.Typeflag == tar.TypeReg || h.Typeflag == tar.TypeLink {
+			files[name] = m.body
 		}
-		if !allowGitConfig && gitSensitive(append(strings.Split(root, string(filepath.Separator)), real...), h.Typeflag) {
-			skip[i] = true
-			if !sameOnDisk(filepath.Join(append([]string{root}, real...)...), h, memberBody(data, i)) {
-				skipped = append(skipped, skippedMember{h.Name, "git"})
-			}
+		if len(m.parts) == 0 {
 			continue
 		}
-		if err := checkOnDisk(destAbs, h); err != nil {
-			return nil, nil, err
+		target := filepath.Join(root, filepath.Join(m.parts...))
+		switch {
+		case !o.AllowGitConfig && gitSensitive(append(strings.Split(root, string(filepath.Separator)), m.parts...), h.Typeflag):
+			if h.Typeflag != tar.TypeDir && !sameOnDisk(target, m) {
+				skipped = append(skipped, skippedMember{h.Name, "git"})
+			}
+		case !o.OverwriteIgnored && localOnly(root, m, excluded):
+			if !sameOnDisk(target, m) {
+				skipped = append(skipped, skippedMember{h.Name, "local"})
+			}
+		default:
+			if err := checkOnDisk(root, h); err != nil {
+				return nil, nil, err
+			}
+			chosen = append(chosen, m)
 		}
 	}
-	return skip, skipped, nil
+	return chosen, skipped, nil
 }
 
-// UnpackTar extracts a tar (as produced by PackWorkspace or Sandbox.DownloadTar) into
-// dest, refusing any member that would land outside it, and symlinks whose target
-// escapes it (defence in depth: a compromised or misbehaving host is exactly who this
-// guards against). It checks all members first, and skips outside links, git hooks and config.
+// replace renames a new file, so the old content stays until the new one is complete.
+func replace(target string, m member, linkSource string) error {
+	var random [6]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return err
+	}
+	temp := filepath.Join(filepath.Dir(target), ".sbx-pull-"+hex.EncodeToString(random[:]))
+	// A rename onto another name of the same file does nothing.
+	defer os.Remove(temp)
+	switch m.h.Typeflag {
+	case tar.TypeSymlink:
+		if err := os.Symlink(m.h.Linkname, temp); err != nil {
+			return err
+		}
+	case tar.TypeLink:
+		if err := os.Link(linkSource, temp); err != nil {
+			return err
+		}
+	default:
+		if err := os.WriteFile(temp, m.body, m.h.FileInfo().Mode().Perm()|0o600); err != nil {
+			return err
+		}
+	}
+	if st, err := os.Lstat(target); err == nil && st.IsDir() {
+		if err := os.Remove(target); err != nil {
+			return err
+		}
+	}
+	return os.Rename(temp, target)
+}
+
+// UnpackTar checks the whole tar before it writes into dest; UnpackOptions controls what it skips.
 func UnpackTar(data []byte, dest string, opts ...UnpackOptions) error {
 	skipped, err := unpackTar(data, dest, opts...)
-	for _, r := range [][2]string{{"outside", "link(s) that point outside the folder"}, {"git", "git hook or config file(s)"}} {
+	for _, r := range [][2]string{{"outside", "link(s) that point outside the folder were not copied"}, {"git", "git hook, config or state file(s) were not copied"},
+		{"local", "local file(s) were kept"}, {"link", "hard link(s) to a file not copied were skipped"}} {
 		var paths []string
 		for _, k := range skipped {
 			if k.reason == r[0] {
@@ -529,7 +616,7 @@ func UnpackTar(data []byte, dest string, opts ...UnpackOptions) error {
 			}
 		}
 		if len(paths) > 0 {
-			log.Printf("qafas: %d %s were not copied: %s", len(paths), r[1], strings.Join(paths[:min(3, len(paths))], ", "))
+			log.Printf("qafas: %d %s: %s", len(paths), r[1], strings.Join(paths[:min(3, len(paths))], ", "))
 		}
 	}
 	return err
@@ -546,79 +633,46 @@ func unpackTar(data []byte, dest string, opts ...UnpackOptions) ([]skippedMember
 	if err != nil {
 		return nil, err
 	}
-	in := func(root, p string) bool { return p == root || strings.HasPrefix(p, root+string(filepath.Separator)) }
-	refuse := func(name string) error {
-		return fmt.Errorf("refusing to extract tar member outside destination: %s", name)
-	}
-	skip, skipped, err := checkMembers(data, destAbs, len(opts) > 0 && opts[0].AllowGitConfig)
+	root, err := filepath.EvalSymlinks(destAbs)
 	if err != nil {
 		return nil, err
 	}
-	tr := tar.NewReader(bytes.NewReader(data))
-	for i := 0; ; i++ {
-		h, err := tr.Next()
-		if err == io.EOF {
-			return skipped, nil
-		}
-		if err != nil {
+	var o UnpackOptions
+	if len(opts) > 0 {
+		o = opts[0]
+	}
+	chosen, skipped, err := plan(data, root, o)
+	if err != nil {
+		return nil, err
+	}
+	wrote := map[string]bool{}
+	for _, m := range chosen {
+		if err := checkOnDisk(root, m.h); err != nil {
 			return nil, err
 		}
-		if skip[i] {
+		target := filepath.Join(root, filepath.Join(m.parts...))
+		if m.h.Typeflag == tar.TypeDir {
+			if err := os.MkdirAll(target, m.h.FileInfo().Mode().Perm()|0o700); err != nil {
+				return nil, err
+			}
 			continue
 		}
-		if path.IsAbs(h.Name) || filepath.IsAbs(h.Name) {
-			return nil, refuse(h.Name)
+		var source string
+		if m.h.Typeflag == tar.TypeLink {
+			link := segments(m.h.Linkname)
+			if !wrote[strings.Join(link, "/")] {
+				skipped = append(skipped, skippedMember{m.h.Name, "link"})
+				continue
+			}
+			source = filepath.Join(root, filepath.Join(link...))
 		}
-		target := filepath.Join(destAbs, filepath.FromSlash(h.Name))
-		if !in(destAbs, target) {
-			return nil, refuse(h.Name)
-		}
-		if err := checkOnDisk(destAbs, h); err != nil {
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return nil, err
 		}
-		mode := h.FileInfo().Mode().Perm()
-		switch h.Typeflag {
-		case tar.TypeDir:
-			if err := os.MkdirAll(target, mode|0o700); err != nil {
-				return nil, err
-			}
-		case tar.TypeReg:
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				return nil, err
-			}
-			os.Remove(target) // never write through an existing symlink
-			f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode|0o600)
-			if err != nil {
-				return nil, err
-			}
-			_, err = io.Copy(f, tr)
-			if cerr := f.Close(); err == nil {
-				err = cerr
-			}
-			if err != nil {
-				return nil, err
-			}
-		case tar.TypeSymlink:
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				return nil, err
-			}
-			os.Remove(target)
-			if err := os.Symlink(h.Linkname, target); err != nil {
-				return nil, err
-			}
-		case tar.TypeLink:
-			src := filepath.Join(destAbs, filepath.FromSlash(h.Linkname))
-			if !in(destAbs, src) {
-				return nil, refuse(h.Name)
-			}
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				return nil, err
-			}
-			os.Remove(target)
-			if err := os.Link(src, target); err != nil {
-				return nil, err
-			}
+		if err := replace(target, m, source); err != nil {
+			return nil, err
 		}
-		// other member types (devices, fifos, PAX globals) are ignored
+		wrote[strings.Join(m.parts, "/")] = true
 	}
+	return skipped, nil
 }

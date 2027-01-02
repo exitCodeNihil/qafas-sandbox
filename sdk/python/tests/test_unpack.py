@@ -102,8 +102,9 @@ class TestSkippedLinks(unittest.TestCase):
 class TestGitConfig(unittest.TestCase):
     def test_hooks_and_config_are_not_written_but_objects_are(self):
         reg = tarfile.REGTYPE
-        bad = [".git/hooks/pre-commit", ".git/config", ".git/modules/m/hooks/x", "sub/.GIT/Config", ".git/info/attributes", "a/.git"]
-        good = [".git/objects/ab/cd", ".git/refs/heads/main", "config"]
+        bad = [".git/hooks/pre-commit", ".git/config", ".git/modules/m/hooks/x", "sub/.GIT/Config", ".git/info/attributes", "a/.git",
+               ".git/rebase-merge/git-rebase-todo", ".git/sequencer/todo", ".git/worktrees/w/gitdir", ".git/anything"]
+        good = [".git/objects/ab/cd", ".git/refs/heads/main", ".git/index", ".git/info/exclude", ".git/modules/m/HEAD", "config"]
         data = _tar(*[(n, reg, "") for n in bad + good])
         with tempfile.TemporaryDirectory() as dest:
             os.makedirs(os.path.join(dest, ".git/hooks"))
@@ -121,6 +122,41 @@ class TestGitConfig(unittest.TestCase):
             self.assertEqual(unpack_tar(data, dest, allow_git_config=True), [])
             with open(hook) as f:
                 self.assertEqual(f.read(), "x")
+
+
+class TestKeepsLocalFiles(unittest.TestCase):
+    def test_a_local_file_the_upload_leaves_out_is_kept(self):
+        reg = tarfile.REGTYPE
+        data = _tar(*[(n, reg, "") for n in (".ENV", "build/out", "build/new", "app.js")])
+        with tempfile.TemporaryDirectory() as dest:
+            os.mkdir(os.path.join(dest, "build"))
+            for name in (".env", "build/out", "app.js"):
+                with open(os.path.join(dest, name), "w") as f:
+                    f.write("mine")
+            with self.assertLogs("qafas_sandbox.client", "WARNING"):
+                skipped = unpack_tar(data, dest)
+            # On a case-sensitive file system `.ENV` is a new file.
+            want = [("build/out", "local")]
+            if os.path.exists(os.path.join(dest, ".Env")):
+                want.insert(0, (".ENV", "local"))
+            self.assertEqual(skipped, want)
+            for name, body in ((".env", "mine"), ("build/out", "mine"), ("build/new", "x"), ("app.js", "x")):
+                with open(os.path.join(dest, name)) as f:
+                    self.assertEqual(f.read(), body, name)
+            self.assertEqual(unpack_tar(data, dest, overwrite_ignored=True), [])
+            with open(os.path.join(dest, "build/out")) as f:
+                self.assertEqual(f.read(), "x")
+
+    def test_a_hard_link_never_binds_a_file_that_was_not_written(self):
+        data = _tar((".git/config", tarfile.REGTYPE, ""), ("x", tarfile.LNKTYPE, ".git/config"))
+        with tempfile.TemporaryDirectory() as dest:
+            os.mkdir(os.path.join(dest, ".git"))
+            with open(os.path.join(dest, ".git/config"), "w") as f:
+                f.write("secret")
+            with self.assertLogs("qafas_sandbox.client", "WARNING"):
+                skipped = unpack_tar(data, dest)
+            self.assertEqual(skipped, [(".git/config", "git"), ("x", "link")])
+            self.assertFalse(os.path.lexists(os.path.join(dest, "x")))
 
 
 class TestRoundTrip(unittest.TestCase):
