@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use bytes::Bytes;
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full};
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
@@ -114,7 +114,7 @@ struct Tunnel {
 enum Parked {
     Go(TokioIo<Upgraded>),
     Rotate,
-    Refused(u16),
+    Refused(u16, bool),
 }
 
 /// Runs until `stop` resolves and open requests end; `None` when not configured.
@@ -172,8 +172,8 @@ async fn slot(t: Arc<Tunnel>, mut stop: watch::Receiver<bool>) {
                 fails = 0;
                 continue;
             }
-            Ok(Parked::Refused(status)) => {
-                crate::join::refused(&t.cfg, status);
+            Ok(Parked::Refused(status, removed)) => {
+                crate::join::refused(&t.cfg, status, removed);
                 t.stats.failure(&format!("the control plane answered {status}"), Instant::now());
                 t.timing.refused
             }
@@ -206,7 +206,10 @@ impl Tunnel {
         let resp = tokio::time::timeout(DIAL_TIMEOUT, self.http.request(req)).await??;
         match resp.status().as_u16() {
             101 => {}
-            s @ (401 | 403 | 410) => return Ok(Parked::Refused(s)),
+            s @ (401 | 403 | 410) => {
+                let body = tokio::time::timeout(DIAL_TIMEOUT, resp.into_body().collect()).await??.to_bytes();
+                return Ok(Parked::Refused(s, crate::join::says_removed(s, &body)));
+            }
             s => {
                 if s == 404 && !self.stats.no_route.swap(true, Relaxed) {
                     tracing::error!(
@@ -260,7 +263,7 @@ mod tests {
     use super::*;
     use crate::api::AppState;
     use crate::config::FileConfig;
-    use http_body_util::{BodyExt, Empty};
+    use http_body_util::Empty;
     use tokio::io::{AsyncRead, AsyncWrite};
     use tokio::net::TcpListener;
     use tokio::sync::oneshot;
@@ -455,6 +458,24 @@ mod tests {
         closes(&mut s).await;
         assert!(t.elapsed() >= ms(150), "closed after {:?}", t.elapsed());
         cp.parked().await;
+    }
+
+    #[tokio::test]
+    async fn the_tunnel_is_dialled_by_name_without_an_aaaa_answer() {
+        let mut cp = start("dns", 1, quick(), false).await;
+        cp.stop.take().unwrap().send(()).unwrap();
+        (&mut cp.done).await.unwrap();
+        let mut cfg = (*cp.state.cfg).clone();
+        cfg.cp_url = Some(format!("http://cp.example:{}", cp.listener.local_addr().unwrap().port()));
+        let dns = crate::events::SplitDns::without_aaaa("127.0.0.1".parse().unwrap());
+        let http = crate::events::http_client_on(crate::tls::client_config("").unwrap(), dns);
+        let t = Tunnel { stats: Default::default(), http, cfg: Arc::new(cfg), app: Router::new(), timing: quick() };
+        let began = Instant::now();
+        let (_park, _stream) = tokio::join!(tokio::time::timeout(ms(900), t.park()), async {
+            let s = cp.parked().await;
+            assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
+            s
+        });
     }
 
     #[test]

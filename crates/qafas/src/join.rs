@@ -160,18 +160,18 @@ async fn exchange(cfg: &Config, http: &crate::events::HttpClient, url: &str) -> 
     Ok(joined)
 }
 
-pub fn refused(cfg: &Config, status: u16) -> bool {
+pub fn refused(cfg: &Config, status: u16, removed: bool) -> bool {
     static REMOVED: AtomicBool = AtomicBool::new(false);
     static REFUSED: AtomicBool = AtomicBool::new(false);
     if !cfg.joined {
         return false;
     }
     match status {
-        410 if !REMOVED.swap(true, Ordering::Relaxed) => tracing::error!(
+        410 if removed && !REMOVED.swap(true, Ordering::Relaxed) => tracing::error!(
             host_id = %cfg.host_id,
             "this host was removed from the control plane; to add it again, restart it with a new SBX_JOIN_TOKEN",
         ),
-        401 | 403 if !REFUSED.swap(true, Ordering::Relaxed) => tracing::error!(
+        401 | 403 | 410 if !removed && !REFUSED.swap(true, Ordering::Relaxed) => tracing::error!(
             host_id = %cfg.host_id, status,
             "the control plane refuses this host's credentials; its sandboxes keep running. Look for a proxy, WAF or \
              ingress that answers in front of SBX_CP_URL, and check that the control plane's database is not older \
@@ -180,6 +180,12 @@ pub fn refused(cfg: &Config, status: u16) -> bool {
         _ => {}
     }
     matches!(status, 401 | 403 | 410)
+}
+
+/// Only the control plane's 410 counts, not a page from a proxy.
+pub fn says_removed(status: u16, body: &[u8]) -> bool {
+    status == 410
+        && serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|b| b["error"].as_str() == Some("host removed"))
 }
 
 #[derive(Default)]
@@ -203,12 +209,12 @@ impl Removal {
     pub const SPAN: Duration = Duration::from_secs(60);
 
     /// `status` 0 means no answer; only 410 means that an admin removed the host.
-    pub fn answered(&mut self, cfg: &Config, status: u16, now: Instant) -> Next {
+    pub fn answered(&mut self, cfg: &Config, status: u16, removed: bool, now: Instant) -> Next {
         if (200..300).contains(&status) {
             let was = std::mem::take(self).evacuated;
             return if was { Next::Resume } else { Next::Nothing };
         }
-        if !cfg.joined || status != 410 {
+        if !cfg.joined || !removed {
             self.run = None;
             return Next::Nothing;
         }
@@ -399,24 +405,24 @@ mod tests {
         let t0 = Instant::now();
         let at = |s: u64| t0 + Duration::from_secs(s);
         let mut r = Removal::default();
-        assert_eq!(r.answered(&c, 410, at(0)), Next::Nothing, "one is not enough");
-        assert_eq!(r.answered(&c, 200, at(30)), Next::Nothing, "accepted: the run ends");
+        assert_eq!(r.answered(&c, 410, true, at(0)), Next::Nothing, "one is not enough");
+        assert_eq!(r.answered(&c, 200, false, at(30)), Next::Nothing, "accepted: the run ends");
         for s in [40, 41, 42, 99] {
-            assert_eq!(r.answered(&c, 410, at(s)), Next::Nothing, "at {s}: many, but within a minute");
+            assert_eq!(r.answered(&c, 410, true, at(s)), Next::Nothing, "at {s}: many, but within a minute");
         }
         for (s, other) in [(100, 500), (200, 403), (300, 401), (400, 0)] {
-            assert_eq!(r.answered(&c, other, at(s)), Next::Nothing, "{other} ends the run too");
-            assert_eq!(r.answered(&c, 410, at(s + 10)), Next::Nothing);
-            assert_eq!(r.answered(&c, 410, at(s + 75)), Next::Nothing, "a minute, but only two");
+            assert_eq!(r.answered(&c, other, other == 410, at(s)), Next::Nothing, "{other} ends the run too");
+            assert_eq!(r.answered(&c, 410, true, at(s + 10)), Next::Nothing);
+            assert_eq!(r.answered(&c, 410, true, at(s + 75)), Next::Nothing, "a minute, but only two");
         }
-        assert_eq!(r.answered(&c, 410, at(480)), Next::Evacuate { first: true });
-        assert_eq!(r.answered(&c, 410, at(510)), Next::Evacuate { first: false }, "a create that was in flight");
-        assert_eq!(r.answered(&c, 200, at(540)), Next::Resume);
-        assert_eq!(r.answered(&c, 200, at(550)), Next::Nothing);
+        assert_eq!(r.answered(&c, 410, true, at(480)), Next::Evacuate { first: true });
+        assert_eq!(r.answered(&c, 410, true, at(510)), Next::Evacuate { first: false }, "a create that was in flight");
+        assert_eq!(r.answered(&c, 200, false, at(540)), Next::Resume);
+        assert_eq!(r.answered(&c, 200, false, at(550)), Next::Nothing);
 
         c.joined = false;
         for s in [600, 700, 800, 900] {
-            assert_eq!(r.answered(&c, 410, at(s)), Next::Nothing, "only a joined host can be removed");
+            assert_eq!(r.answered(&c, 410, true, at(s)), Next::Nothing, "only a joined host can be removed");
         }
     }
 
@@ -424,15 +430,31 @@ mod tests {
     fn a_storm_of_refusals_destroys_nothing() {
         let mut c = cfg("storm", "http://cp");
         for status in [401, 403] {
-            assert!(!refused(&c, status), "a shared token that is wrong is a misconfiguration");
+            assert!(!refused(&c, status, false), "a shared token that is wrong is a misconfiguration");
         }
         c.joined = true;
         let (t0, mut r) = (Instant::now(), Removal::default());
         for n in 0..1000 {
             let status = if n % 2 == 0 { 403 } else { 401 };
-            assert!(refused(&c, status), "retried slowly");
-            assert_eq!(r.answered(&c, status, t0 + Duration::from_secs(30 * n)), Next::Nothing);
+            assert!(refused(&c, status, false), "retried slowly");
+            assert_eq!(r.answered(&c, status, status == 410, t0 + Duration::from_secs(30 * n)), Next::Nothing);
         }
-        assert!(refused(&c, 410) && !refused(&c, 500));
+        assert!(refused(&c, 410, true) && !refused(&c, 500, false));
+    }
+
+    #[test]
+    fn a_410_that_is_not_the_control_planes_removes_nothing() {
+        let mut c = cfg("page", "http://cp");
+        c.joined = true;
+        for page in ["", "<html>410 Gone</html>", r#"{"error":"gone"}"#, r#"["host removed"]"#] {
+            let (t0, mut r) = (Instant::now(), Removal::default());
+            let removed = says_removed(410, page.as_bytes());
+            for n in 0..10 {
+                assert_eq!(r.answered(&c, 410, removed, t0 + Duration::from_secs(60 * n)), Next::Nothing, "{page}");
+            }
+            assert!(refused(&c, 410, removed), "retried slowly");
+        }
+        assert!(says_removed(410, br#"{"error":"host removed"}"#));
+        assert!(!says_removed(403, br#"{"error":"host removed"}"#));
     }
 }

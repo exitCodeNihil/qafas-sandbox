@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use wildmatch::WildMatch;
 
 use crate::backend::native::survive_accept;
@@ -234,6 +235,8 @@ const PEER_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct Pods {
     pub table: crate::backend::RelayTable,
     pub seen: Mutex<Option<HashSet<IpAddr>>>,
+    /// A gone pod's address stays only for late events.
+    pub ended: Mutex<HashSet<String>>,
     logged: Mutex<Option<Instant>>,
 }
 
@@ -245,7 +248,8 @@ impl Pods {
     }
 
     fn knows(&self, ip: IpAddr) -> bool {
-        self.table.lock().unwrap().values().any(|held| *held == ip)
+        let ended = self.ended.lock().unwrap();
+        self.table.lock().unwrap().iter().any(|(name, held)| *held == ip && !ended.contains(name))
     }
 
     fn log_unknown(&self, ip: IpAddr) {
@@ -443,7 +447,7 @@ pub async fn serve(l: TcpListener, ctx: Arc<ProxyCtx>) -> anyhow::Result<()> {
 pub async fn serve_relay(l: TcpListener, net: (IpAddr, u8)) -> anyhow::Result<()> {
     loop {
         let Some((mut sock, peer)) = survive_accept(l.accept().await, "proxy relay").await? else { continue };
-        let _ = sock.set_nodelay(true);
+        crate::backend::tune(&sock);
         tokio::spawn(async move {
             if in_cidr(peer.ip(), net) {
                 return;
@@ -464,7 +468,7 @@ pub async fn serve_relay(l: TcpListener, net: (IpAddr, u8)) -> anyhow::Result<()
                     sock.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                 return;
             };
-            let _ = up.set_nodelay(true);
+            crate::backend::tune(&up);
             if sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.is_ok() {
                 let _ = tokio::io::copy_bidirectional(&mut sock, &mut up).await;
             }
@@ -556,20 +560,22 @@ async fn handle(mut sock: TcpStream, peer: SocketAddr, ctx: &Arc<ProxyCtx>) -> a
 
     if let Some(pods) = ctx.pods.as_ref().filter(|p| !p.knows(peer.ip().to_canonical())) {
         pods.log_unknown(peer.ip().to_canonical());
-        return deny(&mut sock, peer, ctx, &host, port, "unknown peer").await;
+        return deny(&mut sock, peer, ctx, &host, port, "unknown peer", "").await;
     }
 
     // D34: a route host, for a sandbox the route applies to, is the
     // interceptor's whatever the lists say; for anyone else it is not there.
+    let dns = Mutex::new(String::new());
     if let Some(ic) = ctx.intercept.clone() {
-        if let Some(claim) = ic.claim(ctx, peer.ip(), method == "CONNECT", &host, port, resolve(&host, port)).await {
-            return crate::intercept::serve(sock, peer, ctx.clone(), ic, claim, host, port, leftover).await;
+        if let Some(claim) = ic.claim(ctx, peer.ip(), method == "CONNECT", &host, port, resolve(&host, &dns)).await {
+            let dns = dns.into_inner().unwrap();
+            return crate::intercept::serve(sock, peer, ctx.clone(), ic, claim, dns, host, port, leftover).await;
         }
     }
 
-    let (via, ips) = match verdict(ctx, peer.ip(), &host, resolve(&host, port)).await {
+    let (via, ips) = match verdict(ctx, peer.ip(), &host, resolve(&host, &dns)).await {
         Ok(v) => v,
-        Err(reason) => return deny(&mut sock, peer, ctx, &host, port, &reason).await,
+        Err(reason) => return deny(&mut sock, peer, ctx, &host, port, &reason, &dns.into_inner().unwrap()).await,
     };
 
     let Some(mut up) = upstream(&mut sock, peer, ctx, &host, port, &ips).await else { return Ok(()) };
@@ -601,20 +607,148 @@ async fn deny(
     host: &str,
     port: u16,
     reason: &str,
+    dns: &str,
 ) -> anyhow::Result<()> {
     sock.write_all(crate::intercept::FORBIDDEN).await?;
-    emit(ctx, peer, EventType::EgressDeny, json!({"host": host, "port": port, "bytes": 0, "reason": reason})).await;
+    let mut data = json!({"host": host, "port": port, "bytes": 0, "reason": reason});
+    if !dns.is_empty() {
+        data["dns"] = json!(dns);
+    }
+    emit(ctx, peer, EventType::EgressDeny, data).await;
     Ok(())
 }
 
-async fn resolve(host: &str, port: u16) -> Vec<IpAddr> {
-    match tokio::net::lookup_host((host, port)).await {
-        Ok(it) => it.map(|a| a.ip()).collect(),
-        Err(e) => {
-            tracing::warn!(host, error = %e, "dns lookup failed");
-            Vec::new()
+const DNS_TIMEOUT: Duration = Duration::from_secs(3);
+/// Wait for the slower address family after the first answer.
+const DNS_GRACE: Duration = Duration::from_millis(300);
+
+pub(crate) type Lookup = Result<Vec<IpAddr>, String>;
+
+/// `dns` gets the result per family, such as `A: ok, AAAA: timeout`.
+async fn resolve(host: &str, dns: &Mutex<String>) -> Vec<IpAddr> {
+    if let Ok(ip) = host.parse() {
+        return vec![ip];
+    }
+    static THREADS: LookupThreads = LookupThreads::new();
+    let (ips, outcome) = system_lookup(host, &THREADS).await;
+    if ips.is_empty() {
+        tracing::warn!(host, outcome, "dns lookup failed");
+    }
+    *dns.lock().unwrap() = outcome;
+    ips
+}
+
+/// One limit per family, so a hung family cannot use all the threads.
+pub(crate) struct LookupThreads {
+    v4: Semaphore,
+    v6: Semaphore,
+}
+
+impl LookupThreads {
+    pub(crate) const fn new() -> Self {
+        Self { v4: Semaphore::const_new(128), v6: Semaphore::const_new(128) }
+    }
+}
+
+pub(crate) async fn system_lookup(host: &str, threads: &'static LookupThreads) -> (Vec<IpAddr>, String) {
+    either_family(lookup(host, libc::AF_INET, &threads.v4), lookup(host, libc::AF_INET6, &threads.v6)).await
+}
+
+/// A late family is safe to omit, because only returned addresses are checked and dialled.
+pub(crate) async fn either_family(
+    v4: impl Future<Output = Lookup>,
+    v6: impl Future<Output = Lookup>,
+) -> (Vec<IpAddr>, String) {
+    async fn limit(f: impl Future<Output = Lookup>) -> Lookup {
+        tokio::time::timeout(DNS_TIMEOUT, f).await.unwrap_or_else(|_| Err("timeout".into()))
+    }
+    let (mut a, mut aaaa) = (None, None);
+    let mut grace = None;
+    {
+        let (v4, v6) = (limit(v4), limit(v6));
+        tokio::pin!(v4, v6);
+        while a.is_none() || aaaa.is_none() {
+            let late = async {
+                match grace {
+                    Some(t) => tokio::time::sleep_until(t).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                r = &mut v4, if a.is_none() => a = Some(r),
+                r = &mut v6, if aaaa.is_none() => aaaa = Some(r),
+                _ = late => break,
+            }
+            let usable = |r: &Option<Lookup>| matches!(r, Some(Ok(ips)) if ips.iter().any(|ip| !ip.to_canonical().is_unspecified()));
+            if grace.is_none() && (usable(&a) || usable(&aaaa)) {
+                grace = Some(tokio::time::Instant::now() + DNS_GRACE);
+            }
         }
     }
+    let outcome = |r: &Option<Lookup>| match r {
+        Some(Ok(ips)) if ips.is_empty() => "none".to_string(),
+        Some(Ok(_)) => "ok".into(),
+        Some(Err(e)) => e.clone(),
+        None => "no answer in time".into(),
+    };
+    let detail = format!("A: {}, AAAA: {}", outcome(&a), outcome(&aaaa));
+    (a.into_iter().chain(aaaa).flatten().flatten().collect(), detail)
+}
+
+async fn lookup(host: &str, family: libc::c_int, threads: &'static Semaphore) -> Lookup {
+    let host = std::ffi::CString::new(host).map_err(|e| e.to_string())?;
+    let thread = threads.acquire().await.map_err(|e| e.to_string())?;
+    let found = tokio::task::spawn_blocking(move || {
+        let _thread = thread;
+        getaddrinfo(&host, family)
+    });
+    found.await.map_err(|e| e.to_string())?
+}
+
+fn getaddrinfo(host: &std::ffi::CStr, family: libc::c_int) -> Lookup {
+    let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
+    (hints.ai_family, hints.ai_socktype) = (family, libc::SOCK_STREAM);
+    let mut list = std::ptr::null_mut();
+    let code = unsafe { libc::getaddrinfo(host.as_ptr(), std::ptr::null(), &hints, &mut list) };
+    if code != 0 {
+        let why = unsafe { std::ffi::CStr::from_ptr(libc::gai_strerror(code)) };
+        return Err(why.to_string_lossy().into_owned());
+    }
+    let (mut ips, mut at) = (Vec::new(), list);
+    while let Some(ai) = unsafe { at.as_ref() } {
+        match ai.ai_family {
+            libc::AF_INET => {
+                let a = unsafe { &*ai.ai_addr.cast::<libc::sockaddr_in>() };
+                ips.push(Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr)).into());
+            }
+            libc::AF_INET6 => {
+                let a = unsafe { &*ai.ai_addr.cast::<libc::sockaddr_in6>() };
+                ips.push(Ipv6Addr::from(a.sin6_addr.s6_addr).into());
+            }
+            _ => {}
+        }
+        at = ai.ai_next;
+    }
+    unsafe { libc::freeaddrinfo(list) };
+    Ok(ips)
+}
+
+/// Dial order: IPv6 first if this host has a route, as `getaddrinfo` sorts.
+pub(crate) fn dial_order(ips: &[IpAddr], port: u16) -> Vec<SocketAddr> {
+    let (v6, v4): (Vec<IpAddr>, Vec<IpAddr>) = ips.iter().partition(|ip| ip.is_ipv6());
+    let local = |ip: Ipv6Addr| (ip.segments()[0] & 0xfe00) == 0xfc00;
+    // A UDP connect sends nothing; it only selects the source address.
+    let routed = |to: IpAddr| {
+        let s = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).ok()?;
+        s.connect((to, port.max(1))).ok()?;
+        match (s.local_addr().ok()?.ip(), to) {
+            (IpAddr::V6(from), IpAddr::V6(to)) => Some(local(from) == local(to)),
+            _ => None,
+        }
+    };
+    let first = !v4.is_empty() && v6.first().is_some_and(|ip| routed(*ip) == Some(true));
+    let (a, b) = if first { (v6, v4) } else { (v4, v6) };
+    a.into_iter().chain(b).map(|ip| SocketAddr::new(ip, port)).collect()
 }
 
 /// The host file first; the peer's own `egress_allow` only when that said no
@@ -651,7 +785,7 @@ async fn upstream(
     ips: &[IpAddr],
 ) -> Option<TcpStream> {
     let started = Instant::now();
-    let e = match TcpStream::connect(&ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect::<Vec<_>>()[..]).await {
+    let e = match TcpStream::connect(&dial_order(ips, port)[..]).await {
         Ok(up) => return Some(up),
         Err(e) => e,
     };
@@ -872,6 +1006,76 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(*reasons.lock().unwrap(), ["unknown peer", NOT_LISTED], "a known pod gets the ordinary policy");
+        pods.ended.lock().unwrap().insert("sbx-a".into());
+        assert!(!pods.knows("127.0.0.1".parse().unwrap()), "a stopped sandbox does not vouch for its old address");
+    }
+
+    #[tokio::test]
+    async fn one_address_family_is_enough_and_both_are_checked() {
+        let ip = |s: &str| -> IpAddr { s.parse().unwrap() };
+        let ctx = ProxyCtx::new(policy(), "h".into(), "t".into());
+        // `None` never answers; else the delay in milliseconds.
+        type Fake = Option<(u64, Result<&'static str, &'static str>)>;
+        async fn answer(f: Fake) -> Lookup {
+            let Some((ms, r)) = f else { return std::future::pending().await };
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            r.map(|ip| vec![ip.parse().unwrap()]).map_err(str::to_string)
+        }
+        let (v4, v6, fail) = ("93.184.216.34", "2606:2800:21f::1", Err("SERVFAIL"));
+        type Case = (Fake, Fake, Result<Vec<&'static str>, &'static str>, &'static str);
+        let cases: [Case; 9] = [
+            (Some((0, Ok(v4))), None, Ok(vec![v4]), "A: ok, AAAA: no answer in time"),
+            (Some((0, Ok(v4))), Some((0, fail)), Ok(vec![v4]), "A: ok, AAAA: SERVFAIL"),
+            (None, Some((0, Ok(v6))), Ok(vec![v6]), "A: no answer in time, AAAA: ok"),
+            (Some((0, Ok(v4))), Some((100, Ok(v6))), Ok(vec![v4, v6]), "A: ok, AAAA: ok"),
+            (
+                Some((0, Ok(v4))),
+                Some((100, Ok("fd00::1"))),
+                Err("resolves to non-public address fd00::1"),
+                "A: ok, AAAA: ok",
+            ),
+            (
+                Some((100, Ok("10.0.0.1"))),
+                Some((0, Ok(v6))),
+                Err("resolves to non-public address 10.0.0.1"),
+                "A: ok, AAAA: ok",
+            ),
+            (Some((0, Ok(v4))), Some((0, Ok("::"))), Ok(vec![v4]), "A: ok, AAAA: ok"),
+            (Some((500, Ok(v4))), Some((0, Ok("::"))), Ok(vec![v4]), "A: ok, AAAA: ok"),
+            (Some((0, fail)), Some((0, fail)), Err("dns resolution failed"), "A: SERVFAIL, AAAA: SERVFAIL"),
+        ];
+        for (a, aaaa, want, detail) in cases {
+            let (t, seen) = (Instant::now(), Mutex::new(String::new()));
+            let ips = async {
+                let (ips, outcome) = either_family(answer(a), answer(aaaa)).await;
+                *seen.lock().unwrap() = outcome;
+                ips
+            };
+            let got = super::verdict(&ctx, ip("10.89.0.2"), "github.com", ips).await.map(|(_, dialled)| dialled);
+            assert_eq!(got, want.map(|w| w.into_iter().map(ip).collect()).map_err(str::to_string), "{detail}");
+            assert_eq!(*seen.lock().unwrap(), detail);
+            assert!(t.elapsed() < Duration::from_secs(1), "{detail}: {:?}", t.elapsed());
+        }
+        let t = Instant::now();
+        let (ips, outcome) = either_family(answer(None), answer(None)).await;
+        assert_eq!((ips.len(), outcome.as_str()), (0, "A: timeout, AAAA: timeout"));
+        assert!(t.elapsed() < DNS_TIMEOUT + Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn the_system_resolver_is_asked_per_family_and_literals_are_not_asked() {
+        let dns = Mutex::new(String::new());
+        assert!(resolve("localhost", &dns).await.contains(&Ipv4Addr::LOCALHOST.into()));
+        assert!(dns.lock().unwrap().starts_with("A: ok, AAAA: "), "{dns:?}");
+        let dns = Mutex::new(String::new());
+        for ip in ["192.0.2.1", "2001:db8::1"] {
+            assert_eq!(resolve(ip, &dns).await, [ip.parse::<IpAddr>().unwrap()]);
+        }
+        assert!(dns.lock().unwrap().is_empty());
+        let (v4, v6) = ("192.0.2.1".parse().unwrap(), "::1".parse().unwrap());
+        let order = dial_order(&[v4, v6], 1);
+        assert_eq!(order.len(), 2, "{order:?}");
+        assert_eq!(dial_order(&[v4], 1), [SocketAddr::new(v4, 1)]);
     }
 
     /// An unlisted name must cause no DNS query, which can leak data.

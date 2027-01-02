@@ -875,6 +875,9 @@ pub struct HostRegister {
     /// Empty from an older daemon.
     #[serde(default)]
     pub version: String,
+    /// Random and new at each daemon start; empty from an older daemon.
+    #[serde(default)]
+    pub boot_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1092,12 +1095,13 @@ mod tests {
     fn an_older_hosts_register_and_heartbeat_still_parse() {
         let r: HostRegister =
             serde_json::from_str(r#"{"host_id":"h","url":"u","backend":"podman","capacity":1}"#).unwrap();
-        assert_eq!(r.version, "");
+        assert_eq!((r.version.as_str(), r.boot_id.as_str()), ("", ""));
         let h: Heartbeat = serde_json::from_str(r#"{"pool":{},"sandboxes":[]}"#).unwrap();
         assert_eq!(h.now, "");
         let sent = serde_json::to_value(Heartbeat { now: "2026-12-31T08:00:00.123Z".into(), ..h }).unwrap();
         assert_eq!(sent["now"], "2026-12-31T08:00:00.123Z");
-        assert_eq!(serde_json::to_value(HostRegister { version: "1.2.3".into(), ..r }).unwrap()["version"], "1.2.3");
+        let sent = serde_json::to_value(HostRegister { version: "1.2.3".into(), boot_id: "b1".into(), ..r }).unwrap();
+        assert_eq!((&sent["version"], &sent["boot_id"]), (&"1.2.3".into(), &"b1".into()));
     }
 
     #[test]

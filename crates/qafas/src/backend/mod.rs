@@ -85,19 +85,39 @@ pub enum Connector {
     },
 }
 
+/// Keepalive ends dead client connections, which else keep a sandbox awake.
+pub fn tune(tcp: &tokio::net::TcpStream) {
+    use std::os::fd::AsRawFd;
+    #[cfg(target_os = "macos")]
+    const IDLE: libc::c_int = libc::TCP_KEEPALIVE;
+    #[cfg(not(target_os = "macos"))]
+    const IDLE: libc::c_int = libc::TCP_KEEPIDLE;
+    let _ = tcp.set_nodelay(true);
+    for (level, name, value) in [
+        (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+        (libc::IPPROTO_TCP, IDLE, 30),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 10),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3),
+    ] {
+        let value: libc::c_int = value;
+        let len = std::mem::size_of_val(&value) as libc::socklen_t;
+        unsafe { libc::setsockopt(tcp.as_raw_fd(), level, name, std::ptr::from_ref(&value).cast(), len) };
+    }
+}
+
 impl Connector {
     pub async fn connect(&self) -> anyhow::Result<Conn> {
         match self {
             Connector::Tcp(addr) => {
                 let s = tokio::net::TcpStream::connect(addr).await?;
-                s.set_nodelay(true)?; // Nagle stalls a multi-write body by the peer's delayed ACK
+                tune(&s); // Nagle and delayed ACK stall multi-write bodies
                 Ok(Box::new(s))
             }
             Connector::Relay { via, name, port, table } => {
                 let ip = table.lock().unwrap().get(name).copied();
                 let Some(ip) = ip else { anyhow::bail!("{name} has no address on the sandbox network") };
                 let mut s = tokio::net::TcpStream::connect(via).await?;
-                s.set_nodelay(true)?;
+                tune(&s);
                 s.write_all(format!("CONNECT {ip}:{port} HTTP/1.1\r\nHost: {ip}:{port}\r\n\r\n").as_bytes()).await?;
                 let mut r = BufReader::new(&mut s);
                 let mut line = String::new();
@@ -114,7 +134,7 @@ impl Connector {
             Connector::Pod { name, .. } => {
                 let Some(addr) = self.tcp_authority() else { anyhow::bail!("pod {name} has no address") };
                 let s = tokio::net::TcpStream::connect(addr).await?;
-                s.set_nodelay(true)?;
+                tune(&s);
                 Ok(Box::new(s))
             }
             Connector::Unix(path) => Ok(Box::new(tokio::net::UnixStream::connect(path).await?)),

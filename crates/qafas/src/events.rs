@@ -4,21 +4,70 @@
 //! Every control-plane call is best-effort. qafas must work with no control
 //! plane configured at all.
 
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures_util::future::BoxFuture;
 use http_body_util::{BodyExt, Full};
 use hyper_rustls::HttpsConnector;
-use hyper_util::client::legacy::{connect::HttpConnector, Client};
+use hyper_util::client::legacy::{
+    connect::{dns::Name, HttpConnector},
+    Client,
+};
 use hyper_util::rt::TokioExecutor;
 use proto::{Event, EventType, Heartbeat, HostRegister};
 use tokio::sync::broadcast;
 
 use crate::config::Config;
+use crate::proxy::{dial_order, system_lookup, LookupThreads};
 
 pub type Bus = broadcast::Sender<Event>;
-pub type HttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+pub type HttpClient = Client<HttpsConnector<HttpConnector<SplitDns>>, Full<Bytes>>;
+
+type Names = dyn Fn(String) -> BoxFuture<'static, (Vec<IpAddr>, String)> + Send + Sync;
+
+/// Asks A and AAAA separately, so one answer is enough.
+#[derive(Clone)]
+pub struct SplitDns(Arc<Names>);
+
+impl SplitDns {
+    fn system() -> Self {
+        // Do not use the egress proxy threads, which sandboxes can keep busy.
+        static THREADS: LookupThreads = LookupThreads::new();
+        Self(Arc::new(|host| Box::pin(async move { system_lookup(&host, &THREADS).await })))
+    }
+
+    /// A answers, AAAA never does.
+    #[cfg(test)]
+    pub fn without_aaaa(ip: IpAddr) -> Self {
+        Self(Arc::new(move |_| {
+            Box::pin(crate::proxy::either_family(async move { Ok(vec![ip]) }, std::future::pending()))
+        }))
+    }
+}
+
+impl tower_service::Service<Name> for SplitDns {
+    type Response = std::vec::IntoIter<SocketAddr>;
+    type Error = std::io::Error;
+    type Future = BoxFuture<'static, std::io::Result<Self::Response>>;
+
+    fn poll_ready(&mut self, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, name: Name) -> Self::Future {
+        let found = (self.0)(name.to_string());
+        Box::pin(async move {
+            let (ips, outcome) = found.await;
+            if ips.is_empty() {
+                return Err(std::io::Error::other(format!("dns lookup of {name} failed ({outcome})")));
+            }
+            Ok(dial_order(&ips, 0).into_iter())
+        })
+    }
+}
 
 pub fn bus() -> Bus {
     broadcast::channel(1024).0
@@ -28,7 +77,11 @@ pub fn bus() -> Bus {
 /// control plane's CA (`tls::client_config`) or, for the egress proxy's event
 /// sink, exactly this daemon's own certificate (`tls::pinned_config`).
 pub fn http_client_with(tls: rustls::ClientConfig) -> HttpClient {
-    let mut tcp = HttpConnector::new();
+    http_client_on(tls, SplitDns::system())
+}
+
+pub fn http_client_on(tls: rustls::ClientConfig, dns: SplitDns) -> HttpClient {
+    let mut tcp = HttpConnector::new_with_resolver(dns);
     tcp.enforce_http(false);
     tcp.set_nodelay(true);
     tcp.set_connect_timeout(Some(Duration::from_secs(5)));
@@ -127,7 +180,14 @@ pub fn forget_call(sandbox_id: &str) {
 
 pub const CALL_TIMEOUT: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 10_000 });
 
-async fn send_json(http: &HttpClient, method: &str, url: &str, token: &str, body: Vec<u8>) -> anyhow::Result<u16> {
+/// The status, and whether the control plane says that it removed this host.
+async fn send_json(
+    http: &HttpClient,
+    method: &str,
+    url: &str,
+    token: &str,
+    body: Vec<u8>,
+) -> anyhow::Result<(u16, bool)> {
     let req = hyper::Request::builder()
         .method(method)
         .uri(url)
@@ -137,8 +197,8 @@ async fn send_json(http: &HttpClient, method: &str, url: &str, token: &str, body
     tokio::time::timeout(CALL_TIMEOUT, async {
         let resp = http.request(req).await?;
         let status = resp.status().as_u16();
-        let _ = resp.into_body().collect().await;
-        Ok(status)
+        let body = resp.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
+        Ok((status, crate::join::says_removed(status, &body)))
     })
     .await?
 }
@@ -174,7 +234,8 @@ fn spool_push(path: &std::path::Path, body: &[u8]) -> std::io::Result<usize> {
     let mut lines: Vec<&[u8]> = all.split(|b| *b == b'\n').filter(|l| !l.is_empty()).collect();
     let mut dropped = 0;
     let mut total: u64 = lines.iter().map(|l| l.len() as u64 + 1).sum();
-    while total > SPOOL_CAP && !lines.is_empty() {
+    // Keep well below the cap, else each push rewrites the file.
+    while total > SPOOL_CAP / 10 * 9 && !lines.is_empty() {
         total -= lines.remove(0).len() as u64 + 1;
         dropped += 1;
     }
@@ -187,12 +248,46 @@ fn spool_push(path: &std::path::Path, body: &[u8]) -> std::io::Result<usize> {
     Ok(dropped)
 }
 
-/// Takes everything spooled and removes the file. The caller owns the batches
-/// from here: whatever it cannot deliver it puts back.
-fn spool_take(path: &std::path::Path) -> Vec<Vec<u8>> {
-    let Ok(all) = std::fs::read(path) else { return Vec::new() };
-    let _ = std::fs::remove_file(path);
-    all.split(|b| *b == b'\n').filter(|l| !l.is_empty()).map(<[u8]>::to_vec).collect()
+const REPLAY_LINES: usize = 256;
+const REPLAY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Returns the oldest batches, which stay in the file.
+fn spool_peek(path: &std::path::Path) -> Vec<Vec<u8>> {
+    use std::io::BufRead;
+    let Ok(f) = std::fs::File::open(path) else { return Vec::new() };
+    let (mut lines, mut bytes) = (Vec::new(), 0);
+    for line in std::io::BufReader::new(f).split(b'\n').map_while(Result::ok) {
+        bytes += line.len();
+        lines.push(line);
+        if lines.len() >= REPLAY_LINES || bytes >= REPLAY_BYTES {
+            break;
+        }
+    }
+    lines
+}
+
+fn spool_done(path: &std::path::Path, done: &[Vec<u8>], left: &[Vec<u8>]) -> std::io::Result<()> {
+    use std::io::{BufRead, Seek, Write};
+    let mut from = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut first = Vec::new();
+    from.read_until(b'\n', &mut first)?;
+    first.pop();
+    // The cap can have removed some of `done` since the peek.
+    let still = done.iter().position(|d| *d == first).unwrap_or(done.len());
+    let skip: u64 = done[still..].iter().map(|d| d.len() as u64 + 1).sum();
+    from.seek(std::io::SeekFrom::Start(skip))?;
+    let tmp = path.with_extension("spool.tmp");
+    let mut to = std::fs::File::create(&tmp)?;
+    for l in left {
+        to.write_all(l)?;
+        to.write_all(b"\n")?;
+    }
+    std::io::copy(&mut from, &mut to)?;
+    if to.metadata()?.len() == 0 {
+        std::fs::remove_file(&tmp)?;
+        return std::fs::remove_file(path);
+    }
+    std::fs::rename(&tmp, path)
 }
 
 #[derive(Debug, PartialEq)]
@@ -224,7 +319,7 @@ async fn post_batch(
     let mut parts = vec![body];
     let mut taken = false;
     while let Some(part) = parts.pop() {
-        let status = send_json(http, "POST", url, token, part.clone()).await.unwrap_or(0);
+        let (status, _) = send_json(http, "POST", url, token, part.clone()).await.unwrap_or_default();
         match status {
             200..300 => taken = true,
             400 | 413 => match halves(&part).filter(|_| status == 413) {
@@ -248,28 +343,43 @@ async fn post_batch(
     }
 }
 
-/// Sends the spool oldest first and stops at a failure to keep the order.
+/// Sends part of the spool, oldest first; returns whether to continue.
 async fn replay_spool(
     http: &HttpClient,
     url: &str,
     token: &str,
     spool: &std::path::Path,
     metrics: &crate::metrics::Metrics,
-) {
-    let held = spool_take(spool);
-    for (i, old) in held.iter().enumerate() {
-        match post_batch(http, url, token, old.clone(), metrics).await {
+) -> bool {
+    let lines = spool_peek(spool);
+    let (mut done, mut left) = (0, Vec::new());
+    for line in &lines {
+        match post_batch(http, url, token, line.clone(), metrics).await {
             Posted::Taken => metrics.replayed(1),
             Posted::Dropped => {}
-            Posted::Failed(left) => {
-                for rest in left.iter().chain(&held[i + 1..]) {
-                    let _ = spool_push(spool, rest);
-                }
-                return;
+            Posted::Failed(parts) => {
+                left = parts;
+                break;
             }
         }
+        done += 1;
     }
+    let failed = !left.is_empty();
+    if failed && left[0] != lines[done] {
+        done += 1; // partly taken
+    } else {
+        left.clear();
+    }
+    if done > 0 {
+        if let Err(e) = spool_done(spool, &lines[..done], &left) {
+            tracing::warn!(error = %e, "event spool not shortened; the control plane gets some events twice");
+        }
+    }
+    !failed && done > 0 && spool.exists()
 }
+
+/// Events in memory above this number go to the spool.
+const BATCH_MAX: usize = 2000;
 
 /// Flusher ticks between two attempts at a spool nobody else is going to touch.
 /// An idle host that was partitioned has no new events to piggyback a replay on,
@@ -321,7 +431,9 @@ pub fn spawn_flusher(cfg: Arc<Config>, bus: Bus, http: HttpClient, metrics: Arc<
                 r = rx.recv() => match r {
                     Ok(e) => {
                         batch.push(e);
-                        continue;
+                        if batch.len() < BATCH_MAX {
+                            continue;
+                        }
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         tracing::warn!(dropped = n, "event bus lagged");
@@ -331,43 +443,54 @@ pub fn spawn_flusher(cfg: Arc<Config>, bus: Bus, http: HttpClient, metrics: Arc<
                 },
                 _ = tick.tick() => {
                     since_replay += 1;
-                    if batch.is_empty() {
-                        // Nothing new to prove delivery works; ask the spool itself.
-                        if !retry_due(since_replay, spool.exists()) {
-                            continue;
-                        }
-                        since_replay = 0;
-                        replay_spool(&http, &url, &token, &spool, &metrics).await;
+                    // Ask the spool, because nothing new can prove delivery.
+                    if batch.is_empty() && !retry_due(since_replay, spool.exists()) {
                         continue;
                     }
                 }
             }
-            let body = serde_json::to_vec(&batch).unwrap_or_default();
+            let body = (!batch.is_empty()).then(|| serde_json::to_vec(&batch).unwrap_or_default());
             batch.clear();
             since_replay = 0;
+            let keep = |part: &[u8]| match spool_push(&spool, part) {
+                Ok(dropped) => metrics.spooled(1, dropped as u64),
+                Err(e) => tracing::warn!(error = %e, "event batch lost: spool unwritable"),
+            };
             let deliver = async {
-                if let Posted::Failed(left) = post_batch(&http, &url, &token, body, &metrics).await {
-                    for part in left {
-                        match spool_push(&spool, &part) {
-                            Ok(dropped) => metrics.spooled(1, dropped as u64),
-                            Err(e) => tracing::warn!(error = %e, "event batch lost: spool unwritable"),
-                        }
+                if let Some(body) = body {
+                    if let Posted::Failed(left) = post_batch(&http, &url, &token, body, &metrics).await {
+                        left.iter().for_each(|part| keep(part));
+                        return false;
                     }
-                    return;
                 }
-                replay_spool(&http, &url, &token, &spool, &metrics).await;
+                replay_spool(&http, &url, &token, &spool, &metrics).await
             };
             tokio::pin!(deliver);
             // The bus is small, so read it while the control plane is slow.
             loop {
                 tokio::select! {
-                    _ = &mut deliver => break,
+                    more = &mut deliver => {
+                        if more {
+                            since_replay = SPOOL_RETRY_TICKS;
+                        }
+                        break;
+                    }
                     r = rx.recv() => match r {
-                        Ok(e) => batch.push(e),
+                        Ok(e) => {
+                            batch.push(e);
+                            if batch.len() >= BATCH_MAX {
+                                keep(&serde_json::to_vec(&batch).unwrap_or_default());
+                                metrics.overflowed(batch.len() as u64);
+                                batch.clear();
+                            }
+                        }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
                             tracing::warn!(dropped = n, "event bus lagged")
                         }
-                        Err(_) => return deliver.await,
+                        Err(_) => {
+                            deliver.await;
+                            return;
+                        }
                     },
                 }
             }
@@ -409,16 +532,19 @@ pub fn spawn_registrar(cfg: Arc<Config>, http: HttpClient, state: crate::api::Ap
             caps: state.host_caps.clone(),
             policy: crate::api::policy_summary(&cfg),
             version: proto::VERSION.to_string(),
+            boot_id: ulid::Ulid::new().to_string(),
         };
         let register = || async {
             let body = serde_json::to_vec(&reg).unwrap_or_default();
-            send_json(&http, "POST", &format!("{cp}/api/hosts/register"), &cfg.host_token, body).await.unwrap_or(0)
+            send_json(&http, "POST", &format!("{cp}/api/hosts/register"), &cfg.host_token, body)
+                .await
+                .unwrap_or_default()
         };
         let mut removal = crate::join::Removal::default();
         loop {
-            let s = register().await;
-            let refused = crate::join::refused(&cfg, s);
-            follow(&state, removal.answered(&cfg, s, std::time::Instant::now())).await;
+            let (s, removed) = register().await;
+            let refused = crate::join::refused(&cfg, s, removed);
+            follow(&state, removal.answered(&cfg, s, removed, std::time::Instant::now())).await;
             match s {
                 200..300 => break,
                 _ if refused => tokio::time::sleep(crate::join::REFUSED_RETRY).await,
@@ -435,17 +561,16 @@ pub fn spawn_registrar(cfg: Arc<Config>, http: HttpClient, state: crate::api::Ap
             let body = serde_json::to_vec(&hb).unwrap_or_default();
             let url = format!("{cp}/api/hosts/{}/heartbeat", cfg.host_id);
             let answer = send_json(&http, "PUT", &url, &cfg.host_token, body).await;
-            let ok = answer.as_ref().is_ok_and(|s| (200..300).contains(s));
-            let refused = answer.as_ref().is_ok_and(|s| crate::join::refused(&cfg, *s));
-            let status = *answer.as_ref().unwrap_or(&0);
-            follow(&state, removal.answered(&cfg, status, std::time::Instant::now())).await;
+            let (status, removed) = *answer.as_ref().unwrap_or(&(0, false));
+            let (ok, refused) = ((200..300).contains(&status), crate::join::refused(&cfg, status, removed));
+            follow(&state, removal.answered(&cfg, status, removed, std::time::Instant::now())).await;
             match answer {
                 Ok(_) if ok => {}
                 Ok(_) if refused => tick.reset_after(crate::join::REFUSED_RETRY),
                 // The control plane forgot us (fresh database, failover): re-register
                 // rather than heartbeat into the void until someone restarts us.
-                Ok(s) => {
-                    tracing::warn!(status = s, "heartbeat rejected; re-registering");
+                Ok(_) => {
+                    tracing::warn!(status, "heartbeat rejected; re-registering");
                     let _ = register().await;
                 }
                 Err(e) => tracing::warn!(error = %e, "heartbeat failed"),
@@ -531,6 +656,87 @@ pub fn spawn_egress_rules(bus: Bus, host_id: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spool_take(path: &std::path::Path) -> Vec<Vec<u8>> {
+        let Ok(all) = std::fs::read(path) else { return Vec::new() };
+        std::fs::remove_file(path).unwrap();
+        all.split(|b| *b == b'\n').filter(|l| !l.is_empty()).map(<[u8]>::to_vec).collect()
+    }
+
+    #[tokio::test]
+    async fn a_long_spool_goes_in_parts_while_new_events_go_behind_it() {
+        let got: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let g = got.clone();
+        let app = axum::Router::new().fallback(move |b: String| async move {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            g.lock().unwrap().push(b);
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cp = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let dir = std::env::temp_dir().join(format!("sbx-spool-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = Config::resolve(crate::config::FileConfig::default());
+        (cfg.state_dir, cfg.cp_url) = (dir.display().to_string(), Some(cp.clone()));
+        let (spool, http, m) = (spool_path(&cfg), http_client(), crate::metrics::Metrics::new());
+        let old = REPLAY_LINES * 2 + 10;
+        for n in 0..old {
+            spool_push(&spool, format!("[{{\"old\":{n}}}]").as_bytes()).unwrap();
+        }
+        assert!(replay_spool(&http, &format!("{cp}/api/events"), "t", &spool, &m).await, "there is more");
+        assert_eq!(got.lock().unwrap().len(), REPLAY_LINES, "one part, not the whole spool");
+
+        let bus = bus();
+        spawn_flusher(Arc::new(cfg), bus.clone(), http, m.clone());
+        let send = |n: usize| {
+            let e = new_event("h", "s", &Corr::default(), EventType::SandboxReady, serde_json::json!({"new": n}));
+            bus.send(e).unwrap();
+        };
+        send(0);
+        while got.lock().unwrap().len() < REPLAY_LINES + 5 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // More events than memory can hold.
+        let new = BATCH_MAX + 500;
+        for n in 1..=new {
+            send(n);
+            if n % 500 == 0 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+        let all = async {
+            while spool.exists()
+                || got.lock().unwrap().iter().map(|b| b.matches("\"new\"").count()).sum::<usize>() <= new
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(15), all).await.expect("not all delivered");
+        let got = got.lock().unwrap();
+        let olds: Vec<_> = got.iter().filter(|b| b.contains("old")).cloned().collect();
+        assert_eq!(olds, (0..old).map(|n| format!("[{{\"old\":{n}}}]")).collect::<Vec<_>>(), "in order, once each");
+        assert!(m.render(&Default::default()).contains(&format!("sbx_events_overflowed_total {BATCH_MAX}")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_cap_can_trim_what_a_replay_already_sent() {
+        let dir = std::env::temp_dir().join(format!("sbx-spool-trim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("events.spool");
+        let line = |s: &str| s.as_bytes().to_vec();
+        let fill = |all: &[&str]| all.iter().for_each(|l| assert_eq!(spool_push(&path, l.as_bytes()).unwrap(), 0));
+        fill(&["c", "d", "e"]);
+        spool_done(&path, &[line("a"), line("b"), line("c")], &[line("c2")]).unwrap();
+        assert_eq!(spool_take(&path), [b"c2".to_vec(), b"d".to_vec(), b"e".to_vec()]);
+        fill(&["d"]);
+        spool_done(&path, &[line("a"), line("b")], &[]).unwrap();
+        assert_eq!(spool_take(&path), [b"d".to_vec()], "nothing of it was left");
+        fill(&["a"]);
+        spool_done(&path, &[line("a")], &[]).unwrap();
+        assert!(!path.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// A batch the control plane refuses must come back, in order, and the cap
     /// must drop the *oldest* — the ones an operator has already stopped caring
@@ -690,6 +896,25 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), fine).await.expect("stuck behind the refused batch");
         assert!(m.render(&Default::default()).contains(&batches(3)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_control_plane_is_reached_by_name_without_an_aaaa_answer() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(l, axum::Router::new().fallback(|| async { "ok" })).await.unwrap() });
+        let tls = || crate::tls::client_config("").unwrap();
+        let http = http_client_on(tls(), SplitDns::without_aaaa("127.0.0.1".parse().unwrap()));
+        let t = std::time::Instant::now();
+        let (status, _) = send_json(&http, "GET", &format!("http://cp.example:{port}/"), "t", vec![]).await.unwrap();
+        assert!(status == 200 && t.elapsed() < Duration::from_secs(1), "{status} after {:?}", t.elapsed());
+
+        let none = SplitDns(Arc::new(|_| Box::pin(async { (vec![], "A: none, AAAA: timeout".to_string()) })));
+        let e = send_json(&http_client_on(tls(), none), "GET", "http://cp.example/", "t", vec![]).await.unwrap_err();
+        assert!(format!("{e:#}").contains("dns lookup of cp.example failed (A: none, AAAA: timeout)"), "{e:#}");
+        let (status, _) =
+            send_json(&http_client(), "GET", &format!("http://localhost:{port}/"), "t", vec![]).await.unwrap();
+        assert_eq!(status, 200, "the system resolver");
     }
 
     #[tokio::test]

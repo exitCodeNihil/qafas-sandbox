@@ -37,6 +37,8 @@ rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"]
 # D34: the egress proxy terminates TLS for route hosts (already in the tree
 # through hyper-rustls and axum-server; no default features, so no aws-lc).
 tokio-rustls = { version = "0.26", default-features = false }
+# Only for its `Service` trait, which the hyper-util DNS resolver needs.
+tower-service = "0.3"
 hmac.workspace = true
 sha2.workspace = true
 # A one-file build context for the container runtime's /build.

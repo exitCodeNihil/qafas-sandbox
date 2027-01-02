@@ -32,6 +32,7 @@ pub struct FileConfig {
     pub auto_stop_secs: Option<u64>,
     pub auto_delete_secs: Option<u64>,
     pub max_age_secs: Option<u64>,
+    pub max_hold_secs: Option<u64>,
     pub long_running_secs: Option<u64>,
     pub template_image: Option<String>,
     pub templates: Option<String>,
@@ -210,6 +211,8 @@ pub struct Config {
     pub auto_delete_secs: u64,
     /// Wall clock from create, any state → destroy. `0` = no limit.
     pub max_age_secs: u64,
+    /// `0` means no limit.
+    pub max_hold_secs: u64,
     /// Running longer than this raises `sandbox.long_running`, again at every
     /// further multiple. `0` disables the alert.
     pub long_running_secs: u64,
@@ -443,6 +446,7 @@ impl Config {
             auto_stop_secs: num("SBX_AUTO_STOP_SECS", f.auto_stop_secs, 1800),
             auto_delete_secs: num("SBX_AUTO_DELETE_SECS", f.auto_delete_secs, 86400),
             max_age_secs: num("SBX_MAX_AGE_SECS", f.max_age_secs, 0),
+            max_hold_secs: num("SBX_MAX_HOLD_SECS", f.max_hold_secs, 43_200),
             long_running_secs: num("SBX_LONG_RUNNING_SECS", f.long_running_secs, 14400),
             template_image: s("SBX_TEMPLATE_IMAGE", f.template_image, "localhost/sbx-base:dev"),
             templates: s("SBX_TEMPLATES", f.templates, "images/templates.json"),
@@ -635,7 +639,7 @@ mod tests {
         assert_eq!(c.ttl_secs, 3600);
         // v4 timer defaults (§3a): sleep after 30 min, delete a day later.
         assert_eq!((c.auto_stop_secs, c.auto_delete_secs), (1800, 86400));
-        assert_eq!((c.max_age_secs, c.long_running_secs), (0, 14400));
+        assert_eq!((c.max_age_secs, c.max_hold_secs, c.long_running_secs), (0, 43200, 14400));
         assert!(c.serves("vm") && !c.serves("native"));
         assert_eq!(c.primary_backend(), "podman");
     }

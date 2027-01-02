@@ -49,7 +49,8 @@ pub struct Live {
     pub backend: Arc<dyn Backend>,
     /// Unix millis of the last request. The reaper reads it; the proxy writes it.
     pub last_activity: AtomicI64,
-    in_flight: std::sync::Mutex<BTreeMap<u64, Work>>,
+    in_flight: std::sync::Mutex<Hold>,
+    max_hold_secs: u64,
     reaping: std::sync::atomic::AtomicBool,
     pub ttl_secs: u64,
     /// v3.
@@ -108,12 +109,21 @@ impl Live {
     pub fn running(&self) -> bool {
         matches!(self.state(), SandboxState::Ready | SandboxState::Busy | SandboxState::Creating)
     }
+    #[cfg(test)]
     fn in_flight(&self) -> usize {
-        self.in_flight.lock().expect("in flight").len()
+        self.in_flight.lock().expect("in flight").work.len()
+    }
+    /// Time that work has held the idle timers without a gap; paused or stopped guests do none.
+    fn held_ms(&self, now: i64) -> Option<i64> {
+        let hold = self.in_flight.lock().expect("in flight");
+        (!hold.work.is_empty() && self.running()).then(|| now - hold.since.max(self.changed_ms()))
+    }
+    fn over_hold(&self, now: i64) -> bool {
+        self.max_hold_secs > 0 && self.held_ms(now).is_some_and(|ms| ms > self.max_hold_secs as i64 * 1000)
     }
     fn idle_ms(&self, now: i64) -> i64 {
         // Read this before `last_activity`: a guard stamps that, then leaves the map.
-        if self.in_flight() > 0 && self.running() {
+        if self.held_ms(now).is_some() && !self.over_hold(now) {
             return 0;
         }
         (now - self.last_activity.load(Ordering::Relaxed)).max(0)
@@ -134,6 +144,13 @@ impl Live {
 /// While one exists, `auto_stop` and the idle TTL do not fire.
 struct InFlight(Arc<Live>, u64);
 
+#[derive(Default)]
+struct Hold {
+    work: BTreeMap<u64, Work>,
+    /// Unix millis when `work` last became non-empty.
+    since: i64,
+}
+
 struct Work {
     corr: Corr,
     /// Start time of a session command that no request reports the end of.
@@ -144,7 +161,12 @@ impl InFlight {
     fn new(l: &Arc<Live>, corr: &Corr, command: Option<i64>) -> Self {
         static N: AtomicU64 = AtomicU64::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
-        l.in_flight.lock().expect("in flight").insert(n, Work { corr: corr.clone(), command });
+        let mut hold = l.in_flight.lock().expect("in flight");
+        if hold.work.is_empty() {
+            hold.since = now_ms();
+        }
+        hold.work.insert(n, Work { corr: corr.clone(), command });
+        drop(hold);
         l.last_activity.store(now_ms(), Ordering::Relaxed);
         Self(l.clone(), n)
     }
@@ -153,7 +175,7 @@ impl InFlight {
 impl Drop for InFlight {
     fn drop(&mut self) {
         self.0.last_activity.store(now_ms(), Ordering::Relaxed);
-        self.0.in_flight.lock().expect("in flight").remove(&self.1);
+        self.0.in_flight.lock().expect("in flight").work.remove(&self.1);
     }
 }
 
@@ -210,6 +232,11 @@ impl AppState {
             agent: Client::builder(TokioExecutor::new()).build({
                 let mut c = HttpConnector::new();
                 c.set_nodelay(true); // a request body is several writes too (Nagle, as in `main`)
+                c.set_connect_timeout(Some(std::time::Duration::from_secs(10)));
+                // A guest on a dead node must not hold a request.
+                c.set_keepalive(Some(std::time::Duration::from_secs(30)));
+                c.set_keepalive_interval(Some(std::time::Duration::from_secs(10)));
+                c.set_keepalive_retries(Some(3));
                 c
             }),
             caps,
@@ -306,6 +333,7 @@ impl AppState {
             backend,
             last_activity: AtomicI64::new(now_ms()),
             in_flight: Default::default(),
+            max_hold_secs: self.cfg.max_hold_secs,
             reaping: Default::default(),
             ttl_secs: rec.ttl_secs,
             name: rec.name.clone(),
@@ -434,7 +462,19 @@ impl FromRequestParts<AppState> for Auth {
 // ------------------------------------------------------------------ router
 
 pub fn router(state: AppState) -> Router {
+    // These change pods or templates, so a client disconnect must not cancel them.
+    let changes = Router::new()
+        .route("/sandboxes/{id}", get(get_one).delete(destroy))
+        .route("/sandboxes/{id}/stop", post(stop_h))
+        .route("/sandboxes/{id}/start", post(start_h))
+        .route("/sandboxes/{id}/pause", post(pause_h))
+        .route("/sandboxes/{id}/resume", post(resume_h))
+        .route("/sandboxes/{id}/archive", post(archive_h))
+        .route("/snapshots", post(create_snapshot).get(list_snapshots))
+        .route("/snapshots/{name}", get(get_snapshot).put(update_snapshot).delete(delete_snapshot))
+        .route_layer(axum::middleware::from_fn(|req, next: axum::middleware::Next| uncut(next.run(req))));
     Router::new()
+        .merge(changes)
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         // Unauthenticated from a loopback peer, bearer `SBX_TOKEN` otherwise (§3 v4).
@@ -443,19 +483,11 @@ pub fn router(state: AppState) -> Router {
         .route("/caps", get(caps_h))
         .route("/policy", get(policy))
         .route("/sandboxes", post(create).get(list))
-        .route("/sandboxes/{id}", get(get_one).delete(destroy))
         .route("/sandboxes/{id}/events", post(client_event))
         .route("/sandboxes/{id}/events/ws", get(sandbox_events_ws))
         .route("/sandboxes/{id}/processes", get(processes))
         // v3 lifecycle (§3a). Synchronous: the verb returns once the state changed.
-        .route("/sandboxes/{id}/stop", post(stop_h))
-        .route("/sandboxes/{id}/start", post(start_h))
-        .route("/sandboxes/{id}/pause", post(pause_h))
-        .route("/sandboxes/{id}/resume", post(resume_h))
-        .route("/sandboxes/{id}/archive", post(archive_h))
         .route("/sandboxes/{id}/preview", post(create_preview))
-        .route("/snapshots", post(create_snapshot).get(list_snapshots))
-        .route("/snapshots/{name}", get(get_snapshot).put(update_snapshot).delete(delete_snapshot))
         .route("/snapshots/{name}/scan", post(scan_snapshot))
         // The WebSocket routes are named explicitly; everything else under
         // /agent/ is plain HTTP.
@@ -938,6 +970,7 @@ async fn create_inner(st: AppState, headers: HeaderMap, body: axum::body::Bytes)
         backend,
         last_activity: AtomicI64::new(now_ms()),
         in_flight: Default::default(),
+        max_hold_secs: st.cfg.max_hold_secs,
         reaping: Default::default(),
         ttl_secs: req.ttl_secs.unwrap_or(st.cfg.ttl_secs),
     });
@@ -1054,6 +1087,16 @@ fn state_name(s: SandboxState) -> String {
 /// timers go through it, so an `auto_stop` is exactly an API `stop` with a
 /// different `reason` on the event.
 async fn transition(st: &AppState, l: &Arc<Live>, verb: Verb, reason: &str) -> anyhow::Result<()> {
+    transition_with(st, l, verb, reason, None).await
+}
+
+async fn transition_with(
+    st: &AppState,
+    l: &Arc<Live>,
+    verb: Verb,
+    reason: &str,
+    detail: Option<String>,
+) -> anyhow::Result<()> {
     let _guard = l.op.lock().await;
     let (id, from) = (l.sb.id.clone(), l.state());
     // There are no request headers behind a timer, a wake or a shutdown, but the
@@ -1126,16 +1169,17 @@ async fn transition(st: &AppState, l: &Arc<Live>, verb: Verb, reason: &str) -> a
     l.last_activity.store(now_ms(), Ordering::Relaxed);
     let _ = st.persist(l);
     let ms = started.elapsed().as_millis() as u64;
-    st.emit(&id, &corr, ty, json!({"reason": reason, "duration_ms": ms}));
+    let mut data = json!({"reason": reason, "duration_ms": ms});
+    if let Some(d) = detail {
+        data["detail"] = d.into();
+    }
+    st.emit(&id, &corr, ty, data);
     tracing::info!(sandbox_id = %id, from = %state_name(from), to = %state_name(to), reason, ms, "lifecycle");
     Ok(())
 }
 
 /// A client disconnect must not cancel a stop halfway, or the reaper reports a death.
 async fn transition_for_client(st: &AppState, l: &Arc<Live>, verb: Verb, reason: &'static str) -> anyhow::Result<()> {
-    if l.backend.name() != "kubernetes" {
-        return transition(st, l, verb, reason).await;
-    }
     let (st, l) = (st.clone(), l.clone());
     tokio::spawn(async move { transition(&st, &l, verb, reason).await }).await?
 }
@@ -1316,7 +1360,7 @@ async fn died(st: &AppState, l: &Arc<Live>) -> bool {
     }
     let session = Corr { pi_session: l.pi_session.clone(), tool_call_id: String::new() };
     let (only, commands) = {
-        let work = l.in_flight.lock().expect("in flight");
+        let work = &l.in_flight.lock().expect("in flight").work;
         let only = (work.len() == 1).then(|| work.values().next().map(|w| w.corr.clone())).flatten();
         let commands: Vec<_> = work.values().filter_map(|w| Some((w.corr.clone(), w.command?))).collect();
         (only.filter(|c| !c.tool_call_id.is_empty()).unwrap_or(session), commands)
@@ -1381,6 +1425,11 @@ async fn guest_gone(st: &AppState, busy: Option<&InFlight>) -> Option<String> {
     })
 }
 
+/// Completes `work` even when the client disconnects.
+async fn uncut(work: impl std::future::Future<Output = Response> + Send + 'static) -> Response {
+    tokio::spawn(work).await.unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())
+}
+
 async fn guest_failed(st: &AppState, busy: Option<&InFlight>, e: &anyhow::Error) -> (String, Response) {
     match guest_gone(st, busy).await {
         Some(why) => (why.clone(), (StatusCode::BAD_GATEWAY, Json(json!({"error": why}))).into_response()),
@@ -1431,11 +1480,20 @@ async fn reap(st: &AppState, now: i64) -> Vec<tokio::task::JoinHandle<()>> {
     free.map(|l| {
         let st = st.clone();
         tokio::spawn(async move {
-            reap_one(&st, &l, now).await;
-            l.reaping.store(false, Ordering::Release);
+            let l = Reaping(l);
+            reap_one(&st, &l.0, now).await;
         })
     })
     .collect()
+}
+
+/// Returns the sandbox to the next tick, also after a panic.
+struct Reaping(Arc<Live>);
+
+impl Drop for Reaping {
+    fn drop(&mut self) {
+        self.0.reaping.store(false, Ordering::Release);
+    }
 }
 
 async fn reap_one(st: &AppState, l: &Arc<Live>, now: i64) {
@@ -1458,15 +1516,21 @@ async fn reap_one(st: &AppState, l: &Arc<Live>, now: i64) {
     ) else {
         return;
     };
+    let detail = (matches!(reason, "auto_stop" | "idle_ttl") && l.over_hold(now))
+        .then(|| format!("work in flight held the sandbox for more than {} s", l.max_hold_secs));
     match verb {
         None => {
-            tracing::info!(sandbox_id = %l.sb.id, reason, "timer expired; destroying");
-            destroy_inner(st, &l.sb.id, reason).await;
+            tracing::info!(sandbox_id = %l.sb.id, reason, detail, "timer expired; destroying");
+            let mut data = json!({"reason": reason});
+            if let Some(d) = detail {
+                data["detail"] = d.into();
+            }
+            destroy_with(st, &l.sb.id, data).await;
         }
         // Do not make `max_age` wait behind another verb.
         Some(_) if l.op.try_lock().is_err() => {}
         Some(v) => {
-            if let Err(e) = transition(st, l, v, reason).await {
+            if let Err(e) = transition_with(st, l, v, reason, detail).await {
                 tracing::warn!(sandbox_id = %l.sb.id, error = %format!("{e:#}"), ?v, "timer transition failed");
                 // A stop that cannot snapshot must not be retried every
                 // 5 s forever; the idle TTL still ends the sandbox.
@@ -1801,7 +1865,7 @@ async fn preview_proxy(State(st): State<AppState>, req: Request) -> Response {
     let pq = if query.is_empty() { format!("/{agent_path}") } else { format!("/{agent_path}?{query}") };
     match send(&st, &conn, token.as_deref(), &pq, Request::from_parts(parts, body)).await {
         Ok(r) => held(r, busy),
-        Err(e) => guest_failed(&st, busy.as_ref(), &e).await.1,
+        Err(e) => uncut(async move { guest_failed(&st, busy.as_ref(), &e).await.1 }).await,
     }
 }
 
@@ -1922,19 +1986,34 @@ fn stream_events(st: AppState, a: Auth, only: Option<String>, ws: WebSocketUpgra
         let (mut tx, mut client) = sock.split();
         let mut closing = st.closing.subscribe();
         let gone_after = st.ws_ping * 2;
-        let mut heard = tokio::time::Instant::now();
-        let mut tick = tokio::time::interval_at(heard + st.ws_ping, st.ws_ping);
+        // Time of the oldest unanswered ping.
+        let mut asked: Option<tokio::time::Instant> = None;
+        let mut absent = 0;
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + st.ws_ping, st.ws_ping);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let (msg, last) = tokio::select! {
                 biased;
                 m = client.next() => match m {
                     // The next read after a Close sends the answer.
                     Some(Ok(_)) => {
-                        heard = tokio::time::Instant::now();
+                        asked = None;
                         continue;
                     }
                     _ => return,
                 },
+                // Send before the events, because a backlog can take longer than a ping.
+                _ = tick.tick() => {
+                    // The last event comes after the backend is done, so check more than once.
+                    match &only {
+                        Some(id) if st.live_get(id).await.is_none() => absent += 1,
+                        _ => absent = 0,
+                    }
+                    if (absent > 1 && rx.is_empty()) || asked.is_some_and(|t| t.elapsed() >= gone_after) {
+                        break;
+                    }
+                    (AxMsg::Ping(Default::default()), false)
+                }
                 ev = rx.recv() => {
                     let ev = match ev {
                         Ok(ev) => ev,
@@ -1952,20 +2031,14 @@ fn stream_events(st: AppState, a: Auth, only: Option<String>, ws: WebSocketUpgra
                     let Ok(txt) = serde_json::to_string(&ev) else { continue };
                     (AxMsg::Text(txt.into()), only.is_some() && ev.r#type == EventType::SandboxDestroyed)
                 }
-                _ = tick.tick() => {
-                    let destroyed = match &only {
-                        Some(id) => st.live_get(id).await.is_none(),
-                        None => false,
-                    };
-                    if destroyed || heard.elapsed() >= gone_after {
-                        break;
-                    }
-                    (AxMsg::Ping(Default::default()), false)
-                }
                 _ = async { drop(closing.wait_for(|c| *c).await) } => break,
             };
+            let ping = matches!(msg, AxMsg::Ping(_));
             if !matches!(tokio::time::timeout(gone_after, tx.send(msg)).await, Ok(Ok(()))) {
                 return;
+            }
+            if ping {
+                asked = asked.or_else(|| Some(tokio::time::Instant::now()));
             }
             if last {
                 break;
@@ -2082,6 +2155,16 @@ async fn pump_guest_events(st: &AppState, id: &str, mut stream: GuestEvents) {
                 }
                 ev.host_id = st.cfg.host_id.clone();
                 ev.sandbox_id = id.to_string();
+                // `died` must not report the end of this session command again.
+                if ev.r#type == EventType::ExecEnd {
+                    if let Some(l) = st.live_get(id).await {
+                        let mut hold = l.in_flight.lock().expect("in flight");
+                        let same = |w: &&mut Work| w.command.is_some() && w.corr.tool_call_id == ev.tool_call_id;
+                        if let Some(w) = hold.work.values_mut().find(same) {
+                            w.command = None;
+                        }
+                    }
+                }
                 // v5.1 §1: the guest pushes its own usage while an exec is
                 // live. Taking it here is what makes `SandboxInfo.usage`
                 // follow a burst instead of waiting for the 5 s pull, which
@@ -2253,12 +2336,16 @@ async fn agent_http(
     let resp = match send(&st, &conn, token.as_deref(), &pq, req).await {
         Ok(r) => r,
         Err(e) => {
-            let (why, answer) = guest_failed(&st, busy.as_ref(), &e).await;
-            st.emit(&id, &corr, EventType::Error, json!({"msg": why}));
-            if method == axum::http::Method::POST && (rest == "exec" || session.is_some()) {
-                exec_cut(&st, &id, &corr, started.elapsed().as_millis() as i64, &why);
-            }
-            return answer;
+            let exec = method == axum::http::Method::POST && (rest == "exec" || session.is_some());
+            let failed = async move {
+                let (why, answer) = guest_failed(&st, busy.as_ref(), &e).await;
+                st.emit(&id, &corr, EventType::Error, json!({"msg": why}));
+                if exec {
+                    exec_cut(&st, &id, &corr, started.elapsed().as_millis() as i64, &why);
+                }
+                answer
+            };
+            return uncut(failed).await;
         }
     };
 
@@ -3102,6 +3189,7 @@ mod tests {
             backend: st.pool.backend().clone(),
             last_activity: AtomicI64::new(now_ms()),
             in_flight: Default::default(),
+            max_hold_secs: st.cfg.max_hold_secs,
             reaping: Default::default(),
             ttl_secs: 3600,
             name: id.into(),
@@ -4005,7 +4093,7 @@ mod tests {
         shutdown(&st).await;
 
         let table: HashMap<String, crate::livetable::LiveRecord> =
-            crate::livetable::load_all(&st.cfg).0.into_iter().map(|r| (r.id.clone(), r)).collect();
+            crate::livetable::load_all(&st.cfg).records.into_iter().map(|r| (r.id.clone(), r)).collect();
         let parked = table.get("sbx_park").expect("the running sandbox is parked, not destroyed");
         assert_eq!(parked.state, SandboxState::Stopped);
         assert!(parked.resume_on_start, "and the next start restores it");
@@ -4097,7 +4185,7 @@ mod tests {
             a.claims.remove(&pod_name(&lost));
         }
 
-        let records = crate::livetable::load_all(&st.cfg).0;
+        let records = crate::livetable::load_all(&st.cfg).records;
         let claims = next.claims(&records).await.unwrap();
         let (adopt, gone) = crate::livetable::plan(&st.cfg, records, |_| false, |id| claims.contains(&pod_name(id)));
         assert_eq!(gone.iter().map(|r| &r.id).collect::<Vec<_>>(), [&lost]);
@@ -4185,13 +4273,13 @@ mod tests {
         );
         assert_eq!(api.lock().unwrap().claims.keys().collect::<Vec<_>>(), [&pod_name(&kept)]);
         assert!(api.lock().unwrap().pods.is_empty());
-        assert_eq!(crate::livetable::load_all(&st.cfg).0[0].state, SandboxState::Stopped);
+        assert_eq!(crate::livetable::load_all(&st.cfg).records[0].state, SandboxState::Stopped);
 
         evicted.store(false, Ordering::SeqCst);
         assert!(agent_conn(&st, &kept).await.is_ok(), "use brings it back");
         assert_eq!(st.live_get(&kept).await.unwrap().state(), SandboxState::Ready);
 
-        let records = crate::livetable::load_all(&st.cfg).0;
+        let records = crate::livetable::load_all(&st.cfg).records;
         assert_eq!((records.len(), records[0].state), (1, SandboxState::Ready));
         let claims = next.claims(&records).await.unwrap();
         let (adopt, lost) = crate::livetable::plan(&st.cfg, records, |_| false, |id| claims.contains(&pod_name(id)));
@@ -4202,13 +4290,13 @@ mod tests {
         let st = state_with("api-k8s-crash", Caps { vm: true, ..Default::default() }, next.clone());
         assert!(st.adopt(&adopt[0], next).await);
         assert_eq!(st.live_get(&kept).await.unwrap().state(), SandboxState::Stopped);
-        assert_eq!(crate::livetable::load_all(&st.cfg).0[0].state, SandboxState::Stopped, "and on disk");
+        assert_eq!(crate::livetable::load_all(&st.cfg).records[0].state, SandboxState::Stopped, "and on disk");
         assert!(agent_conn(&st, &kept).await.is_ok());
 
         api.lock().unwrap().fail_deletes(2);
         shutdown(&st).await;
         assert_eq!(api.lock().unwrap().claims.len(), 1);
-        assert_eq!(crate::livetable::load_all(&st.cfg).0.len(), 1);
+        assert_eq!(crate::livetable::load_all(&st.cfg).records.len(), 1);
         let _ = std::fs::remove_dir_all(&st.cfg.state_dir);
     }
 
@@ -4263,7 +4351,7 @@ mod tests {
             assert_eq!((a.pods.len(), a.claims.len()), (0, 1));
         }
         assert!(!wake.await.unwrap());
-        let left = crate::livetable::load_all(&st.cfg).0;
+        let left = crate::livetable::load_all(&st.cfg).records;
         assert_eq!((left.len(), left[0].state), (1, SandboxState::Stopped));
         let _ = std::fs::remove_dir_all(&st.cfg.state_dir);
     }
@@ -4300,7 +4388,7 @@ mod tests {
 
         assert_eq!(resume_parked(&st, &["sbx_res".to_string()]).await, 1);
         assert_eq!(l.state(), SandboxState::Ready);
-        let back = crate::livetable::load_all(&st.cfg).0;
+        let back = crate::livetable::load_all(&st.cfg).records;
         assert_eq!(back.len(), 1);
         assert!(!back[0].resume_on_start, "a started sandbox is no longer parked");
         // An id that did not come back at all is skipped, not a panic.
@@ -4732,7 +4820,7 @@ mod tests {
             let _async = InFlight::new(&live, &Corr { pi_session: "s1".into(), tool_call_id: "tc0".into() }, Some(1));
             let only = reason == "OOMKilled" && storage;
             if only {
-                live.in_flight.lock().unwrap().clear();
+                live.in_flight.lock().unwrap().work.clear();
             }
             let auth = Auth { admin: true, sandbox: None };
             let r = agent_http(State(st.clone()), auth, Path((id.clone(), "exec".into())), req).await;
@@ -4943,5 +5031,231 @@ mod tests {
         assert_eq!(route_env(Some(&ic), &asked, proto::Trust::Untrusted, "/d"), (asked.clone(), None));
         assert_eq!(route_env(None, &asked, proto::Trust::Trusted, "/d"), (asked.clone(), None));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_hang_up_while_a_death_is_handled_does_not_cut_it() {
+        use crate::backend::kubernetes::tests as fake;
+        let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let d = dead.clone();
+        let status = move |_: &serde_json::Value, _| match d.load(Ordering::SeqCst) {
+            true => json!({"phase": "Failed", "containerStatuses":
+                           [{"name": "sandbox", "state": {"terminated": {"exitCode": 137, "reason": "OOMKilled"}}}]}),
+            false => fake::running(),
+        };
+        let (k, api) = fake::fake_cluster_with(status, |k| k.storage_class = "local-path".into(), 200).await;
+        let st = on_cluster("api-k8s-cut", k);
+        let r = create_inner(st.clone(), HeaderMap::new(), json!({"template": "base"}).to_string().into()).await;
+        let id = serde_json::from_str::<CreateSandboxResp>(&reply(r).await.1).unwrap().id;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let guest = Connector::Tcp(l.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let _ = tokio::io::AsyncReadExt::read(&mut s, &mut [0u8; 4096]).await;
+                dead.store(true, Ordering::SeqCst);
+            }
+        });
+        let old = st.live.lock().await.remove(&id).unwrap();
+        let sb = Sandbox { connector: guest.clone(), ..old.sb.clone() };
+        let live = live_at(&st, &id, guest, None, None, "s1").await;
+        st.live.lock().await.remove(&id);
+        let mut live = Arc::into_inner(live).unwrap();
+        (live.sb, live.backend) = (sb, old.backend.clone());
+        let live = Arc::new(live);
+        st.live.lock().await.insert(id.clone(), live.clone());
+
+        let mut rx = st.bus.subscribe();
+        let exec = || {
+            Request::builder()
+                .method("POST")
+                .header(proto::HDR_PI_SESSION, "s1")
+                .header(proto::HDR_TOOL_CALL_ID, "tc1")
+                .body(axum::body::Body::from(json!({"cmd": "hog", "cwd": "/w"}).to_string()))
+                .unwrap()
+        };
+        let auth = || Auth { admin: true, sandbox: None };
+        api.lock().unwrap().fail_deletes(2);
+        let call = agent_http(State(st.clone()), auth(), Path((id.clone(), "exec".into())), exec());
+        let cut = tokio::time::timeout(std::time::Duration::from_millis(120), call).await;
+        assert!(cut.is_err(), "the request was still in died() when the client left");
+        eventually("stopped", || async { live.state() == SandboxState::Stopped }).await;
+        let (mut alerts, mut ends) = (0, 0);
+        let traced = async {
+            while ends == 0 {
+                match rx.recv().await.unwrap().r#type {
+                    EventType::SecurityAlert => alerts += 1,
+                    EventType::ExecEnd => ends += 1,
+                    _ => {}
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), traced).await.expect("no exec.end");
+        assert_eq!((alerts, ends), (1, 1));
+
+        live.set_state(SandboxState::Ready);
+        reaped(&st, now_ms()).await;
+        assert_eq!((live.state(), api.lock().unwrap().pods.len()), (SandboxState::Stopped, 0));
+        let _ = std::fs::remove_dir_all(&st.cfg.state_dir);
+    }
+
+    #[tokio::test]
+    async fn a_slow_client_that_reads_keeps_its_event_stream_through_a_backlog() {
+        let (mut st, _, _) = served("ws-busy").await;
+        st.ws_ping = std::time::Duration::from_millis(200);
+        let api = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = api.local_addr().unwrap();
+        let app = router(st.clone());
+        tokio::spawn(async move { axum::serve(api, app).await.unwrap() });
+        let base = st.bus.receiver_count();
+        let mut ws = dial(&st, addr, "/events/ws").await;
+        eventually("subscribed", || async { st.bus.receiver_count() > base }).await;
+        // Big events arrive faster than the client reads, for more than two pings.
+        let bus = st.bus.clone();
+        let feed = tokio::spawn(async move {
+            let blob = "x".repeat(256 * 1024);
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+            while std::time::Instant::now() < until {
+                let _ = bus.send(new_event("h", "sbx_b", &Corr::default(), EventType::FileRead, json!({"b": blob})));
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        });
+        let started = std::time::Instant::now();
+        let (mut events, mut pings) = (0, 0);
+        while started.elapsed() < std::time::Duration::from_secs(5) {
+            match tokio::time::timeout(std::time::Duration::from_millis(500), ws.next()).await {
+                Ok(Some(Ok(TgMsg::Text(_)))) => events += 1,
+                Ok(Some(Ok(TgMsg::Ping(_)))) => pings += 1,
+                Ok(Some(Ok(TgMsg::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => {
+                    panic!("closed after {:?}, {events} events and {pings} pings", started.elapsed())
+                }
+                _ => {}
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        feed.abort();
+        assert!(events > 10 && pings > 5, "{events} events, {pings} pings");
+    }
+
+    #[tokio::test]
+    async fn work_holds_the_timers_for_at_most_the_cap() {
+        let (st, _, addr) = served("max-hold").await;
+        let conn = st.live_get("sbx_b").await.unwrap().sb.connector.clone();
+        let hour = |n: i64| now_ms() + n * HOUR + 1000;
+        for (cap, stop) in [(43_200, Some(0)), (43_200, None), (0, None)] {
+            let l = live_at(&st, "sbx_b", conn.clone(), None, None, "").await;
+            st.live.lock().await.remove("sbx_b");
+            let l = Arc::new(Live {
+                max_hold_secs: cap,
+                auto_stop_secs: stop.or(Some(1800)),
+                ..Arc::into_inner(l).unwrap()
+            });
+            st.live.lock().await.insert("sbx_b".into(), l.clone());
+            let mut rx = st.bus.subscribe();
+            let shell = dial(&st, addr, "/sandboxes/sbx_b/agent/exec/ws").await;
+            holds(&l, 1).await;
+            reaped(&st, hour(11)).await;
+            assert_eq!((l.state(), l.idle_secs(hour(11))), (SandboxState::Ready, 0), "under the cap");
+            reaped(&st, hour(if cap == 0 { 10_000 } else { 12 })).await;
+            let mut ended = Vec::new();
+            while let Ok(e) = rx.try_recv() {
+                if matches!(e.r#type, EventType::SandboxStopped | EventType::SandboxDestroyed) {
+                    ended.push((e.r#type, e.data["reason"].clone(), e.data["detail"].clone()));
+                }
+            }
+            let why = json!("work in flight held the sandbox for more than 43200 s");
+            match (cap, stop) {
+                (0, _) => assert_eq!((l.state(), ended.len()), (SandboxState::Ready, 0)),
+                (_, None) => assert_eq!(ended, [(EventType::SandboxStopped, json!("auto_stop"), why)]),
+                _ => assert_eq!(ended, [(EventType::SandboxDestroyed, json!("idle_ttl"), why)]),
+            }
+            drop(shell);
+            holds(&l, 0).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_gap_in_the_work_starts_the_cap_again() {
+        let st = state();
+        let l = live_for(&st, "sbx_gap").await;
+        let first = InFlight::new(&l, &Corr::default(), None);
+        l.in_flight.lock().unwrap().since -= 13 * HOUR;
+        l.state.lock().unwrap().1 -= 13 * HOUR;
+        let second = InFlight::new(&l, &Corr::default(), None);
+        drop(first);
+        assert!(l.over_hold(now_ms()), "the second overlaps the first");
+        assert!(l.idle_secs(now_ms()) < 60, "but it was used just now");
+        drop(second);
+        let _third = InFlight::new(&l, &Corr::default(), None);
+        assert!(!l.over_hold(now_ms()));
+    }
+
+    #[tokio::test]
+    async fn a_client_that_hangs_up_does_not_cut_a_delete() {
+        use crate::backend::kubernetes::tests as fake;
+        let (k, api) = fake::fake_cluster(|_, _| fake::running()).await;
+        let st = on_cluster("api-k8s-cut-delete", k);
+        let r = create_inner(st.clone(), HeaderMap::new(), json!({"template": "base"}).to_string().into()).await;
+        let id = serde_json::from_str::<CreateSandboxResp>(&reply(r).await.1).unwrap().id;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let app = router(st.clone());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        api.lock().unwrap().fail_deletes(1);
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let head =
+            format!("DELETE /sandboxes/{id} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\n\r\n", st.cfg.token);
+        tokio::io::AsyncWriteExt::write_all(&mut s, head.as_bytes()).await.unwrap();
+        eventually("the delete starts", || async { st.live_get(&id).await.is_none() }).await;
+        drop(s);
+        eventually("claim and record go", || async {
+            !api.lock().unwrap().claims.keys().any(|c| c.contains(&crate::backend::kubernetes::pod_name(&id)))
+                && !crate::livetable::load_all(&st.cfg).records.iter().any(|r| r.id == id)
+        })
+        .await;
+        let _ = std::fs::remove_dir_all(&st.cfg.state_dir);
+    }
+
+    #[tokio::test]
+    async fn a_reaper_task_that_panics_gives_its_sandbox_back() {
+        let st = state();
+        let l = live_for(&st, "sbx_panic").await;
+        l.reaping.store(true, Ordering::Release);
+        let held = Reaping(l.clone());
+        let r = tokio::spawn(async move {
+            let _held = held;
+            panic!("on purpose");
+        });
+        assert!(r.await.is_err() && !l.reaping.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn an_async_command_that_the_guest_reported_is_not_ended_twice() {
+        use agent_core::{rules::Rules, serve, spawn::Hardened, Ctx};
+        let guest = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let conn = Connector::Tcp(guest.local_addr().unwrap());
+        let bus = serve::bus();
+        let ctx =
+            Ctx::new(Hardened::default(), serve::emitter(&bus, "h", "sbx_twice"), Rules::guest("/tmp", "/tmp/nohome"));
+        let app = serve::app(ctx.clone(), bus);
+        tokio::spawn(async move { axum::serve(guest, app).await.unwrap() });
+        let st = state();
+        let l = live_at(&st, "sbx_twice", conn.clone(), None, None, "").await;
+        let events = dial_guest_events("sbx_twice", &conn, None).await.unwrap();
+        let mut rx = st.bus.subscribe();
+        let pump = tokio::spawn({
+            let st = st.clone();
+            async move { pump_guest_events(&st, "sbx_twice", events).await }
+        });
+        let corr = |t: &str| Corr { pi_session: "s".into(), tool_call_id: t.into() };
+        let _ended = InFlight::new(&l, &corr("tc1"), Some(1));
+        let _runs = InFlight::new(&l, &corr("tc2"), Some(1));
+        ctx.ev.emit(&corr("tc1"), EventType::ExecEnd, json!({"exit": 0}));
+        while rx.recv().await.unwrap().r#type != EventType::ExecEnd {}
+        let left: Vec<_> = {
+            let hold = l.in_flight.lock().unwrap();
+            hold.work.values().filter(|w| w.command.is_some()).map(|w| w.corr.tool_call_id.clone()).collect()
+        };
+        assert_eq!(left, ["tc2"], "`died` reports these only");
+        pump.abort();
     }
 }

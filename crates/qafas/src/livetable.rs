@@ -8,7 +8,7 @@
 //!
 //! Never store the agent token here, because a record is a plain file.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -151,37 +151,54 @@ pub fn forget(cfg: &Config, id: &str) -> std::io::Result<()> {
     }
 }
 
-/// `false` when a record could not be read.
-pub fn load_all(cfg: &Config) -> (Vec<LiveRecord>, bool) {
+pub struct Loaded {
+    pub records: Vec<LiveRecord>,
+    /// Ids whose record was moved aside.
+    pub aside: BTreeSet<String>,
+    /// `false`: unreadable directory, so more records can exist.
+    pub complete: bool,
+}
+
+const ASIDE: &str = ".json.corrupt-";
+
+pub fn load_all(cfg: &Config) -> Loaded {
     let d = dir(cfg);
-    let (mut out, mut complete) = (Vec::new(), true);
+    let mut out = Loaded { records: Vec::new(), aside: BTreeSet::new(), complete: true };
     let entries = match std::fs::read_dir(&d) {
         Ok(rd) => rd,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (out, true),
         Err(e) => {
-            tracing::error!(dir = %d.display(), error = %e, "sandbox records are unreadable");
-            return (out, false);
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::error!(dir = %d.display(), error = %e, "sandbox records are unreadable");
+                out.complete = false;
+            }
+            return out;
         }
     };
     for e in entries {
-        let read = e.and_then(|e| {
-            let p = e.path();
-            if p.extension().is_none_or(|x| x != "json") {
-                return Ok(None);
-            }
-            let bad = |e: std::io::Error| std::io::Error::other(format!("{}: {e}", p.display()));
-            let text = std::fs::read_to_string(&p).map_err(bad)?;
-            serde_json::from_str(&text).map(Some).map_err(|e| bad(e.into()))
-        });
+        let Ok(e) =
+            e.inspect_err(|e| tracing::error!(dir = %d.display(), error = %e, "sandbox records are unreadable"))
+        else {
+            out.complete = false;
+            continue;
+        };
+        let name = e.file_name().to_string_lossy().into_owned();
+        if let Some((id, _)) = name.split_once(ASIDE) {
+            out.aside.insert(id.to_string());
+            continue;
+        }
+        let Some(id) = name.strip_suffix(".json") else { continue };
+        let read = std::fs::read_to_string(e.path()).and_then(|s| Ok(serde_json::from_str(&s)?));
         match read {
-            Ok(r) => out.extend(r),
-            Err(e) => {
-                tracing::error!(error = %e, "unreadable sandbox record");
-                complete = false;
+            Ok(r) => out.records.push(r),
+            Err(why) => {
+                let to = d.join(format!("{id}{ASIDE}{}", agent_core::now_ms() / 1000));
+                let moved = std::fs::rename(e.path(), &to);
+                tracing::error!(error = %why, path = %to.display(), ?moved, "unreadable sandbox record moved aside");
+                out.aside.insert(id.to_string());
             }
         }
     }
-    (out, complete)
+    out
 }
 
 // ---- the Firecracker layout, here rather than in `backend::firecracker`,
@@ -296,8 +313,11 @@ mod tests {
         // An unreadable file is skipped, not fatal.
         std::fs::write(dir(&c).join("junk.json"), b"{nope").unwrap();
 
-        let (all, complete) = load_all(&c);
-        assert!(!complete, "the caller must not take what it lists for all there is");
+        let Loaded { records: all, aside, complete } = load_all(&c);
+        assert!(complete);
+        assert_eq!(aside.iter().collect::<Vec<_>>(), ["junk"]);
+        assert!(!dir(&c).join("junk.json").exists(), "moved aside");
+        assert_eq!(load_all(&c).aside, aside, "and still known at the next start");
         assert_eq!(all.len(), 1, "the junk record is skipped: {all:?}");
         let got = &all[0];
         assert_eq!(got.id, "sbx_a1");
@@ -321,7 +341,7 @@ mod tests {
         assert_eq!(old.trust, proto::Trust::Untrusted, "fail closed, never trusted by default");
 
         forget(&c, "sbx_a1").unwrap();
-        assert!(load_all(&c).0.is_empty());
+        assert!(load_all(&c).records.is_empty());
         forget(&c, "sbx_a1").unwrap(); // idempotent
         let _ = std::fs::remove_dir_all(&c.state_dir);
     }
@@ -331,22 +351,22 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let c = cfg("ro");
         let mut r = rec("sbx_a1", "kubernetes", SandboxState::Stopped);
-        assert!(load_all(&c).1, "no directory: there are no records");
+        assert!(load_all(&c).complete, "no directory: there are no records");
         write_rec(&c, &r).unwrap();
         // A directory in place of the temp file also fails for root.
         let tmp = dir(&c).join(".sbx_a1.json.tmp");
         std::fs::create_dir(&tmp).unwrap();
         r.name = "new".into();
         assert!(write_rec(&c, &r).is_err());
-        assert_eq!(load_all(&c).0[0].name, "sbx_a1");
+        assert_eq!(load_all(&c).records[0].name, "sbx_a1");
         std::fs::remove_dir(&tmp).unwrap();
         write_rec(&c, &r).unwrap();
-        assert_eq!(load_all(&c).0[0].name, "new");
+        assert_eq!(load_all(&c).records[0].name, "new");
         assert_eq!(std::fs::read_dir(dir(&c)).unwrap().count(), 1, "no temp file is left");
 
         if !nix::unistd::geteuid().is_root() {
             std::fs::set_permissions(dir(&c), PermissionsExt::from_mode(0o000)).unwrap();
-            let (all, complete) = load_all(&c);
+            let Loaded { records: all, complete, .. } = load_all(&c);
             std::fs::set_permissions(dir(&c), PermissionsExt::from_mode(0o700)).unwrap();
             assert!(all.is_empty() && !complete);
         }

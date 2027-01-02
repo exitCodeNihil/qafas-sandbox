@@ -102,6 +102,8 @@ pub struct Kubernetes {
     pub records_missing: AtomicBool,
     lease: lease::Lease,
     dead: Mutex<HashMap<String, Option<String>>>,
+    /// Allows one check per pod at a time, and keeps the answer until a new pod.
+    looks: Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Option<String>>>>>,
     stopping: tokio::sync::watch::Sender<bool>,
     agent_port: u16,
     unschedulable_wait: Duration,
@@ -308,6 +310,7 @@ impl Kubernetes {
             records_missing: Default::default(),
             lease: Default::default(),
             dead: Default::default(),
+            looks: Default::default(),
             stopping: tokio::sync::watch::channel(false).0,
             agent_port: proto::GUEST_AGENT_PORT,
             unschedulable_wait: UNSCHEDULABLE_WAIT,
@@ -332,8 +335,7 @@ impl Kubernetes {
             let (status, after, reply) = tokio::time::timeout(left, self.exchange(method, path, body))
                 .await
                 .map_err(|_| anyhow::anyhow!("kubernetes API {} did not answer", self.k8s.api_url))??;
-            // Names are random, so a 409 after a 5xx means that the first POST succeeded.
-            if unsure && method == "POST" && status == 409 {
+            if unsure && method == "POST" && status == 409 && self.made(path, body, &reply).await {
                 return Ok((201, Bytes::new()));
             }
             let pause = after.map_or(wait, |a| a.max(wait));
@@ -344,6 +346,21 @@ impl Kubernetes {
             tokio::time::sleep(pause).await;
             wait = (wait * 2).min(Duration::from_secs(2));
         }
+    }
+
+    /// Whether a 409 after a 5xx means that the first POST made this object.
+    async fn made(&self, path: &str, sent: Option<&Value>, reply: &[u8]) -> bool {
+        let refused: Value = serde_json::from_slice(reply).unwrap_or_default();
+        let Some(meta) = sent.map(|s| &s["metadata"]).filter(|_| refused["reason"] == "AlreadyExists") else {
+            return false;
+        };
+        let at = format!("{path}/{}", meta["name"].as_str().unwrap_or_default());
+        let Ok(Ok((200, _, there))) = tokio::time::timeout(CALL_TIMEOUT, self.exchange("GET", &at, None)).await else {
+            return false;
+        };
+        let there: Value = serde_json::from_slice(&there).unwrap_or_default();
+        let ours = meta["labels"].as_object().filter(|l| !l.is_empty());
+        ours.is_some_and(|l| l.iter().all(|(k, v)| there["metadata"]["labels"][k] == *v))
     }
 
     async fn exchange(
@@ -419,6 +436,15 @@ impl Kubernetes {
 
     pub fn holds(&self, id: &str) -> bool {
         self.volumes.lock().unwrap().contains(&pod_name(id))
+    }
+
+    /// Keep claims of moved records, because an operator can want the files.
+    pub fn keep_claims(&self, ids: &std::collections::BTreeSet<String>) {
+        for id in ids {
+            let claim = pod_name(id);
+            tracing::warn!(sandbox_id = %id, %claim, "its record is corrupt; a volume claim of this name is never swept");
+            self.volumes.lock().unwrap().insert(claim);
+        }
     }
 
     /// Call this before the first `reconcile_pods`.
@@ -547,6 +573,8 @@ impl Kubernetes {
 
     async fn remove(&self, name: &str) -> anyhow::Result<()> {
         self.table.lock().unwrap().remove(name);
+        self.pods.ended.lock().unwrap().remove(name);
+        self.looks.lock().unwrap().remove(name);
         self.owned.lock().unwrap().remove(name);
         self.delete(PODS, name).await.map(|_| ())
     }
@@ -870,12 +898,14 @@ impl Kubernetes {
             table.retain(|_, held| *held != ip);
             table.insert(name.to_string(), ip);
         }
+        self.pods.ended.lock().unwrap().remove(name);
         let connector = self.connector(name);
         super::wait_healthy(&connector, Duration::from_secs(30)).await?;
         let mut owned = self.owned.lock().unwrap();
         if let Some(served) = owned.get_mut(name) {
             *served = Some(Instant::now());
             self.dead.lock().unwrap().remove(name);
+            self.looks.lock().unwrap().remove(name);
         }
         drop(owned);
         Ok((connector, ip))
@@ -1079,6 +1109,7 @@ impl Backend for Kubernetes {
         let name = pod_name(&sb.id);
         Box::pin(async move {
             self.end(&name).await?;
+            self.pods.ended.lock().unwrap().insert(name.clone());
             self.owned.lock().unwrap().remove(&name);
             Ok(())
         })
@@ -1150,9 +1181,12 @@ impl Backend for Kubernetes {
         })
     }
 
+    /// A running sandbox without its pod has lost it.
     fn alive(&self, sb: &Sandbox) -> BoxFut<'_, bool> {
-        let dead = self.dead.lock().unwrap().contains_key(&pod_name(&sb.id));
-        Box::pin(async move { !dead })
+        let name = pod_name(&sb.id);
+        let owned = self.owned.lock().unwrap().contains_key(&name);
+        let alive = owned && !self.dead.lock().unwrap().contains_key(&name);
+        Box::pin(async move { alive })
     }
 
     /// Does not wait for the pod to go, because its node can be down.
@@ -1162,6 +1196,7 @@ impl Backend for Kubernetes {
             if !self.volumes.lock().unwrap().contains(&name) {
                 return false;
             }
+            self.pods.ended.lock().unwrap().insert(name.clone());
             self.owned.lock().unwrap().remove(&name);
             if let Err(e) = self.delete(PODS, &name).await {
                 tracing::warn!(error = %format!("{e:#}"), pod = %name, "could not remove a dead pod; the next reconcile tries again");
@@ -1177,35 +1212,52 @@ impl Backend for Kubernetes {
     fn why_gone<'a>(&'a self, sb: &'a Sandbox) -> BoxFut<'a, Option<String>> {
         let name = pod_name(&sb.id);
         Box::pin(async move {
-            let unnamed = || "Error".to_string();
-            let look = async {
-                loop {
-                    if let Some(why) = self.dead.lock().unwrap().get(&name).cloned() {
+            let look = self.looks.lock().unwrap().entry(name.clone()).or_default().clone();
+            let look_up = || async {
+                let found = tokio::time::timeout(Duration::from_secs(3), self.look_why(&name)).await;
+                found.ok().flatten()
+            };
+            let why = look.get_or_init(look_up).await.clone();
+            if why.is_none() {
+                // If it did not die, the next failure asks again.
+                let mut looks = self.looks.lock().unwrap();
+                if looks.get(&name).is_some_and(|l| Arc::ptr_eq(l, &look)) {
+                    looks.remove(&name);
+                }
+            }
+            why
+        })
+    }
+}
+
+impl Kubernetes {
+    async fn look_why(&self, name: &str) -> Option<String> {
+        let unnamed = || "Error".to_string();
+        let started = Instant::now();
+        loop {
+            if let Some(why) = self.dead.lock().unwrap().get(name).cloned() {
+                return Some(why.unwrap_or_else(unnamed));
+            }
+            match self.call("GET", &format!("{PODS}/{name}"), None).await {
+                Ok((404, _)) => return None,
+                Ok((200, body)) => {
+                    let pod: Value = serde_json::from_slice(&body).ok()?;
+                    if !pod["metadata"]["deletionTimestamp"].is_null() {
+                        return None;
+                    }
+                    if matches!(phase(&pod), Phase::Exited(_)) {
+                        let why = end_reason(&pod);
+                        if !matches!(self.owned.lock().unwrap().get(name), Some(Some(_))) {
+                            return None;
+                        }
+                        self.dead.lock().unwrap().insert(name.to_string(), why.clone());
                         return Some(why.unwrap_or_else(unnamed));
                     }
-                    match self.call("GET", &format!("{PODS}/{name}"), None).await {
-                        Ok((404, _)) => return None,
-                        Ok((200, body)) => {
-                            let pod: Value = serde_json::from_slice(&body).ok()?;
-                            if !pod["metadata"]["deletionTimestamp"].is_null() {
-                                return None;
-                            }
-                            if matches!(phase(&pod), Phase::Exited(_)) {
-                                let why = end_reason(&pod);
-                                if !matches!(self.owned.lock().unwrap().get(&name), Some(Some(_))) {
-                                    return None;
-                                }
-                                self.dead.lock().unwrap().insert(name.clone(), why.clone());
-                                return Some(why.unwrap_or_else(unnamed));
-                            }
-                        }
-                        _ => {}
-                    }
-                    tokio::time::sleep(POLL).await;
                 }
-            };
-            tokio::time::timeout(Duration::from_secs(3), look).await.ok().flatten()
-        })
+                _ => {}
+            }
+            tokio::time::sleep(pace(started)).await;
+        }
     }
 }
 
@@ -1483,6 +1535,8 @@ pub(crate) mod tests {
         busy: usize,
         node_down: Option<bool>,
         no_claims: bool,
+        /// The next pod POST returns 500, with or without a pod made.
+        lost_post: Option<&'static str>,
         pub posted_jobs: Vec<Value>,
         pub jobs: HashMap<String, Value>,
         pub job_status: Value,
@@ -1578,6 +1632,26 @@ pub(crate) mod tests {
                     ("POST", "") if post.is_some() => {
                         let (code, message) = post.unwrap();
                         (code, json!({"kind": "Status", "message": message}))
+                    }
+                    ("POST", "") if api.lost_post == Some("quota-409") => {
+                        (409, json!({"reason": "Conflict", "message": "the quota was changed"}))
+                    }
+                    ("POST", "") if api.lost_post == Some("exists") => {
+                        (409, json!({"reason": "AlreadyExists", "message": "already exists"}))
+                    }
+                    ("POST", "") if api.lost_post.is_some() => {
+                        let mut pod: Value = serde_json::from_slice(&body).unwrap();
+                        let name = pod["metadata"]["name"].as_str().unwrap().to_string();
+                        let how = api.lost_post.replace("exists").unwrap();
+                        match how {
+                            "quota" => api.lost_post = Some("quota-409"),
+                            "other" => pod["metadata"]["labels"]["qafas.dev/sandbox"] = json!("sbx_else"),
+                            _ => {}
+                        }
+                        if how != "quota" {
+                            api.pods.insert(name, (pod, 0));
+                        }
+                        (500, json!({"message": "etcd: request timed out"}))
                     }
                     ("POST", "") => {
                         let pod: Value = serde_json::from_slice(&body).unwrap();
@@ -1953,12 +2027,14 @@ pub(crate) mod tests {
         assert!(api.lock().unwrap().pods.is_empty(), "a stop ends when the pod is gone");
         assert_eq!(k.peer_ip(&sb), Some(old), "for its last egress events");
         k.reconcile().await;
-        assert!(k.alive(&sb).await, "a stopped sandbox is not a dead one");
+        assert!(k.dead.lock().unwrap().is_empty(), "a stopped sandbox is not a dead one");
+        assert!(!k.pods.table.lock().unwrap().is_empty() && k.pods.ended.lock().unwrap().contains("sbx-sbx-1"));
         assert_eq!(names(&api.lock().unwrap().claims), ["sbx-sbx-1"]);
 
         k.dead.lock().unwrap().insert("sbx-sbx-1".into(), None);
         k.start(&sb).await.unwrap();
         assert!(k.alive(&sb).await, "whatever a list made during the stop said");
+        assert!(k.pods.ended.lock().unwrap().is_empty());
         assert_eq!(api.lock().unwrap().pods["sbx-sbx-1"].0, first, "the same pod on the same claim");
         assert_eq!(k.peer_ip(&sb), "127.0.0.1".parse().ok());
         assert!(sb.connector.connect().await.is_ok());
@@ -2075,6 +2151,59 @@ pub(crate) mod tests {
         let e = k.start(&sb).await.unwrap_err().to_string();
         assert!(e.contains("pod sbx-sbx-1 is stuck on a node that does not answer"), "{e}");
         assert_eq!(api.lock().unwrap().claims.len(), 1, "its files stay");
+    }
+
+    #[tokio::test]
+    async fn a_409_after_a_lost_reply_counts_only_for_the_pod_that_we_made() {
+        for (how, want) in [("ours", ""), ("other", "already exists"), ("quota", "the quota was changed")] {
+            let (k, api) = fake_cluster(|_, _| running()).await;
+            api.lock().unwrap().lost_post = Some(how);
+            match k.create(spec("sbx_1")).await {
+                Ok(_) => assert_eq!(want, ""),
+                Err(e) => assert!(!want.is_empty() && e.to_string().contains(want), "{how}: {e:#}"),
+            }
+            assert_eq!(api.lock().unwrap().pods.len(), usize::from(how != "quota"), "{how}: not ours to remove");
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_calls_share_one_look_at_the_pod() {
+        let dead = Arc::new(AtomicBool::new(false));
+        let d = dead.clone();
+        let (k, api) = fake_cluster(move |_, _| match d.load(Ordering::SeqCst) {
+            true => json!({"phase": "Failed", "reason": "Evicted"}),
+            false => running(),
+        })
+        .await;
+        let sb = k.create(spec("sbx_1")).await.unwrap();
+        let gets = || api.lock().unwrap().count("GET");
+        let before = gets();
+        let all = futures_util::future::join_all((0..50).map(|_| k.why_gone(&sb)));
+        let (found, ()) = tokio::join!(all, async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            dead.store(true, Ordering::SeqCst);
+        });
+        assert!(found.iter().all(|w| w.as_deref() == Some("Evicted")), "{found:?}");
+        let asked = gets() - before;
+        assert!((2..=6).contains(&asked), "{asked} GETs for 50 callers");
+        assert_eq!(k.why_gone(&sb).await.as_deref(), Some("Evicted"));
+        assert_eq!(gets() - before, asked, "kept for this pod's life");
+
+        dead.store(false, Ordering::SeqCst);
+        k.start(&sb).await.unwrap();
+        assert!(k.looks.lock().unwrap().is_empty() && k.why_gone(&sb).await.is_none(), "a new pod, a new life");
+        assert!(k.looks.lock().unwrap().is_empty(), "no answer is not kept");
+    }
+
+    #[tokio::test]
+    async fn the_claim_of_a_corrupt_record_is_kept() {
+        let (k, api) = fake_cluster(|_, _| running()).await;
+        for id in ["sbx_bad", "sbx_orphan"] {
+            k.post(CLAIMS, &k.work_claim(&spec(id)).unwrap()).await.unwrap();
+        }
+        k.keep_claims(&["sbx_bad".to_string()].into());
+        k.reconcile_pods().await.unwrap();
+        assert_eq!(names(&api.lock().unwrap().claims), ["sbx-sbx-bad"]);
     }
 
     #[tokio::test]

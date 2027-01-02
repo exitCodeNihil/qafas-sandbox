@@ -231,13 +231,16 @@ async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
 
     // The persisted sandbox table, read before anything sweeps: it is the only
     // Read before any sweep: it says which jails, archives, claims and /30 slots have an owner.
-    let (records, complete) = livetable::load_all(&cfg);
-    if let (Some(k), false) = (&kube, complete) {
-        tracing::error!(
-            dir = %livetable::dir(&cfg).display(),
-            "not every sandbox record is readable; no volume claim is swept until a start that reads them all",
-        );
-        k.records_missing.store(true, std::sync::atomic::Ordering::Relaxed);
+    let livetable::Loaded { records, aside, complete } = livetable::load_all(&cfg);
+    if let Some(k) = &kube {
+        if !complete {
+            tracing::error!(
+                dir = %livetable::dir(&cfg).display(),
+                "sandbox records are unreadable; no volume claim is swept until a start that reads them",
+            );
+            k.records_missing.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        k.keep_claims(&aside);
     }
     let claims = match &kube {
         Some(k) => k.claims(&records).await?,
@@ -287,6 +290,7 @@ async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
     state.pool.load_warm(state.snapshots.warm_targets().await).await;
     state.tls_fingerprint = tls.as_ref().map(|t| t.fingerprint.clone()).unwrap_or_default();
     state.host_caps = doctor::host_caps(&cfg, &checks);
+    state.metrics.corrupt_records.store(aside.len() as u64, std::sync::atomic::Ordering::Relaxed);
 
     // Before any pod exists: start the egress proxy and prove that NetworkPolicy holds.
     if let Some(k) = &kube {
@@ -440,7 +444,7 @@ async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
         None => {
             use axum::serve::ListenerExt;
             let listener = tokio::net::TcpListener::bind(cfg.listen).await?.tap_io(|tcp| {
-                tune(tcp);
+                backend::tune(tcp);
             });
             let (grace_tx, grace_rx) = tokio::sync::oneshot::channel();
             let serve = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
@@ -466,26 +470,6 @@ async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Keepalive ends dead client connections, which else keep a sandbox awake.
-fn tune(tcp: &tokio::net::TcpStream) {
-    use std::os::fd::AsRawFd;
-    #[cfg(target_os = "macos")]
-    const IDLE: libc::c_int = libc::TCP_KEEPALIVE;
-    #[cfg(not(target_os = "macos"))]
-    const IDLE: libc::c_int = libc::TCP_KEEPIDLE;
-    let _ = tcp.set_nodelay(true);
-    for (level, name, value) in [
-        (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
-        (libc::IPPROTO_TCP, IDLE, 30),
-        (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 10),
-        (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3),
-    ] {
-        let value: libc::c_int = value;
-        let len = std::mem::size_of_val(&value) as libc::socklen_t;
-        unsafe { libc::setsockopt(tcp.as_raw_fd(), level, name, std::ptr::from_ref(&value).cast(), len) };
-    }
-}
-
 #[derive(Clone)]
 struct Tuned;
 
@@ -495,7 +479,7 @@ impl<S> axum_server::accept::Accept<tokio::net::TcpStream, S> for Tuned {
     type Future = std::future::Ready<std::io::Result<(Self::Stream, S)>>;
 
     fn accept(&self, tcp: Self::Stream, service: S) -> Self::Future {
-        tune(&tcp);
+        backend::tune(&tcp);
         std::future::ready(Ok((tcp, service)))
     }
 }

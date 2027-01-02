@@ -966,6 +966,7 @@ pub async fn serve(
     ctx: Arc<ProxyCtx>,
     ic: Arc<Intercept>,
     claim: Claim,
+    dns: String,
     host: String,
     port: u16,
     early: Vec<u8>,
@@ -974,12 +975,15 @@ pub async fn serve(
         Claim::Tunnel(i, ips) => (i, ips),
         Claim::Deny(reason, route) => {
             sock.write_all(FORBIDDEN).await?;
-            let data = json!({"host": host, "port": port, "bytes": 0, "route": route, "reason": reason});
+            let mut data = json!({"host": host, "port": port, "bytes": 0, "route": route, "reason": reason});
+            if !dns.is_empty() {
+                data["dns"] = json!(dns);
+            }
             crate::proxy::emit(&ctx, peer, EventType::EgressDeny, data).await;
             return Ok(());
         }
     };
-    let addrs = ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect();
+    let addrs = crate::proxy::dial_order(&ips, port);
     tunnel(sock, early, peer, ctx, ic, route, host, port, addrs).await
 }
 

@@ -83,6 +83,8 @@ pub struct Metrics {
     started: Started,
     pub tunnel: Arc<crate::tunnel::Stats>,
     pub state_unwritable: AtomicBool,
+    pub corrupt_records: AtomicU64,
+    overflowed: AtomicU64,
 }
 
 impl Metrics {
@@ -124,6 +126,10 @@ impl Metrics {
 
     pub fn guest_event_oversized(&self) {
         self.oversized.fetch_add(1, Relaxed);
+    }
+
+    pub fn overflowed(&self, n: u64) {
+        self.overflowed.fetch_add(n, Relaxed);
     }
 
     pub fn batch_dropped(&self) {
@@ -231,6 +237,11 @@ impl Metrics {
 
         s.push_str("# HELP sbx_state_write_failing 1 while sandbox records cannot be written to the state directory.\n# TYPE sbx_state_write_failing gauge\n");
         let _ = writeln!(s, "sbx_state_write_failing {}", u8::from(self.state_unwritable.load(Relaxed)));
+
+        s.push_str("# HELP sbx_state_corrupt_records Sandbox records moved aside because they were unreadable.\n# TYPE sbx_state_corrupt_records gauge\n");
+        let _ = writeln!(s, "sbx_state_corrupt_records {}", self.corrupt_records.load(Relaxed));
+        s.push_str("# HELP sbx_events_overflowed_total Events spooled because too many waited for the control plane.\n# TYPE sbx_events_overflowed_total counter\n");
+        let _ = writeln!(s, "sbx_events_overflowed_total {}", self.overflowed.load(Relaxed));
 
         if gauges.tunnel {
             let t = &self.tunnel;

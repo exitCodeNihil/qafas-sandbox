@@ -14,6 +14,7 @@ const RENEW: Duration = Duration::from_secs(10);
 const RETRY: Duration = Duration::from_secs(2);
 const ASK: Duration = Duration::from_secs(5);
 /// A change that starts in this time ends before another worker can take the lease.
+/// A worker frozen past its lease can overlap the new holder for up to RENEW + ASK.
 const SAFE: Duration = DURATION.saturating_sub(CALL_TIMEOUT);
 
 pub struct Lease {
