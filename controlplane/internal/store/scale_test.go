@@ -24,6 +24,9 @@ func TestHotQueriesUseAnIndex(t *testing.T) {
 		"key counts":          {keyCountsSQL, []any{"k", "-1 hours"}},
 		"metrics count":       {countSandboxesSQL, nil},
 		"sweep":               {sweepSandboxesSQL, []any{"2026-01-01", 10}},
+		"keep totals":         {keepTotalsSQL, []any{"2026-01-01", 10}},
+		"request_id":          {findRequestSQL, []any{"k", "r"}},
+		"unclaimed":           {`SELECT id FROM sandboxes WHERE host_id=? AND unclaimed_since IS NOT NULL AND state!='destroyed'`, []any{"h"}},
 		"sweep events":        {sweepEventsSQL, []any{"2026-01-01", 10}},
 		"list by state":       {`SELECT id FROM sandboxes WHERE state=?`, []any{"ready"}},
 		"list by key":         {`SELECT id FROM sandboxes WHERE api_key_id=? ORDER BY created_at DESC`, []any{"k"}},
@@ -114,6 +117,27 @@ func TestSweepRemovesOldEventsAndTheirSearchRowsInBatches(t *testing.T) {
 		}
 		if left != "new" {
 			t.Fatalf("%s keeps %.200s", table, left)
+		}
+	}
+}
+
+func TestOpenersOfOneFreshDatabaseWaitForEachOther(t *testing.T) {
+	for range 10 {
+		path := filepath.Join(t.TempDir(), "t.db")
+		errs := make(chan error, 6)
+		for range 6 {
+			go func() {
+				s, err := Open(path)
+				if err == nil {
+					err = s.Close()
+				}
+				errs <- err
+			}()
+		}
+		for range 6 {
+			if err := <-errs; err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 }

@@ -312,14 +312,14 @@ func TestRelayWakeKeepsCapacity(t *testing.T) {
 
 	beat(map[string]string{"run1": "ready", "run2": "ready", "stop": "stopped", "arch": "archived"})
 	for _, c := range [][2]string{
-		{"POST", "stop/agent/exec"}, {"GET", "stop/agent/exec/ws"}, {"POST", "stop/start"}, {"GET", "stop/processes"}, {"POST", "stop/preview"}, {"POST", "arch/start"},
+		{"POST", "stop/agent/exec"}, {"GET", "stop/agent/exec/ws"}, {"POST", "stop/start"}, {"GET", "stop/processes"}, {"POST", "arch/start"},
 	} {
-		wantReply(t, relay(c[0], c[1]), http.StatusServiceUnavailable, noRoomGeneric)
+		wantReply(t, relay(c[0], c[1]), http.StatusServiceUnavailable, noRoomRelay)
 	}
 	if n := hits.Load(); n != 0 {
 		t.Fatalf("a refused wake must not reach the worker, got %d requests", n)
 	}
-	for _, c := range [][2]string{{"GET", "stop"}, {"POST", "stop/stop"}, {"POST", "arch/agent/exec"}, {"POST", "run1/agent/exec"}, {"POST", "nobody/agent/exec"}} {
+	for _, c := range [][2]string{{"GET", "stop"}, {"POST", "stop/stop"}, {"POST", "stop/preview"}, {"POST", "arch/agent/exec"}, {"POST", "run1/agent/exec"}, {"POST", "nobody/agent/exec"}} {
 		if rec := relay(c[0], c[1]); rec.Code != http.StatusOK {
 			t.Fatalf("%s %s: %d %s", c[0], c[1], rec.Code, rec.Body.String())
 		}
@@ -335,7 +335,7 @@ func TestRelayWakeKeepsCapacity(t *testing.T) {
 	if rec := relay("POST", "s1/agent/exec"); rec.Code != http.StatusOK {
 		t.Fatalf("a wake that fits: %d %s", rec.Code, rec.Body.String())
 	}
-	wantReply(t, relay("POST", "s2/agent/exec"), http.StatusServiceUnavailable, noRoomGeneric)
+	wantReply(t, relay("POST", "s2/agent/exec"), http.StatusServiceUnavailable, noRoomRelay)
 }
 
 func TestAnAPIKeyLearnsNoTopology(t *testing.T) {
@@ -361,12 +361,14 @@ func TestAnAPIKeyLearnsNoTopology(t *testing.T) {
 	wantReply(t, create(key, high), http.StatusServiceUnavailable, "no host has room for this size")
 	wantReply(t, create(testAdmin, high), http.StatusServiceUnavailable, "no host has 4 cpus / 4096 MiB free (best: east 0 cpus / 0 MiB)")
 	high.HostID = "east"
-	wantReply(t, create(key, high), http.StatusServiceUnavailable, `host "east" does not have 4 cpus / 4096 MiB free (it has 0 cpus / 0 MiB)`)
+	wantReply(t, create(key, high), http.StatusServiceUnavailable, `host "east" has no room for this size`)
+	wantReply(t, create(testAdmin, high), http.StatusServiceUnavailable, `host "east" does not have 4 cpus / 4096 MiB free (it has 0 cpus / 0 MiB)`)
 	wantReply(t, create(key, events.CreateSandboxReq{Template: "img"}), http.StatusConflict, `snapshot "img" is not active on any vm host`)
 	wantReply(t, create(testAdmin, events.CreateSandboxReq{Template: "img"}), http.StatusConflict, `snapshot "img" is not active on any vm host: east=building`)
 
+	reply := atomic.Int32{}
 	gatedHost(t, mux, "west", func(w http.ResponseWriter, _ *http.Request) bool {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "secret-node-7 has no image"})
+		writeJSON(w, int(reply.Load()), map[string]string{"error": "secret-node-7 says no"})
 		return true
 	})
 	generic := func(rec *httptest.ResponseRecorder, status int) {
@@ -378,8 +380,14 @@ func TestAnAPIKeyLearnsNoTopology(t *testing.T) {
 			t.Fatalf("got %d %s", rec.Code, rec.Body.String())
 		}
 	}
-	generic(create(key, events.CreateSandboxReq{HostID: "west"}), http.StatusConflict)
-	wantReply(t, create(testAdmin, events.CreateSandboxReq{HostID: "west"}), http.StatusConflict, "secret-node-7 has no image")
+	// Show a refusal to the caller, but not a fault.
+	for _, status := range []int{http.StatusBadRequest, http.StatusConflict} {
+		reply.Store(int32(status))
+		wantReply(t, create(key, events.CreateSandboxReq{HostID: "west"}), status, "secret-node-7 says no")
+	}
+	reply.Store(http.StatusInternalServerError)
+	generic(create(key, events.CreateSandboxReq{HostID: "west"}), http.StatusInternalServerError)
+	wantReply(t, create(testAdmin, events.CreateSandboxReq{HostID: "west"}), http.StatusInternalServerError, "secret-node-7 says no")
 
 	registerCappedHost(t, mux, "dead", "http://127.0.0.1:1", []string{"vm"})
 	generic(create(key, events.CreateSandboxReq{HostID: "dead"}), http.StatusBadGateway)

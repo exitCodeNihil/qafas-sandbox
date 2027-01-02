@@ -45,6 +45,13 @@ func main() {
 		os.Exit(1)
 	}
 
+	unlock, err := lockDB(cfg.DB)
+	if err != nil {
+		log.Error("cannot lock the database; only one control plane can use it", "db", cfg.DB, "err", err)
+		os.Exit(1)
+	}
+	defer unlock()
+
 	s, err := store.Open(cfg.DB)
 	if err != nil {
 		log.Error("store.Open", "err", err)

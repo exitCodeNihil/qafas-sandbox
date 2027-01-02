@@ -197,6 +197,7 @@ func PickHostForRequest(ctx context.Context, s *store.Store, req events.CreateSa
 	}
 	// A host that stopped heartbeating is not a candidate: "auto" prefers remote, so one
 	// dead remote host would otherwise 502 every request while a live vm host sits idle.
+	registered := slices.Clone(hosts) // before the filters
 	hosts = slices.DeleteFunc(hosts, func(h events.Host) bool {
 		return HostState(h, time.Now()) != "live" || !Connected(h)
 	})
@@ -241,6 +242,8 @@ func PickHostForRequest(ctx context.Context, s *store.Store, req events.CreateSa
 		var pe *PlacementError
 		if req.HostID != "" && errors.As(err, &pe) && pe.Status == http.StatusNotFound {
 			err = &PlacementError{Status: http.StatusConflict, Msg: fmt.Sprintf("host %q does not have template %q", req.HostID, req.Template)}
+		} else if req.HostID != "" && pe != nil {
+			pe.Public = "" // names only the caller's host
 		}
 		if err != nil {
 			return nil, "", err
@@ -253,19 +256,31 @@ func PickHostForRequest(ctx context.Context, s *store.Store, req events.CreateSa
 	}
 	fitting, best := filterByFit(matches, committed, requested, overcommitCPU, overcommitMem)
 	if len(fitting) == 0 {
-		msg := fmt.Sprintf("no host has %v cpus / %d MiB free (best: %s %v cpus / %d MiB)",
-			requested.Cpus, requested.MemMiB, best.hostID, best.freeCpus, best.freeMemMiB)
+		pe := &PlacementError{Status: http.StatusServiceUnavailable, Public: NoRoom, Msg: fmt.Sprintf(
+			"no host has %v cpus / %d MiB free (best: %s %v cpus / %d MiB)",
+			requested.Cpus, requested.MemMiB, best.hostID, best.freeCpus, best.freeMemMiB)}
 		if req.HostID != "" {
-			msg = fmt.Sprintf("host %q does not have %v cpus / %d MiB free (it has %v cpus / %d MiB)",
+			pe.Public = fmt.Sprintf("host %q has no room for this size", req.HostID)
+			pe.Msg = fmt.Sprintf("host %q does not have %v cpus / %d MiB free (it has %v cpus / %d MiB)",
 				req.HostID, requested.Cpus, requested.MemMiB, best.freeCpus, best.freeMemMiB)
 		}
-		return nil, "", &PlacementError{Status: http.StatusServiceUnavailable, Msg: msg, Public: NoRoom}
+		couldHold := func(h events.Host) bool {
+			_, _, fits := Room(h, events.HostCommitted{}, requested, overcommitCPU, overcommitMem)
+			return fits
+		}
+		if !slices.ContainsFunc(FilterByTier(registered, resolved), couldHold) {
+			pe.Status, pe.Public = http.StatusConflict, tooBig
+		}
+		return nil, "", pe
 	}
 
 	return mostFreePool(fitting), resolved, nil
 }
 
-const NoRoom = "no host has room for this size"
+const (
+	NoRoom = "no host has room for this size" // this shortage can pass
+	tooBig = "no host is large enough for this size"
+)
 
 // hostFree is one candidate's free capacity, tracked only to build the 503 message's
 // "best" hint when nothing fits.

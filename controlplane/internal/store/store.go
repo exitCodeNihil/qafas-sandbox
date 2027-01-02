@@ -10,9 +10,9 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	_ "modernc.org/sqlite"
 
@@ -64,13 +64,17 @@ var migrations = []string{
 		id TEXT PRIMARY KEY, host_id TEXT, api_key_id TEXT, cpus REAL, mem_mib INT, created_at TEXT
 	);`,
 	`CREATE TABLE IF NOT EXISTS removed_hosts(host_token_sha256 TEXT PRIMARY KEY, host_id TEXT, removed_at TEXT);`,
+	// Usage that swept sandboxes added to a key.
+	`CREATE TABLE IF NOT EXISTS api_key_totals(
+		api_key_id TEXT, tier TEXT, sandboxes INT, sandbox_seconds REAL, PRIMARY KEY(api_key_id, tier)
+	);`,
 }
 
 // Open opens (creating if needed) the sqlite database at path, sets WAL + busy_timeout,
 // and applies migrations.
 func Open(path string) (*Store, error) {
 	// _pragma params applied on every new connection (modernc driver requirement for WAL).
-	dsn := path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(on)"
+	dsn := path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(on)"
 	if err := ownerOnly(path); err != nil {
 		return nil, err
 	}
@@ -80,7 +84,7 @@ func Open(path string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1) // design: sqlite + WAL tolerates more, but one writer keeps this simple; raise if throughput demands it.
 	s := &Store{db: db, path: path}
-	if err := s.migrate(); err != nil {
+	if err := s.migrateExclusively(); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -110,6 +114,25 @@ func (s *Store) Close() error { return s.db.Close() }
 // DBPath returns the sqlite file path this store was opened with, for GET /metrics'
 // sbxcp_db_bytes (docs/protocol.md §4 v4).
 func (s *Store) DBPath() string { return s.path }
+
+// migrateExclusively makes a second opener of the file wait for the schema step.
+func (s *Store) migrateExclusively() (err error) {
+	// The switch to WAL and an index build can return "locked" at once.
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(50 * time.Millisecond) {
+		if _, err = s.db.Exec(`BEGIN IMMEDIATE`); err == nil {
+			break
+		}
+		if !strings.Contains(err.Error(), "database is locked") || time.Now().After(deadline) {
+			return fmt.Errorf("migrate: %w", err)
+		}
+	}
+	if err := s.migrate(); err != nil {
+		_, _ = s.db.Exec(`ROLLBACK`)
+		return err
+	}
+	_, err = s.db.Exec(`COMMIT`)
+	return err
+}
 
 func (s *Store) migrate() error {
 	for _, m := range migrations {
@@ -173,6 +196,14 @@ func (s *Store) migrate() error {
 		{"reservations", "labels", "TEXT NOT NULL DEFAULT '{}'"},
 		{"reservations", "size", "TEXT NOT NULL DEFAULT ''"},
 		{"reservations", "limits", "TEXT NOT NULL DEFAULT '{}'"},
+		{"reservations", "boot_id", "TEXT NOT NULL DEFAULT ''"},
+		{"reservations", "request_id", "TEXT NOT NULL DEFAULT ''"},
+		{"reservations", "request_hash", "TEXT NOT NULL DEFAULT ''"},
+		{"hosts", "boot_id", "TEXT NOT NULL DEFAULT ''"},
+		{"sandboxes", "request_id", "TEXT NOT NULL DEFAULT ''"},
+		{"sandboxes", "request_hash", "TEXT NOT NULL DEFAULT ''"},
+		{"sandboxes", "create_reply", "TEXT NOT NULL DEFAULT ''"},
+		{"sandboxes", "unclaimed_since", "TEXT"}, // set while a heartbeat row has no create
 	} {
 		if err := addColumnIfMissing(s.db, c.table, c.col, c.decl); err != nil {
 			return fmt.Errorf("migrate: %w", err)
@@ -198,6 +229,8 @@ var indexes = []string{
 	`INDEX IF NOT EXISTS sandboxes_session ON sandboxes(pi_session, created_at)`,
 	`INDEX IF NOT EXISTS sandboxes_destroyed ON sandboxes(COALESCE(destroyed_at, created_at)) WHERE state='destroyed'`,
 	`INDEX IF NOT EXISTS events_ts ON events(ts)`,
+	`INDEX IF NOT EXISTS sandboxes_request ON sandboxes(api_key_id, request_id) WHERE request_id != ''`,
+	`INDEX IF NOT EXISTS sandboxes_unclaimed ON sandboxes(host_id) WHERE unclaimed_since IS NOT NULL`,
 	`UNIQUE INDEX IF NOT EXISTS events_origin ON events(host_id, origin_id) WHERE origin_id IS NOT NULL`,
 }
 
@@ -287,10 +320,10 @@ func upsertHost(ctx context.Context, x execer, h events.HostRegister) error {
 		return err
 	}
 	_, err = x.ExecContext(ctx, `
-		INSERT INTO hosts(id,url,backend,capacity,pool,last_seen,tiers,tls_fingerprint,policy,caps,version) VALUES(?,?,?,?,'{}',strftime('%Y-%m-%dT%H:%M:%fZ','now'),?,?,?,?,?)
+		INSERT INTO hosts(id,url,backend,capacity,pool,last_seen,tiers,tls_fingerprint,policy,caps,version,boot_id) VALUES(?,?,?,?,'{}',strftime('%Y-%m-%dT%H:%M:%fZ','now'),?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET url=excluded.url, backend=excluded.backend, capacity=excluded.capacity,
-			last_seen=strftime('%Y-%m-%dT%H:%M:%fZ','now'), tiers=excluded.tiers, tls_fingerprint=excluded.tls_fingerprint, policy=excluded.policy, caps=excluded.caps, version=excluded.version`,
-		h.HostID, h.URL, h.Backend, h.Capacity, string(tiersJSON), h.TLSFingerprint, policy, string(capsJSON), h.Version)
+			last_seen=strftime('%Y-%m-%dT%H:%M:%fZ','now'), tiers=excluded.tiers, tls_fingerprint=excluded.tls_fingerprint, policy=excluded.policy, caps=excluded.caps, version=excluded.version, boot_id=excluded.boot_id`,
+		h.HostID, h.URL, h.Backend, h.Capacity, string(tiersJSON), h.TLSFingerprint, policy, string(capsJSON), h.Version, h.BootID)
 	return err
 }
 
@@ -312,11 +345,7 @@ func (s *Store) Heartbeat(ctx context.Context, hostID string, hb events.Heartbea
 	if n, _ := res.RowsAffected(); n == 0 {
 		return fmt.Errorf("unknown host %q", hostID)
 	}
-	sandboxes := slices.Clone(hb.Sandboxes)
-	if err := s.adopt(ctx, tx, hostID, sandboxes); err != nil {
-		return err
-	}
-	for _, sb := range sandboxes {
+	for _, sb := range hb.Sandboxes {
 		if err := upsertSandboxTx(ctx, tx, hostID, sb); err != nil {
 			return err
 		}
@@ -332,6 +361,9 @@ func (s *Store) Heartbeat(ctx context.Context, hostID string, hb events.Heartbea
 	}
 	q := reconcileSQL(len(hb.Sandboxes))
 	if _, err := tx.ExecContext(ctx, q, live...); err != nil {
+		return err
+	}
+	if err := s.adopt(ctx, tx, hostID); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -438,8 +470,8 @@ func upsertSandboxTx(ctx context.Context, tx *sql.Tx, hostID string, sb events.S
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO sandboxes(`+sandboxInsertCols+`)
-		VALUES(`+sandboxInsertPlaceholders+`)
+		INSERT INTO sandboxes(`+sandboxInsertCols+`,unclaimed_since)
+		VALUES(`+sandboxInsertPlaceholders+`,strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 		ON CONFLICT(id) DO UPDATE SET host_id=excluded.host_id, template=excluded.template, backend=excluded.backend,
 			workspace=excluded.workspace, pi_session=excluded.pi_session, state=excluded.state,
 			ready_at=COALESCE(excluded.ready_at, sandboxes.ready_at),

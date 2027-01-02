@@ -713,8 +713,41 @@ func (s *Store) ListProcessesForSession(ctx context.Context, piSession string) (
 // sweepBatch limits how long one delete holds the only database connection.
 const sweepBatch = 1000
 
-const sweepSandboxesSQL = `DELETE FROM sandboxes WHERE id IN (
-	SELECT id FROM sandboxes WHERE state='destroyed' AND COALESCE(destroyed_at, created_at) < ? LIMIT ?)`
+const sweptSandboxesSQL = `SELECT id FROM sandboxes WHERE state='destroyed' AND COALESCE(destroyed_at, created_at) < ?1
+	ORDER BY COALESCE(destroyed_at, created_at), rowid LIMIT ?2`
+
+const sweepSandboxesSQL = `DELETE FROM sandboxes WHERE id IN (` + sweptSandboxesSQL + `)`
+
+// Keep a key's usage when its rows go.
+const keepTotalsSQL = `INSERT INTO api_key_totals(api_key_id,tier,sandboxes,sandbox_seconds)
+	SELECT api_key_id, COALESCE(isolation,''), COUNT(*),
+		COALESCE(SUM((julianday(COALESCE(destroyed_at, created_at)) - julianday(created_at)) * 86400.0), 0)
+	FROM sandboxes WHERE api_key_id!='' AND id IN (` + sweptSandboxesSQL + `) GROUP BY 1, 2
+	ON CONFLICT(api_key_id,tier) DO UPDATE SET sandboxes=sandboxes+excluded.sandboxes,
+		sandbox_seconds=sandbox_seconds+excluded.sandbox_seconds`
+
+func (s *Store) sweepSandboxes(ctx context.Context, cutoff string) error {
+	for {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		var res sql.Result
+		if _, err = tx.ExecContext(ctx, keepTotalsSQL, cutoff, sweepBatch); err == nil {
+			res, err = tx.ExecContext(ctx, sweepSandboxesSQL, cutoff, sweepBatch)
+		}
+		if err == nil {
+			err = tx.Commit()
+		}
+		if err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n < sweepBatch {
+			return err
+		}
+	}
+}
 
 const sweepEventsSQL = `DELETE FROM events WHERE rowid IN (SELECT rowid FROM events WHERE ts < ? LIMIT ?)`
 
@@ -723,7 +756,7 @@ func (s *Store) SweepRetention(ctx context.Context, days int) (int64, error) {
 		return 0, nil
 	}
 	cutoff := time.Now().UTC().AddDate(0, 0, -days).Format("2006-01-02T15:04:05.000Z")
-	if _, err := s.deleteInBatches(ctx, sweepSandboxesSQL, cutoff); err != nil {
+	if err := s.sweepSandboxes(ctx, cutoff); err != nil {
 		return 0, err
 	}
 	if err := s.sweepSearchIndex(ctx, cutoff); err != nil {

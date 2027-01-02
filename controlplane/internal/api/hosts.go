@@ -225,9 +225,12 @@ func (a *API) handleRelay(w http.ResponseWriter, r *http.Request) {
 			if resp.StatusCode == http.StatusSwitchingProtocols {
 				apiHeadersOnly(resp.Header)
 			}
-			// POST /preview only makes a token and starts nothing.
-			if woken != nil && verb != "preview" && (resp.StatusCode == http.StatusSwitchingProtocols || resp.StatusCode/100 == 2) {
+			if woken != nil && (resp.StatusCode == http.StatusSwitchingProtocols || resp.StatusCode/100 == 2) {
 				a.woke(r.Context(), woken)
+			}
+			// `/agent/proxy` errors belong to the sandbox's app.
+			if !(verb == "agent" && len(parts) > 4 && parts[4] == "proxy") {
+				a.hideRelayFault(host.ID, resp)
 			}
 			if rewrite == nil || resp.StatusCode < 200 || resp.StatusCode > 299 {
 				return nil
@@ -256,7 +259,7 @@ func (a *API) handleRelay(w http.ResponseWriter, r *http.Request) {
 func relayWakes(state, verb string) bool {
 	switch state {
 	case "stopped":
-		return verb == "agent" || verb == "start" || verb == "preview" || verb == "processes"
+		return verb == "agent" || verb == "start" || verb == "processes" // POST /preview only makes a token
 	case "archived":
 		return verb == "start"
 	}

@@ -264,6 +264,8 @@ type CreateSandboxReq struct {
 	Size   string         `json:"size,omitempty"`
 	Limits *SandboxLimits `json:"limits,omitempty"`
 	HostID string         `json:"host_id,omitempty"` // control plane only
+	// RequestID makes a repeated create return the first sandbox. Control plane only.
+	RequestID string `json:"request_id,omitempty"`
 }
 
 type CreateSandboxResp struct {
@@ -601,6 +603,7 @@ type HostRegister struct {
 	Policy  json.RawMessage `json:"policy,omitempty"`
 	Caps    HostCaps        `json:"caps"`
 	Version string          `json:"version,omitempty"`
+	BootID  string          `json:"boot_id,omitempty"` // new at each worker start
 }
 
 type Heartbeat struct {

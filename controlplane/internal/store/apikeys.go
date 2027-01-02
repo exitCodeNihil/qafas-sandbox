@@ -319,6 +319,28 @@ func (s *Store) ApiKeyUsage(ctx context.Context, id, since string) (*events.ApiK
 	}
 	tierRows.Close()
 
+	totals, err := s.db.QueryContext(ctx, `SELECT tier, sandboxes, sandbox_seconds FROM api_key_totals WHERE api_key_id=?`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer totals.Close()
+	for totals.Next() {
+		var tier string
+		var n int
+		var secs float64
+		if err := totals.Scan(&tier, &n, &secs); err != nil {
+			return nil, err
+		}
+		usage.SandboxSeconds += secs
+		if tier != "" {
+			usage.ByTier[tier] += n
+		}
+	}
+	if err := totals.Err(); err != nil {
+		return nil, err
+	}
+	totals.Close()
+
 	var sandboxIDs []string
 	idRows, err := s.db.QueryContext(ctx, `SELECT id FROM sandboxes WHERE api_key_id=?`, id)
 	if err != nil {

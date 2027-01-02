@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/exitCodeNihil/qafas-sandbox/controlplane/internal/events"
 )
@@ -291,6 +292,7 @@ func wakeHost(t *testing.T, mux *http.ServeMux, states map[string]string) (hits 
 const (
 	noRoom        = `host "east" cannot start this sandbox: it needs 2 cpus / 2048 MiB, free 0 cpus / 0 MiB`
 	noRoomGeneric = `the host has no room to start this sandbox: it needs 2 cpus / 2048 MiB`
+	noRoomRelay   = `the host has no room to start this sandbox`
 )
 
 func TestWakeIsRefusedWhenItDoesNotFit(t *testing.T) {
@@ -334,11 +336,36 @@ func TestWakeThatFitsIsForwardedAndCounted(t *testing.T) {
 	}
 }
 
-func TestPreviewWakeIsRefusedWithoutTheFreeFigures(t *testing.T) {
+func TestPreviewWakeIsCheckedOnlyForAValidToken(t *testing.T) {
 	a, mux := newTestAPI(t)
 	hits := wakeHost(t, mux, map[string]string{"run1": "ready", "run2": "ready", "stop": "stopped"})
-	wantReply(t, doReqTo(a.PreviewHandler(), "GET", "/preview/stop/8000/", "", nil), http.StatusServiceUnavailable, noRoomGeneric)
+	token := func(secret string, exp time.Time) string {
+		return signed(secret, fmt.Sprintf("preview:stop:8000:%d", exp.Unix()))
+	}
+	good := token(testSecret, time.Now().Add(time.Hour))
+	get := func(query, header, cookie string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", "/preview/stop/8000/"+query, nil)
+		if header != "" {
+			req.Header.Set("X-Sbx-Preview", header)
+		}
+		if cookie != "" {
+			req.AddCookie(&http.Cookie{Name: "sbx_preview_stop_8000", Value: cookie})
+		}
+		rec := httptest.NewRecorder()
+		a.PreviewHandler().ServeHTTP(rec, req)
+		return rec
+	}
+	wantReply(t, get("", good, ""), http.StatusServiceUnavailable, noRoomRelay)
+	wantReply(t, get("", "", good), http.StatusServiceUnavailable, noRoomRelay)
 	if n := hits.Load(); n != 0 {
 		t.Fatalf("a refused wake must not reach the host, got %d requests", n)
+	}
+	// The worker answers these without a sandbox start, so it can return 401.
+	get("", "", "")
+	get("", token("other", time.Now().Add(time.Hour)), "")
+	get("", token(testSecret, time.Now().Add(-time.Second)), "")
+	get("?sbx_preview="+good, "", "")
+	if n := hits.Load(); n != 4 {
+		t.Fatalf("host got %d requests, want 4", n)
 	}
 }

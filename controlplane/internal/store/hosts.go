@@ -198,6 +198,11 @@ func (s *Store) RegisterHost(ctx context.Context, h events.HostRegister, hostTok
 	if err := upsertHost(ctx, tx, h); err != nil {
 		return err
 	}
+	if h.BootID != "" {
+		if err := s.dropDeadReservations(ctx, tx, h.HostID, h.BootID); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 
