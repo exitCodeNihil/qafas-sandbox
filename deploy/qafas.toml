@@ -71,6 +71,7 @@ tiers = ["native", "vm"]
 # auto_stop_secs   = 1800     # 30 min idle → stopped
 # auto_delete_secs = 86400    # then 24 h stopped → destroyed (0 = ephemeral)
 # max_age_secs     = 0        # wall clock from create, any state → destroyed; 0 = no limit
+# max_hold_secs    = 43200    # max seconds that work holds the idle timers; 0 = no limit (SBX_MAX_HOLD_SECS)
 
 ## A sandbox running (ready/busy) longer than this raises the operational alert
 ## `sandbox.long_running`, again at every further multiple. It is never stopped

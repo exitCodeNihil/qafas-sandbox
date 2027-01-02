@@ -88,7 +88,7 @@ See `values.yaml` for every value.
 
 - Both pods set `fsGroupChangePolicy: OnRootMismatch` and have a start-up probe of up to 10 minutes.
 - The worker's Role in the sandbox namespace includes `get`, `create` and `update` on `leases`.
-- `build.admissionPolicy` also refuses a probe with a `host` of its own and lifecycle hooks in the build namespace.
+- `build.admissionPolicy` also refuses a probe with a `host` of its own and lifecycle hooks in the build namespace, and checks debug containers added to a running pod.
 - `helm template` cannot read an existing claim. To upgrade a control plane with a smaller claim from a GitOps tool, set `controlplane.persistence.size` to that size.
 - Changing `worker.joinToken` restarts the worker. Changing any `tokens.*` value restarts the control plane and the worker.
 - `worker.persistence.*` and `controlplane.persistence.*` are install-time only: an upgrade cannot resize or re-class the PVCs.
