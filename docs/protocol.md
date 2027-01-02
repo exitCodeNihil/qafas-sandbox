@@ -10,7 +10,7 @@ Data path: `pi extension → qafas → guest-agent`. The Go control plane is not
 - **v2 additions** (marked v2) were frozen 2026-09-08 for phase 2.
 - **v5 additions** (sizes, limits, usage; marked v5, §3a "v5 sizes and limits") were frozen 2026-09-15.
 - **v5.4 additions** (marked v5.4): `routes` in the egress policy file (§6: credential injection and per-request rules, D34), the `via`/`duration_ms`/`route`/`method`/`path`/`injected` fields on `egress.*` events, `egress_allow` honoured on every tier (the proxy container asks `GET /internal/egress/peer`), the IPv4-inside-IPv6 address rule (§6), `POST /ca` on the guest agent, `entropy` on `POST /restored`, and the `503` a `remote` guest's `/healthz` answers until its kernel feed is live (§2, §3a). All additive.
-- **v5.5 additions** (marked v5.5: Kubernetes, and hosts that join by tunnel, D35 and D36): the `kubernetes` backend of the `vm` tier (§3b); `host_id` on create, `workspace_mode` on the reply, `HostCaps.kubernetes`, `Host.connection`/`connected`/`joined` and the `tunnel://` host URL; join tokens, per-host credentials, the tunnel and the relay (§4c); `GET /sandboxes/{id}/events/ws`; `version` on the control plane's `/healthz`; stop/start and templates on Kubernetes (§3b). Sandbox previews move to a listener of their own (`SBX_PREVIEW_LISTEN`, default `:7801`; §3a Preview, D37). The wire changes are additive. Changes in behaviour that apply to every host: the egress proxy resolves only listed names (§6), event `data` must be a JSON object (§1), empty lists such as `GET /api/hosts` are `[]`, not `null`, preview URLs point at the preview listener, and on the podman, Docker and Kubernetes backends an image's `ENV` no longer changes how the guest agent runs (§2). Also in v5.5: creates are reserved before the worker is called and can answer `504` (§4); request bodies are capped (§4); `max_ttl_secs` caps a sandbox's age (§4b); the idle timers hold while work is in flight (§3a); retention removes destroyed sandbox rows (§4); unspecified addresses in a DNS answer are ignored (§6); `exit` can be `null` on `exec.end` and `process.exit` (§1); `410 host removed` (§4c).
+- **v5.5 additions** (marked v5.5: Kubernetes, and hosts that join by tunnel, D35 and D36): the `kubernetes` backend of the `vm` tier (§3b); `host_id` on create, `workspace_mode` on the reply, `HostCaps.kubernetes`, `Host.connection`/`connected`/`joined` and the `tunnel://` host URL; join tokens, per-host credentials, the tunnel and the relay (§4c); `GET /sandboxes/{id}/events/ws`; `version` on the control plane's `/healthz`; stop/start and templates on Kubernetes (§3b). Sandbox previews move to a listener of their own (`SBX_PREVIEW_LISTEN`, default `:7801`; §3a Preview, D37). The wire changes are additive. Changes in behaviour that apply to every host: the egress proxy resolves only listed names (§6), event `data` must be a JSON object (§1), empty lists such as `GET /api/hosts` are `[]`, not `null`, preview URLs point at the preview listener, and on the podman, Docker and Kubernetes backends an image's `ENV` no longer changes how the guest agent runs (§2). Also in v5.5: creates are reserved before the worker is called and can answer `504` (§4); request bodies are capped (§4); `max_ttl_secs` caps a sandbox's age (§4b); the idle timers hold while work is in flight (§3a); retention removes destroyed sandbox rows (§4); unspecified addresses in a DNS answer are ignored (§6); `exit` can be `null` on `exec.end` and `process.exit` (§1); `410 host removed` (§4c); `request_id` on create and `HostRegister.boot_id` (§4); a cap on how long work holds the idle timers (§3a).
 - A client older than v5.5 does not read `workspace_mode`, so on a Kubernetes sandbox it sends no files and the sandbox sees an empty directory. Upgrade SDKs, the CLI and the pi extension before you use a Kubernetes host.
 - A tag such as v2, v4c, v5.1, v5.3, v5.4 or v5.5 marks the version that added a row, field or rule. The v3 material is §3a, §4a and §4b.
 - v1 bodies stay valid: every v2–v5 field has a default.
@@ -90,6 +90,7 @@ Notes on the table:
 
 - v5.5: `exec.end` has `exit: null` and `error` when the sandbox died, the client left before the command ended, or the connection to the sandbox ended.
 - v5.5: `egress.deny` has two more reasons: `unknown peer` (Kubernetes, §3b) and `resolves only to unspecified addresses` (§6).
+- v5.5: an `egress.deny` that follows a name lookup, such as `dns resolution failed`, has `dns`: the outcome per address family, such as `A: ok, AAAA: timeout`.
 
 Envelope rules:
 
@@ -270,10 +271,12 @@ A `native` sandbox's `endpoint` is served in-process by qafas with the identical
 
 ### v5.5 failures and limits of the daemon
 
-- An event WebSocket answers a close, and gets a ping every 30 s. A client that is silent for 60 s is dropped. The stream of one sandbox ends when the sandbox is destroyed.
+- An event WebSocket answers a close, and gets a ping every 30 s. A client that leaves a ping unanswered for 60 s is dropped. The stream of one sandbox ends after its `sandbox.destroyed` event, or within 60 s of the destroy.
 - A short question to a guest (usage, a command's state) ends after 5 s, a call that sets up a sandbox after 30 s, and a WebSocket upgrade to a guest after 30 s.
 - A call to the control plane ends after 10 s.
-- When the pod of a Kubernetes sandbox dies under a request, the answer is `502 {"error":"…"}`: `the sandbox ran out of memory and was stopped (limit N MiB)` or `the sandbox was stopped by the cluster (<reason>)`, then `its files are kept, and the next command starts it again` or `it is gone, with its files: create a new one`. An exec in flight gets `exec.end` with `exit: null` (§1). A streaming exec closes with code `1011` and the first part of that text.
+- Connections to a guest use TCP keepalive, so a guest on a dead node does not hold a request.
+- A destroy, a lifecycle verb and a template change run to their end when the client hangs up. A buffered exec whose client hangs up gets no `exec.end`.
+- When the pod of a Kubernetes sandbox dies under a request, the answer is `502 {"error":"…"}`: `the sandbox ran out of memory and was stopped (limit N MiB)` or `the sandbox was stopped by the cluster (<reason>)`, then `its files are kept, and the next command starts it again` or `it is gone, with its files: create a new one`. An exec in flight gets `exec.end` with `exit: null` (§1). A streaming exec closes with code `1011` and the first part of that text. These two texts reach the client through the relay and the control plane too (§4).
 - `GET /fs/tar` writes no GNU sparse members.
 
 ### v5 create and reply fields
@@ -348,6 +351,7 @@ Any proxied sandbox request (`/exec`, `/exec/ws`, `/fs/*`, `/agent/*`, `/proxy/*
 #### Durability across a daemon restart (v4d)
 
 - qafas keeps a record of every live sandbox in `<state_dir>/sandboxes/<id>.json`, written at create and at every state change.
+- v5.5: an unreadable sandbox record is moved aside at start, to `<id>.json.corrupt-<unix seconds>` in the same directory, and logged. `sbx_state_corrupt_records` counts such files.
 - v5.5: a sandbox record is synced to disk when it is written. A create whose record cannot be written fails, and the sandbox is destroyed. A start resumes at most 8 parked sandboxes at a time.
 - At start, `remote` sandboxes recorded as `stopped` or `archived` whose snapshot files are still on disk are re-adopted with the same id, endpoint, token, timers and `state_changed_at` (so `auto_delete` counts from the original stop). They are reported in the next heartbeat unchanged.
 - Everything else that a previous run left (running sandboxes of any tier, records with missing files, `vm`/`native` sandboxes) is swept and reported once as `sandbox.destroyed {"reason":"daemon_restart"}`.
@@ -374,6 +378,7 @@ v5.5: work in flight holds `auto_stop_secs` and `ttl_secs`. While it lasts, `idl
 - These hold the timers: a request to `/sandboxes/{id}/agent/…` until its response body ends; a WebSocket there (a shell, a streaming exec, the browser) while it is open; a preview request or WebSocket; a session command sent with `async`, until the guest says that it ended (asked every 5 s; after 12 questions with no answer it holds no longer).
 - These do not: a process that a finished command left in the background; an event WebSocket; a paused sandbox; an `async` command after the daemon restarts.
 - `max_age_secs` and `auto_delete_secs` are not held.
+- `SBX_MAX_HOLD_SECS` (config key `max_hold_secs`, default 43200, `0` = no limit): when work has been in flight without a gap for longer, it holds no more. The idle time then counts from the last start or end of a request or command. A sandbox stopped or destroyed that way has `detail: "work in flight held the sandbox for more than N s"` on `sandbox.stopped` or `sandbox.destroyed`.
 
 #### Events and create fields
 
@@ -614,7 +619,7 @@ What differs from podman:
 | Capacity | what the operator declares (`SBX_K8S_CPUS`, `SBX_K8S_MEM_MIB`), not what the node has. It is also the size ceiling |
 | Network | the pod reaches the worker's port 3128 only, by NetworkPolicy. The policy file, `egress_allow` and routes (§6) work as on the other tiers |
 
-The proxy serves the worker's own sandbox pods only. Another peer gets `403` and `egress.deny` `unknown peer`.
+The proxy serves the worker's own sandbox pods only. Another peer, and the address of a pod that ended, gets `403` and `egress.deny` `unknown peer`.
 
 Network check:
 
@@ -637,7 +642,7 @@ Without a storage class the same volume is an `emptyDir`, and the kubelet evicts
 
 Lifetime:
 
-- At start, and then every 5 s, the worker lists its pods and claims. It deletes those that no sandbox owns. A claim younger than 10 minutes is never swept. When a sandbox record could not be read at start, no claim is swept until a start that reads them all.
+- At start, and then every 5 s, the worker lists its pods and claims. It deletes those that no sandbox owns. A claim younger than 10 minutes is never swept. The claim of a record that was moved aside (§3a) is never swept while that file is there. When the records directory could not be read at start, no claim is swept until a start that reads it. A running sandbox whose pod is gone counts as dead.
 - A deleted pod that is still there after 20 s (its node is down) is removed by force (`gracePeriodSeconds=0`). If it stays for 5 s more, the request fails with `pod <name> is stuck on a node that does not answer: …`.
 - A kill at the memory limit can end the whole pod, the guest agent too. The sandbox is then treated as any dead pod: `resource.limit` (§1.1), and `502` for what was in flight (§3).
 - A sandbox whose pod ended or vanished becomes `stopped` when it has a claim and `auto_delete_secs` is not `0`: its files are kept (`sandbox.stopped {"reason":"died","detail":…}`), and `start` or the next use makes a new pod. Else it is destroyed.
@@ -676,6 +681,7 @@ At start the worker takes a `coordination.k8s.io` Lease in the sandbox namespace
 
 - A second worker with the same host id waits, and warns once a minute. It takes over when the holder has not renewed for 30 s. An orderly shutdown releases the lease.
 - A worker that finds another holder exits, without a cleanup.
+- A worker frozen for longer than its lease can overlap the new holder until its next renewal, about 15 s after it runs again.
 - When the Kubernetes API is down, the worker keeps running and its sandboxes stay, but it creates and deletes nothing once its lease is too old to be safe.
 
 A call to the Kubernetes API that gets `429` or `5xx` is tried again for up to 15 s, with backoff and `Retry-After`.
@@ -716,7 +722,7 @@ Listens on `SBX_LISTEN` (default `:7800`); v5.5: previews are on a second listen
 
 | Route | Auth | Request → Response |
 |---|---|---|
-| `POST /api/hosts/register` | host | `{"host_id","url","backend","capacity","tiers"(v2),"tls_fingerprint"(v2)}` → `204` |
+| `POST /api/hosts/register` | host | `{"host_id","url","backend","capacity","tiers"(v2),"tls_fingerprint"(v2)}`, v5.5 also `version` and `boot_id` (random, new at each start of the daemon) → `204` |
 | `PUT /api/hosts/{id}/heartbeat` | host | `{"pool":{…},"sandboxes":[SandboxInfo]}` → `204` |
 | `POST /api/events` | host | `[Event]` (≤1 s batches) → `204` |
 | `GET /api/hosts` | admin | `[Host]` |
@@ -770,7 +776,8 @@ v5.5:
   - no host has the id → `404 {"error":"unknown host \"x\""}`;
   - offline → `503 {"error":"host \"east\" is not connected"}`;
   - the runtime is not offered → `409 {"error":"host \"east\" does not serve the vm runtime"}`;
-  - no room → `503 {"error":"host \"east\" does not have 4 cpus / 4096 MiB free (it has 2 cpus / 2048 MiB)"}`;
+  - no room now → `503 {"error":"host \"east\" does not have 4 cpus / 4096 MiB free (it has 2 cpus / 2048 MiB)"}`; an API key gets `host "east" has no room for this size`;
+  - the host could never hold it → `409`, with the same text for the admin and `no host is large enough for this size` for an API key;
   - the template is not on the host → `409 {"error":"host \"east\" does not have template \"py312\""}`. A template that the host has and that is not `active` → the `409` for a template, naming that host.
 - A host that is not `connected` is not a candidate.
 - For a tunnel host, the reply's `endpoint` (and `info.endpoint`) is the relay address `<public base>/hosts/{host_id}/sandboxes/{id}/agent`, and `tls_fingerprint` is `""`. `<public base>` is `SBX_PUBLIC_URL`, else the scheme and host of the request. `GET /api/sandboxes`, `GET /api/sandboxes/{id}`, `GET /api/sessions/{id}` and `POST /api/sandboxes/{id}/start` return the same endpoint.
@@ -780,25 +787,46 @@ v5:
 - Resolves `size`/`limits` (`400` on the §3a rules) and checks the key's `allowed_sizes`/`max_*` (`403`).
 - Forwards both `size` and `limits`.
 - Keeps only hosts where `committed + limits ≤ caps × overcommit` (`SBX_OVERCOMMIT_CPU`/`SBX_OVERCOMMIT_MEM`, default 1.0).
-- None → `503 {"error":"no host has 4 cpus / 4096 MiB free (best: mac-local 2 cpus / 1536 MiB)"}`.
+- None → `503 {"error":"no host has 4 cpus / 4096 MiB free (best: mac-local 2 cpus / 1536 MiB)"}`. v5.5: when no registered host of the tier could ever hold the size, the status is `409`.
 
 #### Reservation (v5.5)
 
-The control plane reserves the capacity and the API key's quota before it calls the worker, in one step with the check. So parallel creates cannot pass a limit: over `max_concurrent` or `max_per_hour` → `429`, over capacity → `503`.
+The control plane reserves the capacity and the API key's quota before it calls the worker, in one step with the check. So parallel creates cannot pass a limit: over `max_concurrent` or `max_per_hour` → `429`, over capacity → `503` or `409` (above).
 
 - The reservation counts in `Host.committed` and in the key's counts.
 - The create goes on when the client hangs up, so the sandbox keeps its owner.
-- The request waits 240 s for the worker, then answers `504 {"error":"the sandbox is still starting"}`. The control plane waits 720 s in all. The sandbox then appears in `GET /api/sandboxes`; find it by its `pi_session` or `name`.
-- When the worker's reply is lost, the next heartbeat gives the sandbox to its create: the one open reservation on that host with the same `pi_session` (and the same `name`, when one was asked for). When more than one create or sandbox matches, the sandbox stays without an owner, with a warning in the log.
-- A reservation that nothing claims ends after 20 minutes.
+- The request waits 240 s for the worker, then answers `504 {"error":"the sandbox is still starting"}`, with `"request_id"` when the create had one. The control plane waits 720 s for the worker.
+- When the worker's reply is lost, a heartbeat gives the sandbox to its create. The create must have a `pi_session`, and be the one open reservation of that session on that host, with one unowned sandbox of the session that was not seen before the create began (and with the same `name`, when one was asked for). While such a reply is still awaited, nothing is decided. When more than one create or sandbox matches, the sandbox stays without an owner, with a warning in the log.
+- A reservation that nothing claims ends after 20 minutes. v5.5: when the worker registers with a new `boot_id`, the reservations of the old process that nobody waits for end at once.
+
+#### Repeating a create (v5.5)
+
+`POST /api/sandboxes` takes `request_id`: 1 to 64 of `A-Z`, `a-z`, `0-9`, `_`, `-`, else `400 {"error":"invalid request_id: 1 to 64 of A-Z, a-z, 0-9, '_' or '-'"}`. It is not sent to the worker. It belongs to the caller: each API key has its own ids, and all admin calls share one set. A repeat is not counted against the key's limits.
+
+| The first create with this id | A repeat gets |
+|---|---|
+| is still open | the answer of the first when it ends; after 240 s the `504` above |
+| made a sandbox that exists | `201` for the same sandbox, with a new token |
+| made a sandbox that is gone | `409 {"error":"this request_id was used for a sandbox that is gone"}` |
+| failed | nothing is kept: the repeat creates anew |
+| had another body | `409 {"error":"request_id reuse with a different request"}` |
+
+The SDKs and `sbx` send a random `request_id` to a control plane, and repeat a create that answers `504` every 5 s for up to 10 minutes.
 
 #### Errors and who sees them (v5.5)
 
-The admin token gets the worker's answer and the host names. An API key gets:
+The admin token gets the worker's answer, host names and figures. An API key gets:
 
-- a placement failure that names no host, when the key named none: `no host has room for this size`, and for a template only that it is not active;
-- a failed create: `the sandbox could not be created (request <id>)`, with the worker's status, or `502`/`503`. The log has the cause under that id;
+- a placement failure without figures: `no host has room for this size` (`503`), `no host is large enough for this size` (`409`), or `host "east" has no room for this size` when it named the host;
+- for a template that is not active and no named host, the sentence without the hosts' states;
+- a worker's `4xx` on create, as it is;
+- any other `5xx` of a worker, or an unreachable worker, on create: `the sandbox could not be created (request <id>)`, with the worker's status, or `502`/`503`;
+- in `GET /api/snapshots`, `the snapshot failed; ask an administrator` in place of `error`;
 - an unreachable host: `host <id> is unreachable`.
+
+On the control plane's own `exec`, exec WebSocket, lifecycle and `preview` routes, an API key gets the worker's `4xx`, and a `5xx` whose `error` starts with `the sandbox ran out of memory ` or `the sandbox was stopped by the cluster ` (the same two pass on create). Any other `5xx` becomes `the sandbox request failed (request <id>)`. The preview listener does the same for a `stopped` sandbox. The admin gets everything.
+
+The relay (§4c) passes a reply with a JSON `error` unchanged, to every client: the worker writes it after it has checked the sandbox token. Another `5xx` body becomes `the sandbox request failed (request <id>)`, except on `…/agent/proxy/…`, which is the sandbox's own app. The log of the control plane has the replaced reply under the id.
 
 #### Request bodies (v5.5)
 
@@ -809,10 +837,15 @@ A body over the limit → `413`: 16 MiB for `register`, `heartbeat`, `events`, `
 A request that wakes a sandbox through the control plane is checked against the host's free declared capacity first:
 
 - `POST /api/sandboxes/{id}/start` of a `stopped` or `archived` sandbox;
-- `POST /api/sandboxes/{id}/exec`, `GET …/exec/ws`, `GET …/processes` and a request on the preview listener, of a `stopped` sandbox;
-- on the relay (§4c): `…/agent/…`, `…/start`, `…/preview` and `…/processes` of a `stopped` sandbox, and `…/start` of an `archived` one.
+- `POST /api/sandboxes/{id}/exec`, `GET …/exec/ws` and `GET …/processes`, of a `stopped` sandbox;
+- a request on the preview listener with a valid preview token, of a `stopped` sandbox. Without one, the worker answers `401` and nothing is checked;
+- on the relay (§4c): `…/agent/…`, `…/start` and `…/processes` of a `stopped` sandbox, and `…/start` of an `archived` one. The relay checks before the worker sees the token.
 
-No room → `503`, and the request does not reach the host. The admin token gets `host "east" cannot start this sandbox: it needs 2 cpus / 2048 MiB, free 0 cpus / 0 MiB`. Everyone else, a relay or preview request included, gets `the host has no room to start this sandbox: it needs 2 cpus / 2048 MiB`.
+No room → `503`, and the request does not reach the host. The text depends on the caller:
+
+- admin token: `host "east" cannot start this sandbox: it needs 2 cpus / 2048 MiB, free 0 cpus / 0 MiB`;
+- API key: `the host has no room to start this sandbox: it needs 2 cpus / 2048 MiB`;
+- relay and preview listener: `the host has no room to start this sandbox`.
 
 Two limits:
 
@@ -854,7 +887,7 @@ The other snapshot routes are in §4a.
 Notes on the table:
 
 - `GET /api/hosts/{id}/metrics`: Prometheus never talks to a worker directly.
-- v5.5: `sbxcp_events_dropped_total{host}` and `sbxcp_events_restamped_total{host}` (§4c; a name that no host has counts as `other`), `sbxcp_host_connected{host}`, `sbxcp_tunnel_streams{host,state}` (`parked`, `active`; tunnel hosts) and `sbxcp_host_clock_skew_seconds{host}`. A tunnel daemon adds `sbx_tunnel_streams{state}`, `sbx_tunnel_seconds_since_stream` and `sbx_tunnel_dial_failures_total`; every daemon adds `sbx_state_write_failing`.
+- v5.5: `sbxcp_events_dropped_total{host}` and `sbxcp_events_restamped_total{host}` (§4c; a name that no host has counts as `other`), `sbxcp_host_connected{host}`, `sbxcp_tunnel_streams{host,state}` (`parked`, `active`; tunnel hosts) and `sbxcp_host_clock_skew_seconds{host}`. A tunnel daemon adds `sbx_tunnel_streams{state}`, `sbx_tunnel_seconds_since_stream` and `sbx_tunnel_dial_failures_total`; every daemon adds `sbx_state_write_failing`, `sbx_state_corrupt_records` and `sbx_events_overflowed_total`.
 - `GET /api/prometheus/targets`: one target per live host, `{"targets":["<cp host:port>"],"labels":{"__metrics_path__":"/api/hosts/<id>/metrics","host_id","backend","tiers"}}`, plus the control plane itself with `__metrics_path__=/metrics`.
 - `PUT /api/settings/observability`: stored in the `settings` table (key `observability`) and applied live; the pusher re-reads it every batch. `enabled_at` is stamped when export turns on and only sessions active since then are pushed; turning export on never sends the history. `SBX_OTLP_URL`/`SBX_OTLP_HEADERS` seed the row on first boot only.
 - `POST /api/settings/observability/test` with Langfuse: `GET <host>/api/public/health` (reachability), then an empty OTLP batch to `<host>/api/public/otel/v1/traces` with basic auth `public_key:secret_key` (credentials; Langfuse answers 401 on a bad pair). With `otlp`: the empty batch alone.
@@ -868,7 +901,9 @@ Control plane metrics (v4):
 
 ### Retention and the database (v5.5)
 
-Every hour the control plane deletes events older than `SBX_RETENTION_DAYS` (default 30, `0` keeps them), and the rows of sandboxes destroyed before then. `ApiKeyUsage` and the lists therefore cover destroyed sandboxes for that time only.
+Every hour the control plane deletes events older than `SBX_RETENTION_DAYS` (default 30, `0` keeps them), and the rows of sandboxes destroyed before then. Lists cover destroyed sandboxes for that time only. A key's `sandbox_seconds` and `by_tier` keep what the removed rows added; `sandboxes_created`, `execs`, `alerts` and `egress` cover what is still stored.
+
+One control plane uses a database: it holds a lock on `<database>.lock`, and a second one exits with `cannot lock the database; only one control plane can use it`.
 
 At the first start on a database of an earlier version it adds its columns and indexes, and once reads the whole event table (unreadable events are counted in the log, the search index is filled). A large database takes time.
 
@@ -990,7 +1025,7 @@ Join tokens:
 - The shared token is refused (`403`) for an id that has joined.
 - A joined host is offered only the tiers its join token allowed, whatever it registers.
 - The control plane calls a joined host's worker with that host's `token`, and every other worker with `SBX_TOKEN_SECRET`.
-- v5.5: the token of a removed host gets `410 {"error":"host removed"}` for 30 days, then `401`.
+- v5.5: the token of a removed host gets `410 {"error":"host removed"}` for 30 days, then `401`. The worker believes a `410` only with that body.
 
 #### The worker's side
 
@@ -998,7 +1033,7 @@ Join tokens:
 - The file records the SHA-256 of the join token. A different `SBX_JOIN_TOKEN` makes the worker join again.
 - A file that belongs to another `SBX_HOST_ID` stops the start.
 - Only `410` says that an admin removed the host. After at least three `410` answers over at least 60 s the worker destroys its sandboxes (reason `host_removed`) and empties the warm pool. It fills the pool again if the control plane accepts it.
-- On `401` or `403` a joined worker destroys nothing: it logs the refusal once and keeps its sandboxes. A proxy, a firewall or an older database can answer so.
+- On `401`, `403`, or a `410` without that body, a joined worker destroys nothing: it logs the refusal once and keeps its sandboxes. A proxy, a firewall or an older database can answer so.
 - After `401`, `403` or `410` it waits 30 s before it tries again.
 
 #### Events and heartbeats from hosts
@@ -1020,6 +1055,8 @@ For a joined host also:
 - A heartbeat cannot set `api_key_id`, or a `created_at` in the future.
 
 Dropped events count in `sbxcp_events_dropped_total`, restamped ones in `sbxcp_events_restamped_total`. A worker drops a batch that the control plane answers `400`, splits one that it answers `413`, and keeps any other failed batch to send again.
+
+v5.5: while the control plane does not answer, a worker holds at most 2000 events in memory and then writes them to its spool (`sbx_events_overflowed_total`). The spool holds 64 MiB and drops the oldest batches. It is sent in parts of at most 256 batches or about 4 MiB.
 
 #### The tunnel
 
@@ -1096,6 +1133,7 @@ Always denied regardless of `allow`: loopback, RFC1918, link-local (`169.254.0.0
 
 **v5.5, the proxy on every tier:**
 
+- v5.5: the proxy asks for A and AAAA separately, each for at most 3 s. A name resolves when one family answers: once one gives an address, the other gets 300 ms more, and a later answer is not used. Every address returned must pass the address rules, and only those addresses are dialled. Both without an address → `egress.deny` `dns resolution failed`. The daemon's own connections to the control plane resolve the same way.
 - v5.5: an unspecified address (`::`, `0.0.0.0`) in a DNS answer is ignored, on every tier. An answer with no other address → `egress.deny` `resolves only to unspecified addresses`.
 - A name is checked against `allow`, `egress_allow` and the routes before any DNS lookup. An unlisted name is refused without a query.
 - A client has 10 s to send its request head.
@@ -1139,7 +1177,7 @@ How it works:
 - On `CONNECT host:port` for a route, the proxy answers `200`, terminates TLS with a certificate for `host` signed by a per-install CA, speaks HTTP/1.1 only (ALPN), and forwards each request over TLS to the addresses the policy approved (verified against the system roots plus `SBX_EGRESS_CA_FILE`).
 - The placeholder is replaced by the secret in request header values (an `Authorization: Basic` value is decoded, replaced and re-encoded) and in query values. Every copy of the secret is removed from the response headers and body before it reaches the sandbox.
 - The CA lives in `<state_dir>/egress-ca/` and is stable across restarts. qafas puts the placeholders and the CA variables (`SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `CARGO_HTTP_CAINFO`, `PIP_CERT`, `NODE_EXTRA_CA_CERTS`, `SBX_CA_SPKI`) in the environment of sandboxes the route applies to, and calls the guest's `POST /ca` at acquire. Chromium trusts it through `--ignore-certificate-errors-spki-list=$SBX_CA_SPKI`.
-- Events: a request inside a route tunnel gives one event `{host, port, method, path, route, injected, bytes, duration_ms, peer}` (no `via`; `reason` on a deny). A connection-level deny on a route host is `{host, port, bytes, route, reason}`. Reasons: `peer lookup failed`, `upgrade other than websocket`, `upstream switched to a protocol other than websocket`, `bad request target`, the address rules' (`dns resolution failed`, `resolves to non-public address …`, `address … in deny_cidrs_extra`), `l7 rule`, `port N is not a route port`, `plain http to a route host`, `host header is not the tunnel's host`, `connect inside a route tunnel`, `encoded response cannot be scrubbed`, `tls handshake failed: …`, `upstream …`.
+- Events: a request inside a route tunnel gives one event `{host, port, method, path, route, injected, bytes, duration_ms, peer}` (no `via`; `reason` on a deny). A connection-level deny on a route host is `{host, port, bytes, route, reason}`, v5.5 with `dns` after a lookup. Reasons: `peer lookup failed`, `upgrade other than websocket`, `upstream switched to a protocol other than websocket`, `bad request target`, the address rules' (`dns resolution failed`, `resolves to non-public address …`, `address … in deny_cidrs_extra`), `l7 rule`, `port N is not a route port`, `plain http to a route host`, `host header is not the tunnel's host`, `connect inside a route tunnel`, `encoded response cannot be scrubbed`, `tls handshake failed: …`, `upstream …`.
 - Inside the tunnel the proxy refuses a `Host` header or absolute URI other than the CONNECT host (domain fronting with the secret), a CONNECT, a request target with no origin form (`400`), and an `Upgrade` other than `websocket` (`400`). On a route with `rules` it also refuses a path that is not canonical (`.`/`..` segments, empty segments, backslashes, needless escapes, `%25` followed by two hex digits, an escape that is not valid UTF-8) before the rules see it, and removes `X-HTTP-Method-Override`, `X-HTTP-Method`, `X-Method-Override`, `X-Original-URL` and `X-Rewrite-URL` from the forwarded request; a route with a credential and no rules forwards any path. On a route with a secret it sends `Accept-Encoding: identity` upstream, drops `Range` and `If-Range`, and answers `502` for an upstream that compresses anyway (any `Content-Encoding` but `identity`, any `Transfer-Encoding` but `chunked`). The response is scrubbed of the secret in its raw, query-encoded, JSON-escaped and base64 forms, headers, body and trailers, and carries the canonical reason phrase.
 - A failed peer lookup (the proxy container asking the daemon which sandbox owns an address) refuses route hosts with `peer lookup failed` instead of falling back to the host file.
 - Limits: HTTP/1.1 only; the request body is not rewritten (a `_method` query parameter or body field is not touched); WebSocket upgrades pass after the rules check without body scrubbing; a secret reflected in a form the scrubber does not know, or only in part, is not scrubbed; routes are per host, not per API key or tenant (any caller who can create a `trusted` sandbox on the host gets the placeholders); Chromium's `--ignore-certificate-errors-spki-list` also accepts a server that sends the CA certificate along with its own; Java trust stores are not configured.

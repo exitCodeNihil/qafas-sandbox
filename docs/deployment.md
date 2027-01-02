@@ -101,7 +101,7 @@ Every sandbox has a fixed size, and placement never overcommits by default. A wo
 - 2 vCPUs and 2–4 GiB RAM serve a small-to-medium fleet.
 - SQLite takes on the order of 2,000 events a second.
 - Its disk grows with the event history (`SBX_RETENTION_DAYS`, default 30; on Kubernetes, [section 9](#control-plane-settings)). Start with 20 GiB and watch `/var/lib/controlplane`.
-- Retention deletes events, and the rows of destroyed sandboxes, after those days. So usage totals and lists cover destroyed sandboxes for that time only.
+- Retention deletes events, and the rows of destroyed sandboxes, after those days. Lists cover destroyed sandboxes for that time only. An API key keeps its `sandbox_seconds` and `by_tier` totals; its other usage figures cover what is still stored.
 - Measured with 2 million sandbox rows: a heartbeat takes 13.5 ms (223 ms without the indexes of this release), and the retention delete blocks other queries for 326 ms (42.5 s before).
 
 ### Address ranges a worker uses
@@ -563,6 +563,7 @@ Every sandbox's only way out is the proxy on its worker. The proxy reads `/etc/q
 ```
 
 - An unspecified address (`::`, `0.0.0.0`) in a DNS answer is ignored.
+- The proxy looks up IPv4 and IPv6 addresses separately, so one family that does not answer does not block a name.
 - A destination must match an `allow` glob and resolve to a public address. Loopback, private ranges, link-local (so `169.254.169.254`), CGNAT and multicast are refused whatever `allow` says.
 - Internal mirrors: list their private range in `allow_private_cidrs` and their names in `allow`, for example `"allow": ["nexus.corp.example"], "allow_private_cidrs": ["10.20.0.0/16"]`. Only RFC1918 and IPv6 unique-local ranges can be opened; loopback, link-local and CGNAT stay shut.
 - A harness may add names for one sandbox (`egress_allow` on create; an API key can limit which names its holder may add). It can never add ranges. The model inside the sandbox can change nothing.
@@ -672,9 +673,9 @@ Then:
 
 Also check these changes:
 
-- Downloading a folder with an SDK or the pi extension no longer writes git hooks or config under `.git`. Scripts that need them must allow it (the SDK READMEs).
+- Downloading a folder with an SDK or the pi extension now writes only history under `.git`, and keeps a local file that the upload leaves out. Scripts that need more must allow it (the SDK READMEs).
 - An API key with `max_ttl_secs` now limits the age of its sandboxes: each one is destroyed after that time at the latest.
-- The retention sweep now also removes the rows of destroyed sandboxes (section 2). Raise `SBX_RETENTION_DAYS` first if you need older usage totals.
+- The retention sweep now also removes the rows of destroyed sandboxes (section 2). Raise `SBX_RETENTION_DAYS` first if you need older lists or usage figures.
 
 The control plane exits at start if port 7801 is taken. Its log says `listen tcp :7801: bind: address already in use`. Free the port, or set `SBX_PREVIEW_LISTEN` to another one.
 
@@ -718,11 +719,13 @@ Workers: back up `/etc/qafas/`, `/var/lib/qafas/tls/` (its pinned certificate) a
 
 ### Verify an install
 
-From a checkout, with Node.js 22, run the acceptance test against the control plane. It checks every connected host, or those that `--host` names ([tests/README.md](../tests/README.md)).
+From a checkout, with Node.js 22, run the acceptance test against the control plane. It checks every connected host, or those that `--host` names ([tests/README.md](../tests/README.md)). It has 16 checks, 11 of them on each host, so two hosts give 27 results. `--templates` adds the template build, which is skipped without it.
 
 ```sh
 node tests/acceptance.mjs http://cp.example:7800 "$SBX_ADMIN_TOKEN"
 ```
+
+The lines before the result start with `covered <host>`. They say what the run exercised on that host: the tier and backend, the workspace mode (`mount` or `upload`), how the memory limit showed (`outcome a`: only the process was killed; `outcome b`: the sandbox stopped), and whether stop/start and templates ran. A part that says `not run`, and every name after `skipped:`, was not checked.
 
 ### Troubleshooting
 
@@ -745,13 +748,15 @@ node tests/acceptance.mjs http://cp.example:7800 "$SBX_ADMIN_TOKEN"
 | `qafas doctor`: `native user` FAIL | the daemon runs as root, and a root daemon does not serve `native`: run `qafas` as the developer's own user (section 5.5) |
 | `qafas doctor`: `bwrap sandbox` FAIL, `bwrap: setting up uid map: Permission denied` | AppArmor restricts unprivileged user namespaces (Ubuntu 24.04 and later): add the `bwrap` profile in section 5.5 |
 | an allowed host is refused with `resolves only to unspecified addresses` | the resolver answers only `::` or `0.0.0.0` for that name, as a DNS blocker does: fix the resolver |
-| an allowed host is refused with `resolves to non-public address ::` (0.3.2 and earlier) | upgrade: a newer worker ignores `::`. Before that, make the resolver return no AAAA records for the name |
-| `504 the sandbox is still starting` | the create took over 240 s (a large image pull) and goes on: find the sandbox by its session or name in `GET /api/sandboxes` |
+| an allowed host is refused with `dns resolution failed` | neither the A nor the AAAA lookup on the worker gave an address; the event's `dns` field says why. A network without working IPv6 DNS needs no workaround |
+| an allowed host is refused with `resolves to non-public address ::` (0.3.2 and earlier) | upgrade: a newer worker ignores `::` |
+| `504 the sandbox is still starting` | the create took over 240 s (a large image pull) and goes on. The SDKs and `sbx` repeat it for up to 10 minutes. With the API, send the same body with the same `request_id` again |
+| `controlplane` exits with `cannot lock the database` | another control plane runs on this database: stop one of them |
 | `413` from the control plane | a JSON body over 1 MiB (16 MiB for `exec` and host batches): send files with the file API of the sandbox |
 
 ### Known limits
 
-- One control plane, SQLite, no high availability: keep backups.
+- One control plane, SQLite, no high availability: keep backups. Only one control plane can use a database: it locks `<database>.lock`, and a second one exits.
 - Capacity is checked on a wake only through the control plane, its relay included. A wake that does not fit answers `503`. A request that goes straight to a worker is not checked, and two wakes at the same moment can both pass.
 - The idle timer does not see a process that a finished command left in the background: a sandbox with only such a process is stopped as idle.
 - A worker serves one pooled runtime.
@@ -1015,7 +1020,7 @@ sbx run --host east -- 'python3 --version'
 
 The SDKs take `hostId` (`host_id`, `HostID`), the API takes `host_id`, and the dashboard's Create Sandbox form has a Host picker. The dashboard shows the `vm` tier of a cluster as **Kubernetes pod**.
 
-A create that names a host does not move to another one. It answers why that host cannot take it: `404` for an id that no host has, `503` when the host is not connected or has no room, `409` when it does not serve the runtime.
+A create that names a host does not move to another one. It answers why that host cannot take it: `404` for an id that no host has, `503` when the host is not connected or has no room, `409` when it does not serve the runtime or could never hold the size. An API key gets these without the host's figures.
 
 ### What is different in a pod
 
@@ -1038,10 +1043,12 @@ sbx pull <sandbox_id>              # pull from a sandbox that runs, into the cur
 ```
 
 - Files from the sandbox replace local files of the same path. Nothing is deleted.
-- Everything comes back, build output included. `--skip-ignored` leaves out what the upload leaves out (`node_modules`, `build`, `.env`, the `.sbxignore` rules).
-- Git hooks and config under `.git` are not written, because git would run them on your machine. `--allow-git-config` writes them. The SDKs have the same option.
+- Everything comes back, build output included. A local file that the upload leaves out (`.env`, `node_modules`, `build`, the `.sbxignore` rules) and that differs is kept. So a second pull does not refresh build output that the first one wrote.
+- `--overwrite-ignored` (`overwriteIgnored` in the SDKs) replaces those files too. `--skip-ignored` leaves out everything the upload leaves out.
+- Under `.git`, only history comes back (`objects`, `refs`, `logs`, `HEAD`, `index` and the like). Hooks, config and rebase state do not, because git could run them on your machine. `--allow-git-config` trusts the sandbox's `.git` and copies all of it.
+- `--max-size <n[K|M|G]>` refuses an archive above that size (default 2G).
 - Links that point outside the folder are not created. `sbx` lists what it skipped.
-- When a pull fails, the sandbox is kept and `sbx` shows the command to try again.
+- When a pull fails, the sandbox is kept and `sbx` shows the command to try again. The pi extension keeps the sandbox too, and shows the `sbx pull` command.
 
 ### Stop and start
 
@@ -1056,7 +1063,7 @@ On an added cluster, name the release `qafas-worker`.
 Turning it on restarts the worker, which destroys the sandboxes it has. Each new sandbox then has a volume claim of its size's disk. Warm sandboxes have one too.
 
 - `stop` (or an idle sandbox after `auto_stop_secs`, default 30 minutes) deletes the pod and keeps the claim. `start`, or the next use, makes a new pod on it.
-- A sandbox is not idle while a command runs, a shell or a preview socket is open, or an `async` session command runs. A process that a finished command left in the background does not count. `max_age_secs` still applies.
+- A sandbox is not idle while a command runs, a shell or a preview socket is open, or an `async` session command runs. A process that a finished command left in the background does not count. `max_age_secs` still applies. After 12 hours of work without a gap (`SBX_MAX_HOLD_SECS` in `worker.extraEnv`, `0` = no limit), the work no longer holds the sandbox.
 - The workspace and `/home/agent` are kept. Processes, `/tmp` and `/dev/shm` are lost.
 - Deleting the sandbox deletes the claim.
 - A stopped sandbox is destroyed, files included, after `auto_delete_secs` (default 86400 seconds, 24 hours). Set it for one sandbox with `auto_delete_secs` in the create request (the SDKs have a matching option), or for a worker with `SBX_AUTO_DELETE_SECS` in `worker.extraEnv`. `0` destroys the sandbox the moment it stops.
@@ -1077,7 +1084,7 @@ Limits:
 
 ### Remove a cluster, and add it again
 
-1. In **Hosts**, choose **Remove** for the cluster (or `DELETE /api/hosts/{id}`). Its credentials stop working and its sandboxes are marked destroyed. The control plane answers the worker `410`, and after about a minute the worker destroys their pods. Only that answer makes it destroy anything: a `401` or `403` does not. The control plane gives the `410` for 30 days; a worker that stays offline for longer keeps its sandboxes until you uninstall it.
+1. In **Hosts**, choose **Remove** for the cluster (or `DELETE /api/hosts/{id}`). Its credentials stop working and its sandboxes are marked destroyed. The control plane answers the worker `410`, and after about a minute the worker destroys their pods. Only the control plane's own `410` answer makes it destroy anything: a `401`, a `403` or another `410` does not. The control plane gives the `410` for 30 days; a worker that stays offline for longer keeps its sandboxes until you uninstall it.
 2. Uninstall the worker on that cluster.
 
    ```sh
@@ -1237,7 +1244,7 @@ Notes:
 
 Limits, before you turn builds on:
 
-- The build namespace is Pod Security `privileged`, and the worker may create Jobs there. **Turn `build.admissionPolicy` on** (Kubernetes 1.30+): without it, whoever takes over the worker can run a privileged pod on a node. The policy also refuses a probe with a `host` of its own and lifecycle hooks. It is a cluster-scoped object, so the install needs that right.
+- The build namespace is Pod Security `privileged`, and the worker may create Jobs there. **Turn `build.admissionPolicy` on** (Kubernetes 1.30+): without it, whoever takes over the worker can run a privileged pod on a node. The policy also refuses a probe with a `host` of its own and lifecycle hooks, and it checks debug containers added to a running pod. It is a cluster-scoped object, so the install needs that right.
 - Build steps are admin-trusted code. They use the cluster's ordinary network, not the egress proxy, and can read the push secret.
 
 ### gVisor and Kata
@@ -1252,6 +1259,18 @@ On an added cluster, name the release `qafas-worker`. Sandbox pods then run unde
 
 `kubectl -n qafas exec statefulset/qafas-worker -- /usr/bin/qafas doctor` (on an added cluster, `statefulset/qafas-worker-worker`) shows the `vm runtime` line. It judges by the class name (`gvisor`, `runsc` or `kata` in it). gVisor and Kata are not tested on Kubernetes.
 
+### A damaged record
+
+At start, a worker moves a record that it cannot read to `<id>.json.corrupt-<unix seconds>` on its state volume. It keeps the sandbox's volume claim as long as that file is there, so you can still get the files out. The log line `a volume claim of this name is never swept` names the claim.
+
+Copy what you need from the claim with a pod of your own in `qafas-sandboxes`. Then release the claim:
+
+```sh
+kubectl -n qafas-sandboxes delete pvc <claim>
+```
+
+The moved file stays, and `sbx_state_corrupt_records` counts it. To remove it, open the state volume as in [Back up and restore a cluster](#back-up-and-restore-a-cluster).
+
 ### Watch a cluster
 
 These show a cluster that is not healthy. The control plane's metrics are on its `/metrics`; a worker's are on `GET /api/hosts/{id}/metrics`.
@@ -1264,13 +1283,15 @@ These show a cluster that is not healthy. The control plane's metrics are on its
 | `sbxcp_events_restamped_total{host}` | it rises: the clock is wrong, or old events arrive after an outage |
 | `sbxcp_events_dropped_total{host}` | it rises: the host sends events that are refused |
 | `sbx_state_write_failing` | `1`: the worker cannot write its records |
+| `sbx_state_corrupt_records` | over `0`: records were moved aside (below) |
+| `sbx_events_overflowed_total` | it rises: the control plane does not take events fast enough, or not at all |
 | **Hosts** in the dashboard, `version` in `GET /api/hosts` | the worker's minor version differs from the control plane's |
 
 Log lines of the worker (`kubectl -n qafas logs statefulset/qafas-worker`):
 
 - `no tunnel stream to the control plane is open`
 - `waiting for this host id's lease`, `could not renew the lease`, `another worker took this host id's lease`
-- `sandbox records cannot be written`
+- `sandbox records cannot be written`, `unreadable sandbox record moved aside`
 - `the control plane refuses this host's credentials`, `the control plane says that this host was removed`
 
 Log lines of the control plane: `host clock differs from the control plane`, `worker version differs from the control plane`, `events dropped`, `sandbox stays without an owner`.
@@ -1306,10 +1327,14 @@ A worker that is not ready shows `0/1`. Its readiness probe runs `qafas ready`, 
 | `409 host "east" does not serve the vm runtime` | the create asks for a runtime that this host does not offer: change it, or do not name the host |
 | `503 host "east" does not have 4 cpus / 4096 MiB free (it has …)` | destroy sandboxes there, ask for a smaller size, or raise `worker.capacity` |
 | `503` `… cannot start this sandbox: it needs …`, or `the host has no room to start this sandbox` | the same, for a stopped sandbox |
+| `409 no host is large enough for this size` | no registered host has that much capacity at all: ask for a smaller size, or raise `worker.capacity` |
+| `503 host "east" has no room for this size` (API keys) | the same as `does not have … free` |
 | `409 host "east" does not have template "py312"` | create the template again |
-| `502 the sandbox ran out of memory and was stopped` | the pod hit its memory limit and the cluster killed it whole: use a larger size. With a storage class the files are kept |
+| `502 the sandbox ran out of memory and was stopped`, with a `resource.limit` alert | the pod hit its memory limit and the cluster killed it whole: use a larger size. With a storage class the files are kept |
+| `the sandbox request failed (request <id>)` | the worker failed the request: the control plane's log has its reply under the id |
 | `pod … is stuck on a node that does not answer` | the node is down and a forced delete did not remove the pod: delete the pod, or bring the node back |
 | `sandbox records cannot be written` in the worker's log; `the sandbox record cannot be written to the state directory` on create | the state volume is full or broken: free space or enlarge it |
-| `not every sandbox record is readable` | a record on the state volume is damaged: no volume claim is swept until a start that reads them all. The log names the file |
-| `the control plane refuses this host's credentials` | a `401` or `403`: a proxy, a WAF or an ingress answers in front of the control plane, or its database is older than the join. Sandboxes keep running |
+| `unreadable sandbox record moved aside` | a record on the state volume is damaged ([A damaged record](#a-damaged-record)) |
+| `sandbox records are unreadable; no volume claim is swept` | the worker cannot read its records directory: check the state volume, then restart the worker |
+| `the control plane refuses this host's credentials` | a `401`, a `403` or a `410` that is not the control plane's: a proxy, a WAF or an ingress answers in front of the control plane, or its database is older than the join. Sandboxes keep running |
 | `joining failed` in the worker's log | the token was used or has expired: make a new one. The worker retries other errors for 5 minutes |

@@ -129,7 +129,7 @@ The defaults offer 4 CPUs and 8 GiB to sandboxes and keep 2 warm pods of size `m
 
 Then run your [first sandbox on a cluster](docs/deployment.md#first-sandbox-on-a-cluster): forward both ports, read the admin token and use `sbx` from a directory under `/home`, `/Users` or `/workspace`.
 
-More clusters join from the dashboard (**Hosts** → **Add cluster**); they only connect outwards. In a pod your directory is uploaded as a copy. Bring the changes back with `sbx run --pull`, `sbx shell --pull` or `sbx pull <sandbox_id>`; git hooks and config are not copied. Stop and start need a storage class (`sandbox.storageClass`). The [deployment guide](docs/deployment.md#9-kubernetes) covers requirements, access and limits.
+More clusters join from the dashboard (**Hosts** → **Add cluster**); they only connect outwards. In a pod your directory is uploaded as a copy. Bring the changes back with `sbx run --pull`, `sbx shell --pull` or `sbx pull <sandbox_id>`. Git hooks and config are not copied, and local files that were not uploaded, such as `.env`, are kept. Stop and start need a storage class (`sandbox.storageClass`). The [deployment guide](docs/deployment.md#9-kubernetes) covers requirements, access and limits.
 
 ## Your first sandbox
 
