@@ -15,6 +15,7 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 /**
  * A single acquired sandbox. {@code close()} destroys it, so use try-with-resources. See {@link Qafas} for
@@ -34,6 +35,7 @@ public final class Sandbox implements AutoCloseable {
     private final String size;
     private final SandboxLimits limits;
     private final JsonObject createInfo;
+    String workspaceMode;
 
     public Sandbox(String endpoint, String token, String piSession, String id, String backend, String workspacePath) {
         this(endpoint, token, piSession, id, backend, workspacePath, null, null, null, null, null, null);
@@ -55,6 +57,9 @@ public final class Sandbox implements AutoCloseable {
         this.limits = limits;
         this.createInfo = createInfo;
     }
+
+    /** {@code mount} or {@code upload}; null on a handle not made by acquire. */
+    public String workspaceMode() { return workspaceMode; }
 
     /** Same as {@link Qafas#acquire(String, String, String, AcquireOptions)}. */
     public static Sandbox create(String url, String cwd, String piSession, AcquireOptions options) throws IOException {
@@ -115,6 +120,13 @@ public final class Sandbox implements AutoCloseable {
         int i = endpoint.indexOf("/sandboxes/");
         return i != -1 ? endpoint.substring(0, i) : endpoint;
     }
+
+    /** A relayed (tunnel) endpoint forwards only {@code /sandboxes/{id}/...}. */
+    String eventsBase() {
+        return RELAYED.matcher(endpoint).find() ? agentBase() : qafasRoot();
+    }
+
+    private static final Pattern RELAYED = Pattern.compile("/hosts/[^/]+/sandboxes/");
 
     // ---------------------------------------------------------------- exec
 
@@ -249,9 +261,20 @@ public final class Sandbox implements AutoCloseable {
 
     /** Downloads {@code remote} (file or directory) to {@code local}; same workspace guard as {@link #upload}. */
     public void download(String remote, Path local, boolean allowOutside) throws IOException {
+        download(remote, local, allowOutside, false);
+    }
+
+    /** {@code allowGitConfig} writes git hooks and config, which git runs on this machine. */
+    public void download(String remote, Path local, boolean allowOutside, boolean allowGitConfig) throws IOException {
+        download(remote, local, allowOutside, allowGitConfig, false);
+    }
+
+    /** {@code overwriteIgnored} replaces local files that the upload leaves out. */
+    public void download(String remote, Path local, boolean allowOutside, boolean allowGitConfig, boolean overwriteIgnored)
+            throws IOException {
         assertInsideWorkspace(remote, workspacePath, allowOutside);
         if (stat(remote).isDir()) {
-            Pack.unpackTar(downloadTar(remote), local);
+            Pack.unpackTar(downloadTar(remote), local, allowGitConfig, overwriteIgnored);
         } else {
             Path parent = local.toAbsolutePath().getParent();
             if (parent != null) Files.createDirectories(parent);
@@ -300,7 +323,7 @@ public final class Sandbox implements AutoCloseable {
      * id. The returned stream holds a WebSocket open: <b>close it</b> (try-with-resources).
      */
     public EventStream events() throws IOException {
-        Http.Ws ws = new Http.Ws(Http.toWs(qafasRoot()) + "/events/ws", Map.of("Authorization", "Bearer " + token));
+        Http.Ws ws = new Http.Ws(Http.toWs(eventsBase()) + "/events/ws", Map.of("Authorization", "Bearer " + token));
         return new EventStream(ws, id);
     }
 

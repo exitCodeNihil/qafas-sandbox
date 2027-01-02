@@ -30,7 +30,8 @@ try {
 ```
 
 - `runtime` is `"process" | "docker" | "firecracker"` (the wire's `native | vm | remote`, which `isolation` also takes). Omit it and the control plane picks, Firecracker first.
-- Pass a `cwd` as the second argument to start from a local directory: it is mounted at the same path (`native`, `vm`) or tarred and uploaded (`remote`).
+- Pass a `cwd` as the second argument to start from a local directory: it is mounted at the same path, or tarred and uploaded when the create reply says `workspace_mode: "upload"` (`remote`, Kubernetes; an older worker without the field: `remote` only).
+- `hostId` picks the host (cluster) to run on, through the control plane.
 - `acquire()` / `withSandbox()` are the same path with a callback that always destroys.
 
 ## Connecting
@@ -65,11 +66,24 @@ Point the client at the control plane (`:7800`), which places the sandbox and ha
 ```bash
 sbx doctor                                    # what the target is, which tiers are up
 sbx run [--isolation vm] [--size mini] -- 'pytest -q'     # create, run in the current directory, destroy
+                                              # run, shell and mcp take --host <id> to pick a host (cluster)
 sbx shell [<sandbox_id>] [--keep]             # an interactive shell; --keep leaves it running; an id rejoins
+sbx run --pull -- 'npm run format'            # ...and bring the folder back when it was uploaded as a copy
+sbx pull <sandbox_id> [--to <dir>]            # bring back the folder of a running sandbox
 sbx ls                                        # every sandbox the control plane knows
 sbx events <sandbox_id> [--follow]            # process, file and network timeline
 sbx mcp [--isolation …] [--template <name>]   # an MCP server on stdio
 ```
+
+Where the folder is uploaded as a copy (Kubernetes, `remote`), nothing comes back unless you ask: `--pull` (`run`, `shell`) or `sbx pull`. Files from the sandbox replace local files of the same path, local files the sandbox does not have are left alone, and nothing is deleted. Everything comes back, build output included, with one exception: a local file that the upload leaves out (`.env`, `node_modules`, `build`, your `.sbxignore` rules) and that differs is kept. So a second pull does not refresh build output that the first one wrote.
+
+- `--skip-ignored` leaves out everything the upload leaves out.
+- `--overwrite-ignored` (`overwriteIgnored`) replaces those local files too.
+- `--max-size <n[K|M|G]>` refuses an archive above that size (default 2G).
+
+Under `.git`, only history comes back (`objects`, `refs`, `logs`, `HEAD`, `index` and the like), in `sbx`, pi and `download()`. Hooks, config and rebase state do not: git could run them on your machine. `--allow-git-config` (`allowGitConfig`) means "trust this sandbox's `.git`" and copies all of it. A sandbox can still change any other file, including scripts your build runs: review before you run them.
+
+`download()` uses the `.sbxignore` of the destination folder plus the default rules.
 
 ## Coding agents
 

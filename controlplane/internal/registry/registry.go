@@ -17,10 +17,12 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/exitCodeNihil/qafas-sandbox/controlplane/internal/events"
@@ -64,6 +66,10 @@ func ConfigureTLS(caFile string, insecure bool, log *slog.Logger) error {
 // clientFor returns the HTTP client to talk to one host with. Plain-HTTP hosts keep
 // the shared client; HTTPS hosts get one per pinned fingerprint, cached.
 func clientFor(h *events.Host) *http.Client {
+	if IsTunnel(h) {
+		_, rt := Route(h)
+		return &http.Client{Timeout: httpClient.Timeout, Transport: rt}
+	}
 	if !strings.HasPrefix(h.URL, "https://") {
 		return httpClient
 	}
@@ -130,6 +136,7 @@ func HostState(h events.Host, now time.Time) string {
 type PlacementError struct {
 	Status int
 	Msg    string
+	Public string // for callers that must not see host names
 }
 
 func (e *PlacementError) Error() string { return e.Msg }
@@ -178,16 +185,33 @@ func PickHostForRequest(ctx context.Context, s *store.Store, req events.CreateSa
 	if err != nil {
 		return nil, "", err
 	}
+	if req.HostID != "" {
+		i := slices.IndexFunc(hosts, func(h events.Host) bool { return h.ID == req.HostID })
+		if i < 0 {
+			return nil, "", &PlacementError{Status: http.StatusNotFound, Msg: fmt.Sprintf("unknown host %q", req.HostID)}
+		}
+		hosts = hosts[i : i+1]
+		if HostState(hosts[0], time.Now()) != "live" || !Connected(hosts[0]) {
+			return nil, "", &PlacementError{Status: http.StatusServiceUnavailable, Msg: fmt.Sprintf("host %q is not connected", req.HostID)}
+		}
+	}
 	// A host that stopped heartbeating is not a candidate: "auto" prefers remote, so one
 	// dead remote host would otherwise 502 every request while a live vm host sits idle.
-	hosts = slices.DeleteFunc(hosts, func(h events.Host) bool { return HostState(h, time.Now()) != "live" })
+	registered := slices.Clone(hosts) // before the filters
+	hosts = slices.DeleteFunc(hosts, func(h events.Host) bool {
+		return HostState(h, time.Now()) != "live" || !Connected(h)
+	})
 
 	var matches []events.Host
 	var resolved string
 	if tier != events.IsolationAuto {
 		matches = FilterByTier(hosts, tier)
 		if len(matches) == 0 {
-			return nil, "", &PlacementError{Status: http.StatusConflict, Msg: fmt.Sprintf("no host serves the %s runtime", tier)}
+			msg := fmt.Sprintf("no host serves the %s runtime", tier)
+			if req.HostID != "" {
+				msg = fmt.Sprintf("host %q does not serve the %s runtime", req.HostID, tier)
+			}
+			return nil, "", &PlacementError{Status: http.StatusConflict, Msg: msg}
 		}
 		resolved = tier
 	} else {
@@ -202,12 +226,25 @@ func PickHostForRequest(ctx context.Context, s *store.Store, req events.CreateSa
 			}
 		}
 		if resolved == "" {
-			return nil, "", &PlacementError{Status: http.StatusConflict, Msg: fmt.Sprintf("no host serves any of %v", order)}
+			msg := fmt.Sprintf("no host serves any of %v", order)
+			if req.HostID != "" {
+				if len(allowed) > 0 {
+					order = slices.DeleteFunc(order, func(t string) bool { return !slices.Contains(allowed, t) })
+				}
+				msg = fmt.Sprintf("host %q does not serve any of %v", req.HostID, order)
+			}
+			return nil, "", &PlacementError{Status: http.StatusConflict, Msg: msg}
 		}
 	}
 
 	if req.Template != "" && req.Template != "base" {
 		matches, err = filterBySnapshot(ctx, hosts, matches, tokenSecret, resolved, req.Template)
+		var pe *PlacementError
+		if req.HostID != "" && errors.As(err, &pe) && pe.Status == http.StatusNotFound {
+			err = &PlacementError{Status: http.StatusConflict, Msg: fmt.Sprintf("host %q does not have template %q", req.HostID, req.Template)}
+		} else if req.HostID != "" && pe != nil {
+			pe.Public = "" // names only the caller's host
+		}
 		if err != nil {
 			return nil, "", err
 		}
@@ -219,13 +256,31 @@ func PickHostForRequest(ctx context.Context, s *store.Store, req events.CreateSa
 	}
 	fitting, best := filterByFit(matches, committed, requested, overcommitCPU, overcommitMem)
 	if len(fitting) == 0 {
-		return nil, "", &PlacementError{Status: http.StatusServiceUnavailable, Msg: fmt.Sprintf(
+		pe := &PlacementError{Status: http.StatusServiceUnavailable, Public: NoRoom, Msg: fmt.Sprintf(
 			"no host has %v cpus / %d MiB free (best: %s %v cpus / %d MiB)",
 			requested.Cpus, requested.MemMiB, best.hostID, best.freeCpus, best.freeMemMiB)}
+		if req.HostID != "" {
+			pe.Public = fmt.Sprintf("host %q has no room for this size", req.HostID)
+			pe.Msg = fmt.Sprintf("host %q does not have %v cpus / %d MiB free (it has %v cpus / %d MiB)",
+				req.HostID, requested.Cpus, requested.MemMiB, best.freeCpus, best.freeMemMiB)
+		}
+		couldHold := func(h events.Host) bool {
+			_, _, fits := Room(h, events.HostCommitted{}, requested, overcommitCPU, overcommitMem)
+			return fits
+		}
+		if !slices.ContainsFunc(FilterByTier(registered, resolved), couldHold) {
+			pe.Status, pe.Public = http.StatusConflict, tooBig
+		}
+		return nil, "", pe
 	}
 
 	return mostFreePool(fitting), resolved, nil
 }
+
+const (
+	NoRoom = "no host has room for this size" // this shortage can pass
+	tooBig = "no host is large enough for this size"
+)
 
 // hostFree is one candidate's free capacity, tracked only to build the 503 message's
 // "best" hint when nothing fits.
@@ -235,10 +290,19 @@ type hostFree struct {
 	freeMemMiB int64 // may be negative when already over-committed; shown as-is
 }
 
-// filterByFit narrows hosts to those with committed+requested <= caps*overcommit
+// Room returns what h has free and whether need fits: committed+need <= caps*overcommit
 // (docs/protocol.md §4 v5). A host with no registered caps (caps.cpus==0 && caps.mem_mib
-// ==0: a pre-v4c registration that never sent them) is treated as unlimited and always
-// fits, logged once per call so an operator notices the gap.
+// ==0: a pre-v4c registration that never sent them) is unlimited and always fits.
+func Room(h events.Host, committed events.HostCommitted, need events.SandboxLimits, overcommitCPU, overcommitMem float64) (freeCpus float64, freeMemMiB int64, fits bool) {
+	if h.Caps.CPUs == 0 && h.Caps.MemMiB == 0 {
+		return 0, 0, true
+	}
+	freeCpus = float64(h.Caps.CPUs)*overcommitCPU - committed.Cpus
+	freeMemMiB = int64(float64(h.Caps.MemMiB)*overcommitMem) - int64(committed.MemMiB)
+	return freeCpus, freeMemMiB, freeCpus >= need.Cpus && freeMemMiB >= int64(need.MemMiB)
+}
+
+// filterByFit keeps hosts with Room, and logs hosts that declare no capacity.
 func filterByFit(hosts []events.Host, committed map[string]events.HostCommitted, requested events.SandboxLimits, overcommitCPU, overcommitMem float64) (fit []events.Host, best hostFree) {
 	haveBest := false
 	for i := range hosts {
@@ -248,10 +312,8 @@ func filterByFit(hosts []events.Host, committed map[string]events.HostCommitted,
 			fit = append(fit, h)
 			continue
 		}
-		c := committed[h.ID]
-		freeCpus := float64(h.Caps.CPUs)*overcommitCPU - c.Cpus
-		freeMemMiB := int64(float64(h.Caps.MemMiB)*overcommitMem) - int64(c.MemMiB)
-		if freeCpus >= requested.Cpus && freeMemMiB >= int64(requested.MemMiB) {
+		freeCpus, freeMemMiB, fits := Room(h, committed[h.ID], requested, overcommitCPU, overcommitMem)
+		if fits {
 			fit = append(fit, h)
 		}
 		if !haveBest || freeMemMiB > best.freeMemMiB {
@@ -320,7 +382,8 @@ func filterBySnapshot(ctx context.Context, all, candidates []events.Host, tokenS
 	if !known {
 		return nil, &PlacementError{Status: http.StatusNotFound, Msg: fmt.Sprintf("unknown template %q", template)}
 	}
-	return nil, &PlacementError{Status: http.StatusConflict, Msg: fmt.Sprintf("snapshot %q is not active on any %s host: %s", template, tier, strings.Join(parts, ", "))}
+	msg := fmt.Sprintf("snapshot %q is not active on any %s host", template, tier)
+	return nil, &PlacementError{Status: http.StatusConflict, Msg: msg + ": " + strings.Join(parts, ", "), Public: msg}
 }
 
 // FilterByTier returns the hosts whose Tiers include tier. Shared by PickHostForRequest
@@ -359,6 +422,23 @@ type UpstreamError struct {
 
 func (e *UpstreamError) Error() string { return string(e.Body) }
 
+// maxReply bounds a worker reply held in memory; streamed proxies are not buffered.
+const maxReply = 32 << 20
+
+func readReply(r io.Reader) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r, maxReply+1))
+	if err == nil && len(b) > maxReply {
+		return nil, errors.New("reply is larger than 32 MiB")
+	}
+	return b, err
+}
+
+// CreateTimeout must be longer than the worker's pod wait.
+var CreateTimeout = 720 * time.Second
+
+// ErrUnanswered: the worker got the create but gave no usable reply, so it can have run.
+var ErrUnanswered = errors.New("no usable reply from the worker")
+
 // Acquire forwards the create request to the chosen host's qafas. `client` is the
 // caller's X-Sbx-Client, passed on so the host log attributes the sandbox to the harness
 // that asked for it rather than to the control plane (docs/security.md M33).
@@ -367,33 +447,42 @@ func Acquire(ctx context.Context, host *events.Host, tokenSecret, client string,
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, host.URL+"/sandboxes", bytes.NewReader(body))
+	base, _ := Route(host)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/sandboxes", bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Authorization", "Bearer "+tokenSecret)
+	httpReq.Header.Set("Authorization", Bearer(host, tokenSecret))
 	if client == "" {
 		client = "controlplane"
 	}
 	httpReq.Header.Set("X-Sbx-Client", client)
 
-	// A create may include a cold microVM boot or a snapshot restore; the 10 s
-	// shared timeout is for chatty calls. Same transport, longer deadline.
+	// A create can include a cold boot, restore or image pull, so use a longer timeout.
 	c := *clientFor(host)
-	c.Timeout = 120 * time.Second
+	c.Timeout = CreateTimeout
+	var connected atomic.Bool
+	httpReq = httpReq.WithContext(httptrace.WithClientTrace(httpReq.Context(),
+		&httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }}))
 	resp, err := c.Do(httpReq)
 	if err != nil {
+		if connected.Load() {
+			return nil, fmt.Errorf("qafas %s: %w: %w", host.ID, ErrUnanswered, err)
+		}
 		return nil, fmt.Errorf("qafas %s: %w", host.ID, err)
 	}
 	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, err := readReply(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("qafas %s: %w: %w", host.ID, ErrUnanswered, err)
+	}
 	if resp.StatusCode != http.StatusCreated {
 		return nil, &UpstreamError{Status: resp.StatusCode, Body: respBody}
 	}
 	var out events.CreateSandboxResp
 	if err := json.Unmarshal(respBody, &out); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("qafas %s: %w: %w", host.ID, ErrUnanswered, err)
 	}
 	out.HostID = host.ID
 	// The host row is the authority on which certificate is pinned for this host,
@@ -418,14 +507,15 @@ func do(ctx context.Context, host *events.Host, tokenSecret, method, path string
 	if body != nil {
 		reader = bytes.NewReader(body)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, host.URL+path, reader)
+	base, _ := Route(host)
+	req, err := http.NewRequestWithContext(ctx, method, base+path, reader)
 	if err != nil {
 		return 0, nil, err
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	req.Header.Set("Authorization", "Bearer "+tokenSecret)
+	req.Header.Set("Authorization", Bearer(host, tokenSecret))
 	for k, v := range extraHeaders {
 		if v != "" {
 			req.Header.Set(k, v)
@@ -444,7 +534,10 @@ func do(ctx context.Context, host *events.Host, tokenSecret, method, path string
 		return 0, nil, fmt.Errorf("qafas %s: %w", host.ID, err)
 	}
 	defer resp.Body.Close()
-	respBody, _ = io.ReadAll(resp.Body)
+	respBody, err = readReply(resp.Body)
+	if err != nil {
+		return 0, nil, fmt.Errorf("qafas %s: %w", host.ID, err)
+	}
 	return resp.StatusCode, respBody, nil
 }
 
@@ -474,10 +567,7 @@ func FetchMetrics(ctx context.Context, host *events.Host, tokenSecret string) (s
 	return do(ctx, host, tokenSecret, http.MethodGet, "/metrics", nil, 0, nil)
 }
 
-// TransportFor returns the RoundTripper that reaches host with the same TLS pinning as
-// every other forwarded request (nil means the default transport, fine for plain HTTP
-// hosts) — used by the /preview/{id}/{port}/{*rest} reverse proxy, which needs its own
-// http.Transport rather than the shared *http.Client the helpers above use.
+// TransportFor reaches a direct host with the same TLS pinning as other requests; nil is the default.
 func TransportFor(host *events.Host) http.RoundTripper {
 	if !strings.HasPrefix(host.URL, "https://") {
 		return nil

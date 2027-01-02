@@ -8,5 +8,5 @@ COPY --chown=nonroot:nonroot dist/empty/ /var/lib/controlplane/
 COPY dist/controlplane-linux-${TARGETARCH} /usr/bin/controlplane
 ENV SBX_LISTEN=:7800 SBX_DB=/var/lib/controlplane/sandbox.db
 VOLUME /var/lib/controlplane
-EXPOSE 7800
+EXPOSE 7800 7801
 ENTRYPOINT ["/usr/bin/controlplane"]

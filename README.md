@@ -14,13 +14,14 @@ Run your LLM coding agent's commands in a sandbox on your own hardware. *Qafas* 
 
 ## Quick start
 
-Try it on one machine, with the control plane and a worker side by side. Pick one:
+Try it on one machine or one cluster, with the control plane and a worker side by side. Pick one:
 
 | Install | For | Needs |
 |---|---|---|
 | [Linux packages](#linux-packages) | Ubuntu, Mint, RHEL, Rocky, Alma | x86_64 or arm64; 4 CPUs and 8 GB RAM are plenty to try it |
 | [Docker](#docker) | any Linux host with Docker | Docker Engine 26+ with the compose plugin |
 | [macOS from source](#macos-from-source) | a developer's Mac | podman, Rust, Go and Node.js |
+| [Kubernetes](#kubernetes) | a cluster | Kubernetes 1.29+ with enforced NetworkPolicy, and Helm 3.14+ |
 
 Running it for a team, or without internet? See [docs/deployment.md](docs/deployment.md) and [docs/airgap.md](docs/airgap.md).
 
@@ -115,6 +116,21 @@ make dev-local                     # control plane :7800 + worker :7700, native 
 export SBX_URL=http://localhost:7800 SBX_ADMIN_TOKEN=admin      # in another terminal
 ```
 
+### Kubernetes
+
+A sandbox is a pod. Install the release's Helm chart:
+
+```sh
+V=0.3.2                                     # x-release-please-version
+helm install qafas oci://ghcr.io/exitcodenihil/charts/qafas --version $V -n qafas --create-namespace
+```
+
+The defaults offer 4 CPUs and 8 GiB to sandboxes and keep 2 warm pods of size `medium`. Each warm pod requests 2 CPUs and 2 GiB from the cluster. On a small test cluster, add `--set worker.poolSize=1 --set worker.capacity.cpus=2 --set worker.capacity.memMib=4096 --set sandbox.cpuRequestPercent=10`.
+
+Then run your [first sandbox on a cluster](docs/deployment.md#first-sandbox-on-a-cluster): forward both ports, read the admin token and use `sbx` from a directory under `/home`, `/Users` or `/workspace`.
+
+More clusters join from the dashboard (**Hosts** → **Add cluster**); they only connect outwards. In a pod your directory is uploaded as a copy. Bring the changes back with `sbx run --pull`, `sbx shell --pull` or `sbx pull <sandbox_id>`. Git hooks and config are not copied, and local files that were not uploaded, such as `.env`, are kept. Stop and start need a storage class (`sandbox.storageClass`). The [deployment guide](docs/deployment.md#9-kubernetes) covers requirements, access and limits.
+
 ## Your first sandbox
 
 1. Open the dashboard at `http://<this host>:7800` and sign in with `SBX_ADMIN_TOKEN`. **Hosts** shows the worker and its capacity.
@@ -127,6 +143,7 @@ export SBX_URL=http://localhost:7800 SBX_ADMIN_TOKEN=admin      # in another ter
    sbx shell --keep                             # an interactive shell that outlives your session
    sbx ls                                       # every sandbox the control plane knows
    sbx events <sandbox_id> --follow             # its process, file and network timeline
+   sbx run --pull -- 'make build'               # where the directory is a copy (Kubernetes, microVM): bring changes back
    ```
 
 3. Give people or agents access. Create an **API key** in the dashboard, choose the sizes and tiers it may use, and hand out `SBX_API_KEY` instead of the admin token. Coding agents plug in through `sbx mcp` or the snippets in `deploy/harnesses/`; see the [TypeScript SDK README](sdk/ts/README.md).
@@ -157,13 +174,15 @@ The dashboard keeps every sandbox's process, file and network timeline, each all
 - A **worker** (`qafas`) runs the sandboxes on its own host.
 - The **control plane** places them, keeps the history and serves the dashboard.
 - Clients ask the control plane for a sandbox, then talk to the worker directly to use it. On one machine both run side by side.
+- A Kubernetes worker connects outwards to the control plane, which relays its clients.
+- Sandbox previews are served on a port of their own, `:7801`, apart from the dashboard.
 
 ### Isolation tiers
 
 | Tier | Also accepted as | Boundary | Use it for |
 |---|---|---|---|
 | `native` | `process` | the OS sandbox (Seatbelt on macOS; bwrap, Landlock and seccomp on Linux), sharing the host kernel | fast iteration on trusted code, on a developer's own machine |
-| `vm` | `docker` | a container with its own root filesystem (Docker or podman); what stands between it and the host depends on the host, see below | general purpose, and code you do not trust when one team runs it (not hostile code from several tenants) |
+| `vm` | `docker` | a container with its own root filesystem (Docker or podman), or a pod on the `kubernetes` backend; what stands between it and the host depends on the host, see below | general purpose, and code you do not trust when one team runs it (not hostile code from several tenants) |
 | `remote` | `firecracker` | a Firecracker microVM with its own kernel (Linux with KVM) | the strongest isolation: hostile or multi-tenant code, shared hosts |
 
 A request with `trust: untrusted` never runs on `native`.
@@ -172,6 +191,7 @@ What `vm` isolates depends on where it runs:
 
 - **macOS:** the container engine is a VM (the podman machine), so a VM boundary separates every sandbox from the Mac. Concurrent sandboxes share that VM's kernel.
 - **Linux:** a container on the host's own kernel (namespaces, seccomp, no capabilities, read-only root, no network but the proxy). A kernel exploit inside a sandbox is a host compromise. Set `SBX_VM_RUNTIME` to a sandboxing OCI runtime (gVisor `runsc`, Kata) to put a user-space kernel or a VM in between; `qafas doctor` shows which one is in effect ([deployment guide](docs/deployment.md), [security.md](docs/security.md)).
+- **Kubernetes:** a pod on the node's kernel, the same container boundary. A `RuntimeClass` (`sandbox.runtimeClass`) puts gVisor or Kata in between.
 - Hostile code from several tenants belongs on `remote`. A host that can run Firecracker serves `remote` instead of `vm`, so there `trust: untrusted` lands on a microVM; a Linux host without it sends it to `vm`, a container boundary.
 
 ### Sizes

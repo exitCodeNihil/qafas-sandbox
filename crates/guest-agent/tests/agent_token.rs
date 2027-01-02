@@ -43,6 +43,7 @@ fn the_token_is_in_no_initial_environment_and_still_enforced() {
 
     // Not PID 1 and not root-booting, so this takes the container path, the one
     // that carries a token.
+    let log = std::fs::File::create(dir.join("agent.log")).unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_guest-agent"))
         .env_clear()
         .env("HOME", &dir)
@@ -50,28 +51,41 @@ fn the_token_is_in_no_initial_environment_and_still_enforced() {
         .env("SBX_ID", "token-test")
         .env("SBX_AGENT_TOKEN", TOKEN)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
         .spawn()
         .expect("spawn guest-agent");
     let pid = child.id();
-    let _agent = Agent(child);
+    let mut agent = Agent(child);
 
     // /healthz is open; it answers only once the process has re-exec'd and bound.
     let up = Instant::now();
     while get("/healthz", None).ok() != Some(200) {
-        assert!(up.elapsed() < Duration::from_secs(20), "guest-agent never answered /healthz (port busy?)");
+        assert!(
+            up.elapsed() < Duration::from_secs(20),
+            "guest-agent never answered /healthz: exited {:?}, /dev/vsock exists {}, log {:?}",
+            agent.0.try_wait(),
+            std::path::Path::new("/dev/vsock").exists(),
+            std::fs::read_to_string(dir.join("agent.log")).unwrap_or_default()
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    // What a process in the sandbox can read: the initial block, byte for byte.
-    let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap();
-    let environ = String::from_utf8_lossy(&environ);
-    assert!(!environ.contains(TOKEN), "token value in /proc/{pid}/environ: {environ:?}");
-    assert!(!environ.contains("AGENT_TOKEN"), "token name left in /proc/{pid}/environ: {environ:?}");
+    // The agent is not dumpable, but root can still read its initial environment.
+    let root = nix::unistd::geteuid().is_root();
+    assert_eq!(std::fs::File::open(format!("/proc/{pid}/mem")).is_ok(), root);
+    match std::fs::read(format!("/proc/{pid}/environ")) {
+        Err(e) => assert!(!root && e.kind() == std::io::ErrorKind::PermissionDenied, "{e}"),
+        Ok(environ) => {
+            assert!(root, "/proc/{pid}/environ is readable by the agent's uid");
+            let environ = String::from_utf8_lossy(&environ);
+            assert!(!environ.contains(TOKEN), "token value in /proc/{pid}/environ: {environ:?}");
+            assert!(!environ.contains("AGENT_TOKEN"), "token name left in /proc/{pid}/environ: {environ:?}");
+        }
+    }
 
     // The memfd that carried it across the exec is closed again.
-    for e in std::fs::read_dir(format!("/proc/{pid}/fd")).unwrap().flatten() {
+    for e in std::fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten() {
         let link = std::fs::read_link(e.path()).unwrap_or_default();
         assert!(!link.to_string_lossy().starts_with("/memfd:"), "memfd still open: {link:?}");
     }

@@ -1,0 +1,229 @@
+{{- if .Values.worker.enabled }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "qafas.workerName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "qafas.labels" (dict "root" . "component" "worker") | nindent 4 }}
+automountServiceAccountToken: true
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "qafas.egressConfigMap" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "qafas.labels" (dict "root" . "component" "worker") | nindent 4 }}
+data:
+  egress.json: |
+    {{- include "qafas.egressPolicy" . | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "qafas.workerName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "qafas.labels" (dict "root" . "component" "worker") | nindent 4 }}
+spec:
+  serviceName: {{ include "qafas.workerName" . }}
+  replicas: 1
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Delete
+    whenScaled: Retain
+  selector:
+    matchLabels:
+      {{- include "qafas.selectorLabels" (dict "root" . "component" "worker") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "qafas.labels" (dict "root" . "component" "worker") | nindent 8 }}
+      annotations:
+        checksum/egress: {{ include "qafas.egressPolicy" . | sha256sum }}
+        checksum/tokens: {{ toJson .Values.tokens | sha256sum }}
+        {{- if .Values.worker.joinToken }}
+        checksum/join: {{ .Values.worker.joinToken | toString | sha256sum }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "qafas.workerName" . }}
+      terminationGracePeriodSeconds: 60
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        # Without this the kubelet adds group access to each file, and the worker refuses a 0660 key
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: worker
+          image: {{ include "qafas.image" (dict "root" . "repository" .Values.worker.image.repository) }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: egress
+              containerPort: 3128
+            - name: canary
+              containerPort: 3127
+          env:
+            - name: SBX_TIERS
+              value: vm
+            - name: SBX_LISTEN
+              value: "0.0.0.0:7700"
+            - name: SBX_TUNNEL
+              value: "1"
+            - name: SBX_STATE_DIR
+              value: /var/lib/qafas
+            - name: SBX_POLICY
+              value: /etc/qafas/egress.json
+            - name: SBX_HOST_ID
+              value: {{ .Values.worker.hostId | default .Release.Name | toString | quote }}
+            - name: SBX_CP_URL
+              value: {{ include "qafas.controlPlaneURL" . | quote }}
+            {{- if .Values.worker.caSecret.name }}
+            - name: SBX_CA_FILE
+              value: {{ printf "/etc/qafas/ca/%s" (.Values.worker.caSecret.key | default "ca.crt") | quote }}
+            {{- end }}
+            {{- if .Values.worker.joinToken }}
+            - name: SBX_JOIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "qafas.joinSecret" . }}
+                  key: join
+            {{- else }}
+            - name: SBX_HOST_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "qafas.tokensSecret" . }}
+                  key: host
+            - name: SBX_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "qafas.tokensSecret" . }}
+                  key: secret
+            {{- end }}
+            - name: SBX_K8S_NAMESPACE
+              value: {{ include "qafas.sandboxNamespace" . | quote }}
+            - name: SBX_K8S_POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: SBX_K8S_CPUS
+              value: {{ .Values.worker.capacity.cpus | toString | quote }}
+            - name: SBX_K8S_MEM_MIB
+              value: {{ .Values.worker.capacity.memMib | int64 | quote }}
+            - name: SBX_K8S_STORAGE_CLASS
+              value: {{ .Values.sandbox.storageClass | toString | quote }}
+            - name: SBX_K8S_WORKSPACE_ROOTS
+              value: {{ join "," .Values.sandbox.workspaceRoots | quote }}
+            - name: SBX_K8S_IMAGE_PULL_SECRET
+              value: {{ .Values.sandbox.imagePullSecret | toString | quote }}
+            - name: SBX_K8S_CPU_REQUEST_PERCENT
+              value: {{ .Values.sandbox.cpuRequestPercent | int64 | quote }}
+            - name: SBX_VM_RUNTIME
+              value: {{ .Values.sandbox.runtimeClass | toString | quote }}
+            - name: SBX_TEMPLATE_IMAGE
+              value: {{ include "qafas.templateImage" . | quote }}
+            - name: SBX_POOL_SIZE
+              value: {{ .Values.worker.poolSize | int64 | quote }}
+            - name: SBX_TUNNEL_IDLE
+              value: {{ .Values.worker.tunnelIdle | int64 | quote }}
+            {{- if .Values.build.enabled }}
+            - name: SBX_K8S_BUILD_NAMESPACE
+              value: {{ include "qafas.buildNamespace" . | quote }}
+            - name: SBX_K8S_BUILD_REGISTRY
+              value: {{ .Values.build.registry | quote }}
+            - name: SBX_K8S_BUILD_REGISTRY_PULL
+              value: {{ .Values.build.registryPull | quote }}
+            - name: SBX_K8S_BUILD_REGISTRY_INSECURE
+              value: {{ ternary "1" "0" .Values.build.insecure | quote }}
+            - name: SBX_K8S_BUILD_PUSH_SECRET
+              value: {{ .Values.build.pushSecret | quote }}
+            {{- with .Values.build.image }}
+            - name: SBX_K8S_BUILD_IMAGE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.worker.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          startupProbe:
+            exec:
+              command:
+                - /usr/bin/qafas
+                - ready
+            periodSeconds: 5
+            failureThreshold: 120
+            timeoutSeconds: 3
+          readinessProbe:
+            exec:
+              command:
+                - /usr/bin/qafas
+                - ready
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            tcpSocket:
+              port: egress
+            periodSeconds: 20
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: state
+              mountPath: /var/lib/qafas
+            - name: egress-policy
+              mountPath: /etc/qafas/egress.json
+              subPath: egress.json
+              readOnly: true
+            {{- if .Values.worker.caSecret.name }}
+            - name: ca
+              mountPath: /etc/qafas/ca
+              readOnly: true
+            {{- end }}
+          {{- with .Values.worker.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: egress-policy
+          configMap:
+            name: {{ include "qafas.egressConfigMap" . }}
+        {{- if .Values.worker.caSecret.name }}
+        - name: ca
+          secret:
+            secretName: {{ .Values.worker.caSecret.name }}
+        {{- end }}
+      {{- with .Values.worker.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.worker.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  volumeClaimTemplates:
+    - metadata:
+        name: state
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        {{- with .Values.worker.persistence.storageClass }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.worker.persistence.size }}
+{{- end }}

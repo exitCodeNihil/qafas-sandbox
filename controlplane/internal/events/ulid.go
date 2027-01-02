@@ -2,6 +2,7 @@ package events
 
 import (
 	"crypto/rand"
+	"strings"
 	"time"
 )
 
@@ -22,6 +23,24 @@ func NewULID() string {
 	b[5] = byte(ms)
 	_, _ = rand.Read(b[6:])
 	return encodeCrockford(b)
+}
+
+// ULIDTime is the time part of a canonical (upper case) ULID.
+func ULIDTime(id string) (time.Time, bool) {
+	if len(id) != 26 || id[0] > '7' {
+		return time.Time{}, false
+	}
+	var ms int64
+	for i := range len(id) {
+		v := strings.IndexByte(crockford, id[i])
+		if v < 0 {
+			return time.Time{}, false
+		}
+		if i < 10 {
+			ms = ms<<5 | int64(v)
+		}
+	}
+	return time.UnixMilli(ms), true
 }
 
 // encodeCrockford base32-encodes 16 bytes (128 bits) into the 26-char ULID string with

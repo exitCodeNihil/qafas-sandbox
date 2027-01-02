@@ -22,6 +22,7 @@ The install runs in this order:
 | [4. Micro-segmentation](#4-micro-segmentation) | your firewalls | open the few flows the segments need |
 | [5. Verify nothing leaves](#5-verify-nothing-leaves) | a worker | check that nothing else leaves |
 | [6. Upgrades offline](#6-upgrades-offline) | all | the same path for a new release |
+| [7. Kubernetes](#7-kubernetes) | your clusters | the chart, three images and a private registry |
 
 ## 1. Stage the artifacts
 
@@ -237,6 +238,7 @@ Qafas needs very few flows, and every one has a fixed direction. Open these betw
 | from | to | port | purpose | needed |
 |---|---|---|---|---|
 | clients | control plane | 7800/tcp | API, dashboard | always |
+| clients, browsers | control plane | 7801/tcp | sandbox previews (v5.5) | if previews are used |
 | clients | every worker | 7700/tcp | exec, files, shell, browser — the data path does not go through the control plane | always |
 | workers | control plane | 7800/tcp | registration, heartbeats, events | always |
 | control plane | every worker | 7700/tcp | create, destroy, metrics, previews | always |
@@ -303,3 +305,90 @@ In a rehearsal of this page (Ubuntu 24.04, podman, every packet to the internet 
 3. Upgrade the control plane, then the workers: the same `apt`/`dnf install ./…` with the new files. Keep your edited `qafas.toml` when apt asks ([deployment.md](deployment.md), Upgrades).
 4. Firecracker workers: extract the new bundle with `tar -xpm` (the fresh timestamps make qafas recapture `base`), then restart `qafas`.
 5. Rebuild your own templates; they carry the guest agent of the release that built them.
+
+## 7. Kubernetes
+
+v5.5. For clusters, read [deployment.md](deployment.md) section 9 first.
+
+### What to carry in
+
+| artifact | from |
+|---|---|
+| the chart archive `qafas-chart-$V.tgz` | the release |
+| the images `controlplane`, `qafas`, `sbx-base` | `qafas-save-images.sh` (section 1) |
+| `qafas-load-images.sh`, `images.txt` | the release |
+| `moby/buildkit:v0.26.3-rootless` | Docker Hub; only for Dockerfile templates. It is not in `images.txt` |
+| Helm | your OS mirror or its own release |
+
+A cluster that only gets a worker does not need `controlplane`.
+
+Download the chart beside the other assets (section 1), before you check the sums:
+
+```sh
+gh release download v$V -R exitCodeNihil/qafas-sandbox -p 'qafas-chart-*.tgz'
+```
+
+### Install from your registry
+
+1. Push the images to your registry (section 2, Method B). The nodes must trust its certificate.
+
+2. If the registry needs a login, create the secret for the control plane and worker pods before the install.
+
+   ```sh
+   kubectl create namespace qafas
+   kubectl -n qafas create secret docker-registry regcred \
+     --docker-server=$REG --docker-username=... --docker-password=...
+   ```
+
+3. Point the chart at your registry.
+
+   ```sh
+   helm install qafas ./qafas-chart-$V.tgz -n qafas --create-namespace \
+     --set image.registry=$REG/exitcodenihil/qafas-sandbox
+   ```
+
+   With a login, add `--set 'image.pullSecrets[0].name=regcred' --set sandbox.imagePullSecret=regcred`, and create the secret for the sandbox pods right after the install. The chart creates the sandbox namespace, and the worker restarts until it can pull.
+
+   ```sh
+   kubectl -n qafas-sandboxes create secret docker-registry regcred \
+     --docker-server=$REG --docker-username=... --docker-password=...
+   ```
+
+   | Value | Secret lives in | Used by |
+   |---|---|---|
+   | `image.pullSecrets[0].name` | the release namespace (`qafas`) | control plane and worker pods |
+   | `sandbox.imagePullSecret` | the sandbox namespace (`qafas-sandboxes`) | sandbox pods |
+
+4. To let sandboxes use internal mirrors, set `egress.policy` to your `egress.json`, with `allow_private_cidrs` (section 4).
+
+### Templates
+
+Templates from an image need that image in your registry. Templates from a Dockerfile also need:
+
+- the BuildKit image in your registry: push it yourself, then set `--set build.image=$REG/moby/buildkit:v0.26.3-rootless`;
+- every `FROM` image in a registry that the build pod can reach;
+- a registry to push to, `build.registry`, which the nodes can pull from. `build.pushSecret` is also the login for the BuildKit image and the `FROM` images.
+
+`build.pushSecret` names a secret in the build namespace, which the chart creates when `build.enabled` is on. Create it after that:
+
+```sh
+kubectl -n qafas-builds create secret docker-registry registry-push \
+  --docker-server=$REG --docker-username=... --docker-password=...
+```
+
+A build against a registry with a private CA is not supported for now: the build Job mounts no CA. Two ways around it:
+
+- use a plain HTTP registry inside the cluster, with `build.insecure=true`. The nodes' runtime must allow it as well;
+- set `build.image` to a BuildKit image of your own that already has the CA in its system bundle. This is not tested.
+
+`RUN` steps use the build pod's network, not the egress proxy: point `pip`, `apt` and `npm` at your mirrors in the Dockerfile. [deployment.md](deployment.md) section 9 has the worked example and the limits.
+
+### Added clusters
+
+The command that the dashboard shows names the chart on `ghcr.io`. Put your chart archive in its place, drop `--version`, and add `--set image.registry=$REG/exitcodenihil/qafas-sandbox`.
+
+The only flow between an added cluster and the rest is its worker to the control plane's URL. Nothing connects into the cluster, and clients do not: the control plane relays them.
+
+### Upgrades
+
+Carry in the new chart archive and images, then run `helm upgrade` with the same values, on the control plane's cluster first. The upgrade restarts the worker: without a storage class this destroys its sandboxes, with one they are parked and resumed.

@@ -1,0 +1,146 @@
+{{- if .Values.worker.enabled }}
+{{- if .Values.sandbox.createNamespace }}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ include "qafas.sandboxNamespace" . }}
+  labels:
+    {{- include "qafas.labels" (dict "root" . "component" "sandbox") | nindent 4 }}
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+---
+{{- end }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "qafas.workerName" . }}
+  namespace: {{ include "qafas.sandboxNamespace" . }}
+  labels:
+    {{- include "qafas.labels" (dict "root" . "component" "worker") | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["create", "get", "list", "delete"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["create", "get", "list", "delete"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create", "get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "qafas.workerName" . }}
+  namespace: {{ include "qafas.sandboxNamespace" . }}
+  labels:
+    {{- include "qafas.labels" (dict "root" . "component" "worker") | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "qafas.workerName" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "qafas.workerName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- if .Values.sandbox.quota.enabled }}
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: {{ include "qafas.nameWith" (dict "root" . "suffix" "sandbox") }}
+  namespace: {{ include "qafas.sandboxNamespace" . }}
+  labels:
+    {{- include "qafas.labels" (dict "root" . "component" "sandbox") | nindent 4 }}
+spec:
+  hard:
+    {{- toYaml .Values.sandbox.quota.hard | nindent 4 }}
+{{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "qafas.nameWith" (dict "root" . "suffix" "sandbox-default-deny") }}
+  namespace: {{ include "qafas.sandboxNamespace" . }}
+  labels:
+    {{- include "qafas.labels" (dict "root" . "component" "sandbox") | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "qafas.nameWith" (dict "root" . "suffix" "sandbox-egress") }}
+  namespace: {{ include "qafas.sandboxNamespace" . }}
+  labels:
+    {{- include "qafas.labels" (dict "root" . "component" "sandbox") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      qafas.dev/role: sandbox
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+          podSelector:
+            matchLabels:
+              {{- include "qafas.selectorLabels" (dict "root" . "component" "worker") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 3128
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "qafas.nameWith" (dict "root" . "suffix" "sandbox-ingress") }}
+  namespace: {{ include "qafas.sandboxNamespace" . }}
+  labels:
+    {{- include "qafas.labels" (dict "root" . "component" "sandbox") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      qafas.dev/role: sandbox
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+          podSelector:
+            matchLabels:
+              {{- include "qafas.selectorLabels" (dict "root" . "component" "worker") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 7777
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "qafas.nameWith" (dict "root" . "suffix" "worker-ingress") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "qafas.labels" (dict "root" . "component" "worker") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "qafas.selectorLabels" (dict "root" . "component" "worker") | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ include "qafas.sandboxNamespace" . }}
+      ports:
+        - protocol: TCP
+          port: 3128
+        - protocol: TCP
+          port: 3127
+{{- end }}

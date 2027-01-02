@@ -61,7 +61,7 @@ func (a *API) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	sandboxes, err := a.store.ListSandboxes(ctx, "", "", "", "")
+	sandboxes, err := a.store.CountSandboxes(ctx)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -81,12 +81,20 @@ func (a *API) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	g := metrics.Gauges{
 		Sandboxes: map[metrics.SandboxKey]int{}, ApiKeySandboxes: map[string]int{},
 		HostCaps: map[string]events.HostCaps{}, HostCommitted: map[string]events.HostCommitted{},
+		HostConnected: map[string]bool{}, ClockSkew: map[string]int64{}, Streams: map[string]events.TunnelStreams{},
 	}
 	for _, h := range hosts {
 		if registry.HostState(h, now) == "live" {
 			g.HostsLive++
 		} else {
 			g.HostsStale++
+		}
+		g.HostConnected[h.ID] = registry.Connected(h)
+		if registry.IsTunnel(&h) {
+			g.Streams[h.ID] = registry.Streams(h.ID)
+		}
+		if h.ClockSkewSecs != nil {
+			g.ClockSkew[h.ID] = *h.ClockSkewSecs
 		}
 		g.HostCaps[h.ID] = h.Caps
 		g.HostCommitted[h.ID] = committed[h.ID]
@@ -96,7 +104,7 @@ func (a *API) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		if tier == "" {
 			tier = "unknown"
 		}
-		g.Sandboxes[metrics.SandboxKey{HostID: sb.HostID, Tier: tier, State: sb.State}]++
+		g.Sandboxes[metrics.SandboxKey{HostID: sb.HostID, Tier: tier, State: sb.State}] += sb.N
 	}
 	for _, k := range keys {
 		if k.LiveSandboxes > 0 {
@@ -125,7 +133,7 @@ func (a *API) handleHostMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 	status, body, err := registry.FetchMetrics(r.Context(), host, a.tokenSecret)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		hostError(w, r, host.ID, err)
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")

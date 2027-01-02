@@ -66,7 +66,7 @@ export default function ApiKeysPage() {
       onAction: async () => {
         setRevokeError(null);
         try {
-          await api.del(`/api/keys/${key.id}`);
+          await api.del(`/api/keys/${encodeURIComponent(key.id)}`);
           void qc.invalidateQueries({ queryKey: ["keys"] });
         } catch (err) {
           setRevokeError(err instanceof ApiError ? `${key.name}: ${err.message}` : `${key.name}: revoke failed`);
@@ -86,7 +86,7 @@ export default function ApiKeysPage() {
       onAction: async () => {
         setRevokeError(null);
         try {
-          await api.del(`/api/keys/${key.id}`);
+          await api.del(`/api/keys/${encodeURIComponent(key.id)}`);
           void qc.invalidateQueries({ queryKey: ["keys"] });
         } catch (err) {
           setRevokeError(err instanceof ApiError ? `${key.name}: ${err.message}` : `${key.name}: delete failed`);

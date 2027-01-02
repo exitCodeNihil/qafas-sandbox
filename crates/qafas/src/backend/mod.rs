@@ -1,8 +1,8 @@
 //! One trait, two implementations, one connector type. The connector is what
 //! the agent reverse proxy dials: a published loopback port (podman), the egress
-//! proxy's relay onto the sandbox network (rootful podman on Linux) or a
-//! Firecracker vsock UDS (firecracker).
+//! proxy's relay onto the sandbox network (rootful podman on Linux), a pod's address or a vsock UDS.
 
+pub mod kubernetes;
 pub mod native;
 pub mod podman;
 
@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use anyhow::Context;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -52,9 +53,7 @@ impl std::fmt::Debug for Keepalive {
     }
 }
 
-/// Container name → its current address on the sandbox network, kept by the
-/// podman backend, so a `Relay` connector follows a container across stop/start
-/// without the sandbox record ever changing.
+/// Container or pod name to current address, so it can change across stop and start.
 pub type RelayTable = Arc<std::sync::Mutex<std::collections::HashMap<String, IpAddr>>>;
 
 #[derive(Debug, Clone)]
@@ -65,6 +64,11 @@ pub enum Connector {
     /// connect time. Used where the host has no route onto that network.
     Relay {
         via: SocketAddr,
+        name: String,
+        port: u16,
+        table: RelayTable,
+    },
+    Pod {
         name: String,
         port: u16,
         table: RelayTable,
@@ -81,19 +85,39 @@ pub enum Connector {
     },
 }
 
+/// Keepalive ends dead client connections, which else keep a sandbox awake.
+pub fn tune(tcp: &tokio::net::TcpStream) {
+    use std::os::fd::AsRawFd;
+    #[cfg(target_os = "macos")]
+    const IDLE: libc::c_int = libc::TCP_KEEPALIVE;
+    #[cfg(not(target_os = "macos"))]
+    const IDLE: libc::c_int = libc::TCP_KEEPIDLE;
+    let _ = tcp.set_nodelay(true);
+    for (level, name, value) in [
+        (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+        (libc::IPPROTO_TCP, IDLE, 30),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 10),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3),
+    ] {
+        let value: libc::c_int = value;
+        let len = std::mem::size_of_val(&value) as libc::socklen_t;
+        unsafe { libc::setsockopt(tcp.as_raw_fd(), level, name, std::ptr::from_ref(&value).cast(), len) };
+    }
+}
+
 impl Connector {
     pub async fn connect(&self) -> anyhow::Result<Conn> {
         match self {
             Connector::Tcp(addr) => {
                 let s = tokio::net::TcpStream::connect(addr).await?;
-                s.set_nodelay(true)?; // Nagle stalls a multi-write body by the peer's delayed ACK
+                tune(&s); // Nagle and delayed ACK stall multi-write bodies
                 Ok(Box::new(s))
             }
             Connector::Relay { via, name, port, table } => {
                 let ip = table.lock().unwrap().get(name).copied();
                 let Some(ip) = ip else { anyhow::bail!("{name} has no address on the sandbox network") };
                 let mut s = tokio::net::TcpStream::connect(via).await?;
-                s.set_nodelay(true)?;
+                tune(&s);
                 s.write_all(format!("CONNECT {ip}:{port} HTTP/1.1\r\nHost: {ip}:{port}\r\n\r\n").as_bytes()).await?;
                 let mut r = BufReader::new(&mut s);
                 let mut line = String::new();
@@ -105,6 +129,12 @@ impl Connector {
                     line.clear();
                     r.read_line(&mut line).await?;
                 }
+                Ok(Box::new(s))
+            }
+            Connector::Pod { name, .. } => {
+                let Some(addr) = self.tcp_authority() else { anyhow::bail!("pod {name} has no address") };
+                let s = tokio::net::TcpStream::connect(addr).await?;
+                tune(&s);
                 Ok(Box::new(s))
             }
             Connector::Unix(path) => Ok(Box::new(tokio::net::UnixStream::connect(path).await?)),
@@ -127,6 +157,9 @@ impl Connector {
     pub fn tcp_authority(&self) -> Option<String> {
         match self {
             Connector::Tcp(a) => Some(a.to_string()),
+            Connector::Pod { name, port, table } => {
+                table.lock().unwrap().get(name).map(|ip| SocketAddr::new(*ip, *port).to_string())
+            }
             _ => None,
         }
     }
@@ -199,13 +232,12 @@ pub struct Sandbox {
     pub workspace_path: String,
     pub connector: Connector,
     /// v4. The per-sandbox secret every hop to this guest carries as
-    /// `X-Sbx-Agent-Token` (protocol §2). `Some` only on the podman tier, whose
-    /// agent port is published on the host's loopback; the native tier's unix
+    /// `X-Sbx-Agent-Token` (protocol §2). `Some` on podman and Kubernetes, which use TCP; the native tier's unix
     /// socket sits in a `0700` directory and Firecracker's vsock is unreachable
     /// from anywhere but the jailer, so both keep `None`. Never serialised: it
     /// stays out of `SandboxInfo` and out of the logs.
     pub agent_token: Option<String>,
-    /// Address the egress proxy sees; used to attribute `egress.*` events.
+    /// The address at create time; use `Backend::peer_ip` for the current one.
     pub peer_ip: Option<IpAddr>,
     pub created_at: String,
     pub ready_at: Option<String>,
@@ -269,6 +301,32 @@ pub trait Backend: Send + Sync {
     fn refuse_workspace(&self, _path: &str) -> Option<String> {
         None
     }
+    /// The reason to refuse a template from this source (a `409`).
+    fn refuse_template(&self, _source: &proto::SnapshotSource) -> Option<String> {
+        None
+    }
+    fn template_image(&self, row: &proto::SnapshotInfo) -> String {
+        crate::snapshots::podman_image(&row.name)
+    }
+    fn build_template<'a>(
+        &'a self,
+        _row: &'a proto::SnapshotInfo,
+        _cancelled: BoxFut<'a, ()>,
+    ) -> BoxFut<'a, anyhow::Result<()>> {
+        Box::pin(async { anyhow::bail!("this tier builds templates on its host") })
+    }
+    /// Refuses a template with an error; `Some` pins its image digest for later sandboxes.
+    fn check_template<'a>(
+        &'a self,
+        _row: &'a proto::SnapshotInfo,
+        _sb: &'a Sandbox,
+    ) -> BoxFut<'a, anyhow::Result<Option<String>>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// The current address of the sandbox, for egress attribution and per-peer lookup.
+    fn peer_ip(&self, sb: &Sandbox) -> Option<IpAddr> {
+        sb.peer_ip
+    }
     fn create(&self, spec: Spec) -> BoxFut<'_, anyhow::Result<Sandbox>>;
     fn destroy(&self, sb: &Sandbox) -> BoxFut<'_, anyhow::Result<()>>;
     /// The daemon got SIGTERM. A `create` still waiting for its guest has to give
@@ -287,6 +345,10 @@ pub trait Backend: Send + Sync {
     /// than hand out a sandbox with somebody else's limits.
     fn apply_limits(&self, _sb: &Sandbox, _l: &proto::SandboxLimits) -> BoxFut<'_, anyhow::Result<()>> {
         Box::pin(async { Ok(()) })
+    }
+    /// If `false`, the pool gives a warm sandbox only at its boot size.
+    fn can_resize(&self) -> bool {
+        true
     }
     /// `create` put the sandbox at exactly `spec.limits`, so a warm one handed out
     /// at the size it was booted with needs no `apply_limits`. Not a restored
@@ -313,6 +375,11 @@ pub trait Backend: Send + Sync {
         None
     }
 
+    /// Runs once per reaper tick, before `alive`, and removes objects that no sandbox owns.
+    fn reconcile(&self) -> BoxFut<'_, ()> {
+        Box::pin(async {})
+    }
+
     /// Is the thing that runs this sandbox still there? The reaper asks it about
     /// running sandboxes only, so "gone" means the sandbox died under us. It has
     /// to be cheap (one `pgrep`, one API call) and it has to answer `true` when
@@ -321,6 +388,20 @@ pub trait Backend: Send + Sync {
     /// its own keeps the default.
     fn alive(&self, _sb: &Sandbox) -> BoxFut<'_, bool> {
         Box::pin(async { true })
+    }
+
+    fn death(&self, _sb: &Sandbox) -> Option<String> {
+        None
+    }
+
+    /// How the guest died, or `None`; after `Some`, `alive` is false.
+    fn why_gone<'a>(&'a self, _sb: &'a Sandbox) -> BoxFut<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+
+    /// `true`: the files are kept and `start` can restore this dead sandbox.
+    fn keep_dead(&self, _sb: &Sandbox) -> BoxFut<'_, bool> {
+        Box::pin(async { false })
     }
 
     // ---- v3 lifecycle (protocol §3a). Only the microVM tier can snapshot RAM,
@@ -353,6 +434,31 @@ pub trait Backend: Send + Sync {
     fn snapshot(&self, _sb: &Sandbox, _dir: PathBuf) -> BoxFut<'_, anyhow::Result<u64>> {
         no_lifecycle()
     }
+}
+
+/// `proxy` is an address, because the sandbox has no resolver.
+fn sandbox_env(cfg: &crate::config::Config, spec: &Spec, proxy: &str, agent_token: &str) -> serde_json::Value {
+    serde_json::json!({
+        "HTTP_PROXY": proxy, "HTTPS_PROXY": proxy,
+        "http_proxy": proxy, "https_proxy": proxy,
+        "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost",
+        "SBX_ID": spec.id,
+        "SBX_HOST_HOME": std::env::var("HOME").unwrap_or_default(),
+        "SBX_HOST_ID": cfg.host_id,
+        "SBX_CHROME_NO_SANDBOX": "1",
+        "HOME": "/home/agent",
+        // The guest rules need the workspace, or every path looks like an escape.
+        "SBX_WORKSPACE": spec.workspace_path,
+        "SBX_MAX_UPLOAD_MB": cfg.max_upload_mb.to_string(),
+        // The agent port uses TCP, so this secret is the boundary; `PROTECTED_ENV` hides it from exec.
+        "SBX_AGENT_TOKEN": agent_token,
+        // Set these, else the image `ENV` decides what the guest agent reads.
+        "SBX_NO_SECCOMP": "0",
+        "SBX_SCRATCH": "",
+        "SBX_BOOT_FD": "",
+        "SBX_CA_SPKI": "",
+        "TMPDIR": "/tmp",
+    })
 }
 
 fn no_lifecycle<T: Send + 'static>() -> BoxFut<'static, anyhow::Result<T>> {
@@ -392,11 +498,33 @@ pub async fn wait_healthy(conn: &Connector, timeout: std::time::Duration) -> any
     anyhow::bail!("guest-agent not healthy within {timeout:?}: {last}")
 }
 
+/// Short timeout, so a silent guest costs only seconds.
+pub async fn guest_ask(conn: &Connector, token: Option<&str>, path: &str) -> anyhow::Result<(u16, String)> {
+    let call = async {
+        let io = tokio::time::timeout(ASK_CONNECT, conn.connect()).await.context("the guest does not accept")??;
+        guest_send(io, token, "GET", path, &serde_json::Value::Null).await
+    };
+    tokio::time::timeout(ASK_TOTAL, call).await.context("the guest does not answer")?
+}
+
+const ASK_CONNECT: std::time::Duration = std::time::Duration::from_secs(2);
+pub const ASK_TOTAL: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// One request to the guest agent over the connector, without the hyper client:
 /// the connector may be a vsock handshake, and these calls happen once per
 /// sandbox. Returns the status code and body.
 pub async fn guest_call(
     conn: &Connector,
+    token: Option<&str>,
+    method: &str,
+    path: &str,
+    body: &serde_json::Value,
+) -> anyhow::Result<(u16, String)> {
+    guest_send(conn.connect().await?, token, method, path, body).await
+}
+
+async fn guest_send(
+    mut s: Conn,
     token: Option<&str>,
     method: &str,
     path: &str,
@@ -408,7 +536,6 @@ pub async fn guest_call(
         Some(t) => format!("{}: {t}\r\n", proto::HDR_AGENT_TOKEN),
         None => String::new(),
     };
-    let mut s = conn.connect().await?;
     s.write_all(
         format!("{method} {path} HTTP/1.0\r\nHost: sbx\r\n{auth}content-type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
             .as_bytes(),
@@ -434,7 +561,10 @@ async fn guest_ok(
     path: &str,
     body: &serde_json::Value,
 ) -> anyhow::Result<()> {
-    let (status, text) = guest_call(conn, token, method, path, body).await?;
+    let call = guest_call(conn, token, method, path, body);
+    let (status, text) = tokio::time::timeout(std::time::Duration::from_secs(30), call)
+        .await
+        .with_context(|| format!("{path}: the guest does not answer"))??;
     if (200..300).contains(&status) {
         return Ok(());
     }
@@ -480,11 +610,24 @@ pub async fn set_limits(conn: &Connector, token: Option<&str>, l: &proto::Sandbo
 /// so nothing is ever asked of the workload. A guest image without the route
 /// answers 404 and the sandbox simply reports no usage.
 pub async fn guest_usage(conn: &Connector, token: Option<&str>) -> Option<proto::SandboxUsage> {
-    let (status, text) = guest_call(conn, token, "GET", "/usage", &serde_json::Value::Null).await.ok()?;
+    let (status, text) = guest_ask(conn, token, "/usage").await.ok()?;
     if !(200..300).contains(&status) {
         return None;
     }
     serde_json::from_str(text.split("\r\n\r\n").nth(1)?).ok()
+}
+
+pub async fn command_running(conn: &Connector, token: Option<&str>, sid: &str, cid: &str) -> anyhow::Result<bool> {
+    let path = format!("/sessions/{sid}");
+    let (status, text) = guest_ask(conn, token, &path).await?;
+    match status {
+        404 => Ok(false),
+        200..=299 => {
+            let s: proto::SessionInfo = serde_json::from_str(text.split("\r\n\r\n").nth(1).unwrap_or_default())?;
+            Ok(s.commands.iter().any(|c| c.command_id == cid && c.state == proto::CommandState::Running))
+        }
+        _ => anyhow::bail!("{path} returned {status}"),
+    }
 }
 
 /// v3. After a restore the guest is a clone: same kernel state, new identity.

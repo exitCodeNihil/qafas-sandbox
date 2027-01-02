@@ -14,10 +14,11 @@ import { CreateSnapshotDrawer } from "../components/CreateSnapshotDrawer";
 import { CreateSandboxDrawer } from "../components/CreateSandboxDrawer";
 import { SecurityCell, kindLabel, sourceLabel, stateTone } from "../components/templates";
 import { useOpenKey } from "../lib/useOpenKey";
+import { useHostBackend } from "../lib/useHostBackend";
 import { DataTable, EmptyState, SearchField, StatusDot, Tags, Toolbar } from "../ui";
 import { api, ApiError } from "../lib/api";
 import { IconPlus, IconCube, IconTrash, IconShield, IconSearch } from "../components/icons";
-import { runtimeLabel } from "../lib/types";
+import { runtimeLabelFor } from "../lib/types";
 import type { SnapshotInfo } from "../lib/types";
 
 /** `GET /api/snapshots` rows, one per (host, name) — grouped so the table
@@ -91,15 +92,17 @@ export default function SnapshotsPage() {
 
   const groups = useMemo(() => groupByName(query.data ?? []), [query.data]);
 
+  const backendOf = useHostBackend();
+
   const table = useTableTools(groups, {
-    search: (row) => `${row.name} ${row.kind} ${runtimeLabel(row.runtime)} ${sourceLabel(row)} ${row.rows.map((r) => r.host_id ?? "").join(" ")}`,
+    search: (row) => `${row.name} ${row.kind} ${row.rows.map((r) => runtimeLabelFor(r.runtime, backendOf(r.host_id))).join(" ")} ${sourceLabel(row)} ${row.rows.map((r) => r.host_id ?? "").join(" ")}`,
     defaultSort: [{ sortKey: "created_at", direction: "descending" }],
   });
 
   const toast = useToast();
   const rescan = async (name: string) => {
     try {
-      await api.post(`/api/snapshots/${name}/scan`);
+      await api.post(`/api/snapshots/${encodeURIComponent(name)}/scan`);
       toast({ body: `Scanning ${name}; the grade updates when it finishes.` });
       setTimeout(() => void qc.invalidateQueries({ queryKey: ["snapshots"] }), 8000);
     } catch (err) {
@@ -115,7 +118,7 @@ export default function SnapshotsPage() {
       onAction: async () => {
         setDeleteError(null);
         try {
-          await api.del(`/api/snapshots/${sn.name}`);
+          await api.del(`/api/snapshots/${encodeURIComponent(sn.name)}`);
           void qc.invalidateQueries({ queryKey: ["snapshots"] });
         } catch (err) {
           setDeleteError(err instanceof ApiError ? `${sn.name}: ${err.message}` : `${sn.name}: delete failed`);
@@ -157,7 +160,7 @@ export default function SnapshotsPage() {
       width: proportional(1.2, { minWidth: 130 }),
       renderCell: (sn: SnapshotGroup) => (
         <div>
-          <div style={{ fontSize: 13 }}>{[...new Set(sn.rows.map((r) => runtimeLabel(r.runtime)))].join(", ")}</div>
+          <div style={{ fontSize: 13 }}>{[...new Set(sn.rows.map((r) => runtimeLabelFor(r.runtime, backendOf(r.host_id))))].join(", ")}</div>
           <Muted>{kindLabel(sn.kind)}</Muted>
         </div>
       ),

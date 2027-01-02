@@ -11,6 +11,7 @@ import urllib.parse
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from qafas_sandbox import Sandbox, acquire, isolation_to_runtime, runtime_to_isolation  # noqa: E402
+from qafas_sandbox.client import _events_base  # noqa: E402
 
 from test_v3 import FakeServer  # noqa: E402
 
@@ -135,6 +136,61 @@ class TestSandboxCreateDelete(unittest.TestCase):
                 self.assertIn("DELETE /sandboxes/sbx_upfail", srv.seen, f"a failed upload must destroy the sandbox, saw: {srv.seen}")
             finally:
                 srv.close()
+
+    def test_upload_follows_workspace_mode_and_host_id_is_sent(self):
+        with tempfile.TemporaryDirectory() as local:
+            tar_path = f"/sandboxes/sbx_1/agent/fs/tar?path={urllib.parse.quote(local)}"
+            for isolation, mode, uploads in [("vm", "upload", True), ("remote", "mount", False), ("vm", None, False)]:
+                captured = {}
+
+                def create(h):
+                    captured["body"] = json.loads(h.raw_body)
+                    reply = {"id": "sbx_1", "endpoint": f"{srv.url}/sandboxes/sbx_1/agent", "token": "tok",
+                             "backend": "kubernetes", "workspace_path": local, "isolation": isolation}
+                    if mode:
+                        reply["workspace_mode"] = mode
+                    return 201, reply
+
+                srv = FakeServer({"GET /healthz": (200, {"ok": True}), "POST /api/sandboxes": create, f"PUT {tar_path}": (204, {})})
+                try:
+                    sb = acquire(srv.url, local, "sess", host_id="east")
+                    self.assertEqual(sb.workspace_mode, mode or "mount")
+                    self.assertEqual(captured["body"]["host_id"], "east")
+                    self.assertEqual(f"PUT {tar_path}" in srv.seen, uploads, (isolation, mode, srv.seen))
+                finally:
+                    srv.close()
+
+    def test_a_504_is_repeated_with_the_same_request_id(self):
+        ids = []
+
+        def create(h):
+            ids.append(json.loads(h.raw_body)["request_id"])
+            if len(ids) == 1:
+                return 504, {"error": "the sandbox is still starting"}
+            return 201, {"id": "sbx_1", "endpoint": f"{srv.url}/sandboxes/sbx_1/agent", "token": "tok",
+                         "backend": "kubernetes", "workspace_path": "/w"}
+
+        srv = FakeServer({"GET /healthz": (200, {"ok": True}), "POST /api/sandboxes": create})
+        try:
+            self.assertEqual(acquire(srv.url, None, "sess").id, "sbx_1")
+            self.assertEqual(len(ids), 2)
+            self.assertEqual(ids[0], ids[1])
+            self.assertRegex(ids[0], r"^[A-Za-z0-9_-]{22,64}$")
+        finally:
+            srv.close()
+
+    def test_host_id_against_a_worker_is_refused(self):
+        srv = FakeServer({"GET /healthz": (200, {"ok": True, "backend": "podman"})})
+        try:
+            with self.assertRaisesRegex(ValueError, "needs the control plane URL"):
+                acquire(srv.url, None, "sess", host_id="east")
+            self.assertEqual([p for p in srv.seen if "healthz" not in p], [])
+        finally:
+            srv.close()
+
+    def test_events_url_stays_under_the_sandbox_on_a_relayed_endpoint(self):
+        self.assertEqual(_events_base("http://w:7700/sandboxes/s/agent"), "http://w:7700")
+        self.assertEqual(_events_base("https://cp/hosts/east/sandboxes/s/agent"), "https://cp/hosts/east/sandboxes/s")
 
 
 if __name__ == "__main__":

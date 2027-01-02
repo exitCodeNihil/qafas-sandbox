@@ -9,17 +9,18 @@ import { TabList, Tab } from "@astryxdesign/core/TabList";
 import { Banner } from "@astryxdesign/core/Banner";
 import { IconButton } from "@astryxdesign/core/IconButton";
 import { Tooltip } from "@astryxdesign/core/Tooltip";
-import { Page, Query, Loading, ErrorState, NeedsV3 } from "../components/Page";
+import { Page, Query, Loading, ErrorState } from "../components/Page";
 import { Ago, Muted, StateCell } from "../components/tables";
 import { EventLine } from "./SessionDetail";
 import { SandboxRowMenu } from "../components/SandboxRowMenu";
 import { EVENT_CHIPS, chipOf } from "../lib/eventCategory";
-import { api, ApiError } from "../lib/api";
+import { api } from "../lib/api";
 import { useEventStream } from "../lib/useEventStream";
+import { previewLink } from "../lib/preview";
 import { timerLabel } from "../lib/sandboxActions";
 import { Card, CodeBlock, DataTable, EmptyState, FilterChip, KeyValueGrid, Notice, Tag, Tags, Toolbar } from "../ui";
 import { IconCopy, IconExternalLink } from "../components/icons";
-import { runtimeLabel } from "../lib/types";
+import { runtimeLabelFor } from "../lib/types";
 import type { SandboxInfo, Event, LiveProcess, SessionRow, PreviewInfo } from "../lib/types";
 import { formatMiB, formatBytes } from "../lib/format";
 
@@ -80,7 +81,7 @@ function Header({ sb }: { sb: SandboxInfo }) {
       <div className="sbx-stack-24">
         <div className="sbx-row-wrap" style={{ gap: 12 }}>
           <StateCell state={sb.state} />
-          {sb.isolation && <Tag title="Runtime">{`Runtime: ${runtimeLabel(sb.isolation)}`}</Tag>}
+          {sb.isolation && <Tag title="Runtime">{`Runtime: ${runtimeLabelFor(sb.isolation, sb.backend)}`}</Tag>}
           <Tag mono>{sb.template}</Tag>
           {sb.trust && <Tag tone={sb.trust === "trusted" ? "warning" : undefined}>{sb.trust}</Tag>}
           {sb.size && <Tag mono title="Size">{sb.size}</Tag>}
@@ -199,11 +200,11 @@ function PreviewTab({ id, disabled }: { id: string; disabled: boolean }) {
     setBusy(true);
     setError(null);
     try {
-      const info = await api.post<PreviewInfo>(`/api/sandboxes/${id}/preview`, { port });
+      const info = await api.post<PreviewInfo>(`/api/sandboxes/${encodeURIComponent(id)}/preview`, { port });
       setEntries((prev) => [info, ...prev]);
       setPort(null);
     } catch (err) {
-      setError(err instanceof ApiError && err.status === 404 ? "needs-v3" : err instanceof Error ? err.message : "Failed to create preview URL");
+      setError(err instanceof Error ? err.message : "Failed to create preview URL");
     } finally {
       setBusy(false);
     }
@@ -217,8 +218,7 @@ function PreviewTab({ id, disabled }: { id: string; disabled: boolean }) {
             <NumberInput label="Port" value={port} onChange={setPort} hasClear placeholder="3000" min={1} max={65535} isDisabled={disabled} width={140} />
             <Button label="Create preview URL" onClick={create} isLoading={busy} isDisabled={disabled} />
           </div>
-          {error === "needs-v3" && <NeedsV3 what="Preview" />}
-          {error && error !== "needs-v3" && <Banner status="error" title="Couldn't create preview URL" description={error} />}
+          {error && <Banner status="error" title="Couldn't create preview URL" description={error} />}
         </div>
       </Card>
 
@@ -235,10 +235,10 @@ function PreviewTab({ id, disabled }: { id: string; disabled: boolean }) {
                 </span>
                 <Muted>valid until {new Date(p.expires_at).toLocaleString()}</Muted>
                 <Tooltip content="Copy">
-                  <IconButton label="Copy URL" variant="ghost" size="sm" icon={<IconCopy width={14} height={14} />} onClick={() => navigator.clipboard?.writeText(p.url)} />
+                  <IconButton label="Copy URL" variant="ghost" size="sm" icon={<IconCopy width={14} height={14} />} onClick={() => navigator.clipboard?.writeText(previewLink(p))} />
                 </Tooltip>
                 <Tooltip content="Open">
-                  <IconButton label="Open URL" variant="ghost" size="sm" icon={<IconExternalLink width={14} height={14} />} onClick={() => window.open(p.url, "_blank", "noopener,noreferrer")} />
+                  <IconButton label="Open URL" variant="ghost" size="sm" icon={<IconExternalLink width={14} height={14} />} onClick={() => window.open(previewLink(p), "_blank", "noopener,noreferrer")} />
                 </Tooltip>
               </li>
             ))}
@@ -275,10 +275,10 @@ function RunCommandPanel({ sandbox }: { sandbox: SandboxInfo }) {
     setError(null);
     setResult(null);
     try {
-      const res = await api.post<ExecResult>(`/api/sandboxes/${sandbox.id}/exec`, { cmd: cmd.trim() });
+      const res = await api.post<ExecResult>(`/api/sandboxes/${encodeURIComponent(sandbox.id)}/exec`, { cmd: cmd.trim() });
       setResult(res);
     } catch (err) {
-      setError(err instanceof ApiError && err.status === 404 ? "needs-v3" : err instanceof Error ? err.message : "Command failed");
+      setError(err instanceof Error ? err.message : "Command failed");
     } finally {
       setBusy(false);
     }
@@ -304,8 +304,7 @@ function RunCommandPanel({ sandbox }: { sandbox: SandboxInfo }) {
         </div>
         {disabledReason && <Muted>{disabledReason}</Muted>}
         {!disabledReason && sandbox.state === "stopped" && <Muted>Running a command wakes the sandbox.</Muted>}
-        {error === "needs-v3" && <NeedsV3 what="Run command" />}
-        {error && error !== "needs-v3" && <Banner status="error" title="Command failed" description={error} />}
+        {error && <Banner status="error" title="Command failed" description={error} />}
         {result && (
           <div className="sbx-stack-8">
             <span className="mono" style={{ fontSize: 12.5, color: "var(--color-text-secondary)" }}>
@@ -354,7 +353,7 @@ function SessionsTab({ sandboxId }: { sandboxId: string }) {
 }
 
 export default function SandboxDetailPage() {
-  const { id } = useParams<{ id: string }>();
+  const { id = "" } = useParams<{ id: string }>();
   const qc = useQueryClient();
   const [params, setParams] = useSearchParams();
   const tab = (params.get("tab") as TabKey | null) ?? "overview";
@@ -365,21 +364,21 @@ export default function SandboxDetailPage() {
 
   const query = useQuery({
     queryKey: ["sandbox", id],
-    queryFn: () => api.get<SandboxInfo>(`/api/sandboxes/${id}`),
+    queryFn: () => api.get<SandboxInfo>(`/api/sandboxes/${encodeURIComponent(id)}`),
     enabled: !!id,
     refetchInterval: 5000,
   });
 
   const processesQuery = useQuery({
     queryKey: ["sandbox-processes", id],
-    queryFn: () => api.get<LiveProcess[]>(`/api/sandboxes/${id}/processes`),
-    enabled: !!id && query.data?.state !== "destroyed" && tab === "processes",
+    queryFn: () => api.get<LiveProcess[]>(`/api/sandboxes/${encodeURIComponent(id)}/processes`),
+    enabled: !!query.data && !["destroyed", "stopped", "archived"].includes(query.data.state) && tab === "processes",
     refetchInterval: 3000,
   });
 
   const eventsQuery = useQuery({
     queryKey: ["sandbox-events", id],
-    queryFn: () => api.get<Event[]>(`/api/sandboxes/${id}/events`),
+    queryFn: () => api.get<Event[]>(`/api/sandboxes/${encodeURIComponent(id)}/events`),
     enabled: !!id,
   });
 
@@ -411,7 +410,7 @@ export default function SandboxDetailPage() {
 
   return (
     <Page
-      title={sb?.name || id || ""}
+      title={sb?.name || id}
       id={named ? sb!.id : undefined}
       description={named ? undefined : "Sandbox"}
       action={sb && sb.state !== "destroyed" ? <SandboxRowMenu sandbox={sb} variant="secondary" /> : undefined}
@@ -442,6 +441,8 @@ export default function SandboxDetailPage() {
               {tab === "processes" &&
                 (sandbox.state === "destroyed" ? (
                   <EmptyState title="No process data" description="This sandbox is destroyed — nothing is running." />
+                ) : sandbox.state === "stopped" || sandbox.state === "archived" ? (
+                  <EmptyState title="The sandbox is stopped" description="Start it to see its processes." />
                 ) : (
                   <>
                     {processesQuery.isLoading && <Loading label="Loading processes" />}

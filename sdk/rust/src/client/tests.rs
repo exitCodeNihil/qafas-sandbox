@@ -349,8 +349,10 @@ async fn acquire_serialises_v3_fields_and_snapshot_aliases_template() {
         .api_key("k1");
     let sb = acquire(Some(&fake.url), Some("/tmp"), Some("sess"), opts).await.unwrap();
     assert_eq!((sb.id.as_str(), sb.isolation.as_deref(), sb.runtime()), ("sbx_1", Some("vm"), Some("docker")));
+    let mut sent = fake.last("POST /api/sandboxes");
+    assert!(sent.as_object_mut().unwrap().remove("request_id").is_some());
     assert_eq!(
-        fake.last("POST /api/sandboxes"),
+        sent,
         json!({"template": "node-base", "pi_session": "sess", "trust": "untrusted", "workspace": {"host_path": "/tmp"},
                "tools": ["node@22", "git"], "egress_allow": ["pypi.org"], "ttl_secs": 9, "name": "my-box",
                "labels": {"team": "sdk"}, "env": {"FOO": "bar"}, "auto_stop_secs": 60, "auto_archive_secs": 120,
@@ -431,6 +433,79 @@ async fn acquire_without_cwd_sends_no_workspace_and_uploads_nothing() {
         "must not upload anything without a cwd: {:?}",
         fake.seen()
     );
+}
+
+#[tokio::test]
+async fn a_504_is_repeated_with_the_same_request_id() {
+    let fake = Fake::start(|url| {
+        let u = url.to_owned();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        vec![
+            cp_health(),
+            route(
+                "POST /api/sandboxes",
+                Box::new(move |_| match calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    0 => js(504, json!({"error": "the sandbox is still starting"})),
+                    _ => js(201, create_reply(&u, "sbx_1", "vm")),
+                }),
+            ),
+        ]
+    })
+    .await;
+    let sb = acquire(Some(&fake.url), None, Some("sess"), AcquireOptions::new()).await.unwrap();
+    assert_eq!(sb.id, "sbx_1");
+    let ids: Vec<String> = fake
+        .reqs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == "POST")
+        .map(|r| r.json()["request_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0], ids[1]);
+    assert!(ids[0].len() >= 22);
+}
+
+#[tokio::test]
+async fn host_id_against_a_worker_is_refused() {
+    let fake = Fake::start(|_| vec![route("GET /healthz", fixed(200, json!({"ok": true, "backend": "podman"})))]).await;
+    let e = acquire(Some(&fake.url), None, Some("sess"), AcquireOptions::new().host_id("east")).await.unwrap_err();
+    assert!(e.to_string().contains("needs the control plane URL"), "{e}");
+    assert!(!fake.seen().iter().any(|p| p.starts_with("POST")), "{:?}", fake.seen());
+}
+
+#[tokio::test]
+async fn upload_follows_workspace_mode_and_host_id_is_sent() {
+    let local = std::env::temp_dir().join(format!("qafas-sdk-mode-{}", std::process::id()));
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(local.join("f.txt"), "x").unwrap();
+    let cwd = local.to_str().unwrap().to_owned();
+    for (mode, uploads) in [("upload", true), ("mount", false)] {
+        let tar_key = format!("PUT /sandboxes/sbx_1/agent/fs/tar?path={}", quote(&cwd));
+        let fake = Fake::start(|url| {
+            let mut reply = create_reply(url, "sbx_1", "vm");
+            reply["workspace_mode"] = mode.into();
+            vec![
+                cp_health(),
+                route("POST /api/sandboxes", Box::new(move |_| js(201, reply.clone()))),
+                route(&tar_key, fixed(204, Value::Null)),
+            ]
+        })
+        .await;
+        let sb =
+            acquire(Some(&fake.url), Some(&cwd), Some("sess"), AcquireOptions::new().host_id("east")).await.unwrap();
+        assert_eq!(sb.workspace_mode.as_deref(), Some(mode));
+        assert_eq!(fake.last("POST /api/sandboxes")["host_id"], "east");
+        assert_eq!(fake.seen().contains(&tar_key), uploads, "{mode}: {:?}", fake.seen());
+    }
+    assert_eq!(events_base("https://cp/hosts/east/sandboxes/s/agent"), "https://cp/hosts/east/sandboxes/s");
+    assert_eq!(events_base("http://w:7700/sandboxes/s/agent"), "http://w:7700");
+    assert_eq!(
+        events_base("https://lb/hosts/a/cp/hosts/east/sandboxes/s/agent"),
+        "https://lb/hosts/a/cp/hosts/east/sandboxes/s"
+    );
+    std::fs::remove_dir_all(local).unwrap();
 }
 
 #[tokio::test]

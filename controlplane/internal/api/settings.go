@@ -96,8 +96,8 @@ func (a *API) handleTestObservabilitySettings(w http.ResponseWriter, r *http.Req
 	merged := existing
 	if r.Body != nil {
 		defer r.Body.Close()
-		if err := json.NewDecoder(r.Body).Decode(&merged); err != nil && err != io.EOF {
-			http.Error(w, `{"error":"bad request: `+err.Error()+`"}`, http.StatusBadRequest)
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxControlBody)).Decode(&merged); err != nil && err != io.EOF {
+			badBody(w, err)
 			return
 		}
 	}

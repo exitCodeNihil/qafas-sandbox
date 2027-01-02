@@ -11,9 +11,10 @@ import { sandboxColumns, Ago, Muted } from "../components/tables";
 import { CreateSandboxDrawer } from "../components/CreateSandboxDrawer";
 import { WarmCell, kindLabel, stateTone } from "../components/templates";
 import { useOpenKey } from "../lib/useOpenKey";
+import { useHostBackend } from "../lib/useHostBackend";
 import { Card, CodeBlock, DataTable, EmptyState, KeyValueGrid, Section, StatusDot, Tag, Tags } from "../ui";
 import { api, ApiError } from "../lib/api";
-import { runtimeLabel } from "../lib/types";
+import { runtimeLabelFor } from "../lib/types";
 import type { SandboxInfo, SecurityCheck, SnapshotInfo } from "../lib/types";
 
 type Source = { image?: string; dockerfile?: string; sandbox_id?: string };
@@ -248,6 +249,7 @@ export default function SnapshotDetailPage() {
   const [sandboxOpen, setSandboxOpen] = useState(false);
   const sandboxKey = useOpenKey(sandboxOpen);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const backendOf = useHostBackend();
 
   const query = useQuery({
     queryKey: ["snapshot", name],
@@ -303,7 +305,7 @@ export default function SnapshotDetailPage() {
           // start FROM; prefer a host that reports an image reference.
           const refs = list.map((h) => (h.source as Source | undefined)?.image).filter((i): i is string => !!i && !i.endsWith(".ext4"));
           const image = refs[0] ?? (name === "base" ? "localhost/sbx-base:dev" : `localhost/sbx-snap-${name}`);
-          const runtimes = [...new Set(list.map((h) => runtimeLabel(h.runtime)))].join(", ");
+          const runtimes = [...new Set(list.map((h) => runtimeLabelFor(h.runtime, backendOf(h.host_id))))].join(", ");
           return (
             <>
               {deleteError && <ErrorState error={new Error(deleteError)} onRetry={() => setDeleteError(null)} />}
@@ -324,7 +326,7 @@ export default function SnapshotDetailPage() {
                             <Tag key={h.host_id ?? h.name}>
                               <span className="sbx-row" style={{ gap: 6 }}>
                                 <StatusDot tone={stateTone[h.state]} label={h.host_id ?? "—"} />
-                                <Muted>{runtimeLabel(h.runtime)}</Muted>
+                                <Muted>{runtimeLabelFor(h.runtime, backendOf(h.host_id))}</Muted>
                                 {h.security && <span className={`sbx-grade-chip sbx-grade-${h.security.grade}`}>{h.security.grade}</span>}
                                 {h.error && <Muted>{h.error}</Muted>}
                               </span>

@@ -19,6 +19,9 @@ services:
       # HTTPS: mount the pair below and set both (docs/deployment.md, TLS).
       SBX_TLS_CERT: ${SBX_TLS_CERT:-}
       SBX_TLS_KEY: ${SBX_TLS_KEY:-}
+      # Set SBX_PREVIEW_URL when browsers do not reach port 7801 on this host.
+      SBX_PREVIEW_LISTEN: ${SBX_PREVIEW_LISTEN:-:7801}
+      SBX_PREVIEW_URL: ${SBX_PREVIEW_URL:-}
     volumes:
       - controlplane-data:/var/lib/controlplane
       # - ./tls:/etc/controlplane/tls:ro

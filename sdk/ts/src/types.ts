@@ -147,6 +147,8 @@ export interface CreateSandboxReq {
   // v5 (§3a "v5 sizes and limits"): one of the two, from the harness/API, never the model
   size?: SizeName | string | null; // named size; default "medium"
   limits?: SandboxLimits | null; // custom ceilings; with `size` → 400
+  host_id?: string; // control plane only
+  request_id?: string; // control plane only; a repeat returns the same sandbox
 }
 
 export interface CreateSandboxResp {
@@ -164,6 +166,7 @@ export interface CreateSandboxResp {
   size?: string; // v5: name or "custom"
   limits?: SandboxLimits; // v5: ceilings actually applied
   info?: SandboxInfo; // v5.1: the daemon's record right after create (name, labels, resolved timers)
+  workspace_mode?: "mount" | "upload"; // absent from an older worker
 }
 
 export type SandboxState = "creating" | "ready" | "busy" | "paused" | "stopped" | "archived" | "destroyed"; // v3 adds paused|stopped|archived
@@ -291,6 +294,7 @@ export interface HostCaps { // v4c
   os: string; arch: string; cpus: number; mem_mib: number;
   kvm: boolean; firecracker: boolean; podman: boolean; process_sandbox: boolean; bpftrace: boolean;
   hugepages_mib: number; supported: string[];
+  kubernetes: boolean;
 }
 export interface UpdateSnapshotReq {
   warm: number;
@@ -415,6 +419,9 @@ export interface Host {
   last_seen: string;
   tiers?: string[]; // v2
   tls_fingerprint?: string; // v2
+  connection: "direct" | "tunnel";
+  connected: boolean;
+  joined: boolean;
 }
 
 // ---------------------------------------------------------------- v2 alerts

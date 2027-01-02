@@ -158,3 +158,120 @@ jobs:
         run: |
           for f in vm.log native.log; do echo "::group::$f"; tail -n 200 "$f" 2>/dev/null || echo "no $f"; echo "::endgroup::"; done
           docker ps -a || true
+
+  # Use kind v0.24 or later, because older kindnet does not enforce NetworkPolicy.
+  kubernetes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CP: http://127.0.0.1:30780
+      ADMIN: e2e-admin-token-0123456789abcdef
+    steps:
+      - uses: actions/checkout@v4
+
+      - run: rustup target add x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - run: pip install cargo-zigbuild
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/setup-go@v5
+        with: { go-version-file: controlplane/go.mod, cache-dependency-path: controlplane/go.sum }
+
+      - name: build qafas, the guest agent, the web UI and the control plane
+        run: |
+          cargo zigbuild --release -p qafas -p guest-agent --target x86_64-unknown-linux-musl
+          npm --prefix web ci && npm --prefix web run build
+          mkdir -p dist/empty
+          (cd controlplane && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o ../dist/controlplane-linux-amd64 ./cmd/controlplane)
+          images/base/stage.sh
+          sed "s#localhost/sbx-base:dev#qafas.local/sbx-base:e2e#g" images/templates.json > dist/templates.json
+
+      - name: build the three images
+        run: |
+          docker build -t qafas.local/sbx-base:e2e -f images/base/Dockerfile .
+          docker build -t qafas.local/qafas:e2e --build-arg VERSION=e2e -f deploy/docker/Dockerfile.qafas .
+          docker build -t qafas.local/controlplane:e2e -f deploy/docker/Dockerfile.controlplane .
+
+      - name: kind cluster
+        run: |
+          cat > kind.yaml <<'YAML'
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          nodes:
+            - role: control-plane
+              extraPortMappings:
+                - containerPort: 30780
+                  hostPort: 30780
+                  listenAddress: 127.0.0.1
+                  protocol: TCP
+          YAML
+          kind create cluster --name qafas --config kind.yaml
+          kind version
+          kubectl wait --for=condition=Ready nodes --all --timeout=5m
+          kind load docker-image --name qafas qafas.local/sbx-base:e2e qafas.local/qafas:e2e qafas.local/controlplane:e2e
+
+      - name: helm install and rollout
+        run: |
+          helm install qafas deploy/helm/qafas --namespace qafas --create-namespace \
+            --set image.registry=qafas.local --set image.tag=e2e --set image.pullPolicy=Never \
+            --set tokens.admin="$ADMIN" --set worker.poolSize=1 --set worker.capacity.cpus=2 \
+            --set worker.capacity.memMib=4096 --set sandbox.cpuRequestPercent=10 \
+            --set controlplane.service.type=NodePort --set controlplane.service.nodePort=30780
+          kubectl -n qafas rollout status deploy/qafas-controlplane --timeout=5m
+          kubectl -n qafas rollout status statefulset/qafas-worker --timeout=10m
+
+      - name: host connected with backend kubernetes
+        run: |
+          for _ in $(seq 60); do
+            curl -sf "$CP/api/hosts" -H "Authorization: Bearer $ADMIN" \
+              | jq -e '.[] | select(.id == "qafas" and .connected == true and .backend == "kubernetes")' && exit 0
+            sleep 2
+          done
+          echo "::error::host qafas is not connected as a kubernetes host within 120 s"; exit 1
+
+      - name: escape battery
+        run: |
+          sudo mkdir -p /workspace/escape && sudo chown "$(id -u):$(id -g)" /workspace/escape
+          node tests/escape.mjs "$CP" "$ADMIN" vm /workspace/escape
+
+      - name: sbx run through the control plane
+        env: { SBX_URL: "${{ env.CP }}", SBX_ADMIN_TOKEN: "${{ env.ADMIN }}" }
+        run: |
+          (cd sdk/ts && npm ci && npm run build)
+          dir=$(mktemp -d -p "$HOME")
+          cd "$dir"
+          out=$(node "$GITHUB_WORKSPACE/sdk/ts/bin/sbx" run --size micro -- 'echo ok')
+          echo "$out"
+          grep -q ok <<<"$out"
+
+      - name: NetworkPolicy removed, the worker must refuse new sandboxes
+        run: |
+          kubectl -n qafas-sandboxes delete networkpolicy qafas-sandbox-default-deny qafas-sandbox-egress
+          sleep 10
+          body=$(mktemp)
+          code=$(curl -s -o "$body" -w '%{http_code}' -X POST "$CP/api/sandboxes" \
+            -H "Authorization: Bearer $ADMIN" -H 'content-type: application/json' \
+            -d '{"template":"base","isolation":"vm","size":"mini","pi_session":"e2e-np","workspace":{"host_path":"/workspace/escape"}}')
+          echo "HTTP $code: $(cat "$body")"
+          test "$code" != 201
+          grep -q 'NetworkPolicy is not enforced' "$body"
+
+      - name: helm uninstall leaves no namespace or PVC behind
+        run: |
+          helm uninstall qafas -n qafas --wait
+          for _ in $(seq 60); do
+            ns=$(kubectl get namespace qafas-sandboxes -o name 2>/dev/null || true)
+            pvcs=$(kubectl -n qafas get pvc -o name 2>/dev/null || true)
+            [ -z "$ns" ] && [ -z "$pvcs" ] && exit 0
+            sleep 1
+          done
+          if [ -n "$ns" ]; then echo "::error::namespace qafas-sandboxes still exists 60 s after uninstall"; fi
+          if [ -n "$pvcs" ]; then echo "::error::PVCs left in qafas:"; echo "$pvcs"; fi
+          exit 1
+
+      - name: logs and pods on failure
+        if: failure()
+        run: |
+          kubectl -n qafas logs deploy/qafas-controlplane --all-containers --tail=200 || true
+          kubectl -n qafas logs statefulset/qafas-worker --all-containers --tail=200 || true
+          kubectl get pods -A || true

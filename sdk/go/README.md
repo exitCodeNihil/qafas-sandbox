@@ -36,7 +36,9 @@ sb.Exec(ctx, "make test", &qafas.ExecOptions{OnOutput: func(chunk []byte, stream
 ```
 
 - `Runtime` is `"process" | "docker" | "firecracker"` (the wire's `native | vm | remote`, which `Isolation` also takes). Omit it and the control plane picks, Firecracker first.
-- Pass a `cwd` (third argument) to start from a local directory: it is mounted at the same path (`native`, `vm`) or tarred and uploaded (`remote`, unless `SkipWorkspaceUpload`). `""` means none.
+- Pass a `cwd` (third argument) to start from a local directory: it is mounted at the same path, or tarred and uploaded when the create reply says `workspace_mode: "upload"` (`remote`, Kubernetes; an older worker without the field: `remote` only), unless `SkipWorkspaceUpload`. `""` means none.
+- `HostID` picks the host (cluster) to run on, through the control plane.
+- Downloading a directory checks the archive first. Under `.git` it writes only history (objects, refs, logs, HEAD, index); `UnpackOptions{AllowGitConfig: true}` trusts the sandbox's `.git` and writes all of it. It keeps a local file that differs when the upload would leave that path out (the default ignore rules and the destination's `.sbxignore`); `OverwriteIgnored` replaces it. Links that point outside are skipped. What is skipped is logged.
 - Optional numbers where `0` is meaningful (`TTLSecs`, `AutoStopSecs`, ...) are `*int`: `nil` is not sent.
 
 ## Connecting

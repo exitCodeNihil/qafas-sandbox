@@ -1,6 +1,6 @@
 # Production deployment
 
-This guide is for operators who install and run Qafas Sandbox on more than one host: one control plane (the server) and any number of workers (the agents), each on its own host. Read it top to bottom: what runs where, what to prepare, how to install, how to secure it, and how to run it day to day.
+This guide is for operators who install and run Qafas Sandbox on more than one host: one control plane (the server) and any number of workers (the agents), each on its own host. Read it top to bottom: what runs where, what to prepare, how to install, how to secure it, and how to run it day to day. A worker can also run inside a Kubernetes cluster; [section 9](#9-kubernetes) covers that.
 
 - To try Qafas on one machine first, use the [README](../README.md) quick start.
 - For a datacenter with no internet, read this guide, then follow [airgap.md](airgap.md).
@@ -21,6 +21,7 @@ V=0.3.2      # the release every command below installs  (x-release-please-versi
 6. [Tokens and TLS](#6-tokens-and-tls)
 7. [Egress](#7-egress): what sandboxes may reach
 8. [Operations](#8-operations): upgrades, backups, monitoring, troubleshooting, known limits
+9. [Kubernetes](#9-kubernetes): install on a cluster, add more clusters, operate
 
 ## 1. Roles
 
@@ -28,6 +29,7 @@ V=0.3.2      # the release every command below installs  (x-release-please-versi
 |---|---|---|
 | Control plane (server) | `controlplane`: the API, the dashboard, placement, alerts, the event history in SQLite | one per site |
 | Worker (agent) | `qafas`: the sandboxes on this host, their egress proxy, their telemetry | one per sandbox host |
+| Worker on Kubernetes (v5.5) | `qafas` in a pod: a sandbox is a pod in the same cluster; the egress proxy runs in the worker | one per cluster ([section 9](#9-kubernetes)) |
 | Clients | the `sbx` CLI, the SDKs, coding agents (Claude Code, Codex, Cursor, pi) | anywhere that can reach both of the above |
 
 ```
@@ -47,7 +49,7 @@ V=0.3.2      # the release every command below installs  (x-release-please-versi
 How the pieces work together:
 
 - Workers register themselves. A worker dials the control plane at start, then sends a heartbeat every 10 s and its events every second. The control plane keeps no host list of its own, and placement skips a worker that has been silent for 30 s.
-- Clients talk to workers directly. A client asks the control plane for a sandbox and gets back the worker's address and a token scoped to that sandbox. Exec, files, the shell and the browser then go straight to the worker, so clients need a route to every worker, not only to the control plane.
+- Clients talk to workers directly. A client asks the control plane for a sandbox and gets back the worker's address and a token scoped to that sandbox. Exec, files, the shell and the browser then go straight to the worker, so clients need a route to every worker, not only to the control plane. v5.5: a Kubernetes worker is the exception. It connects outwards to the control plane, and the control plane relays its clients' requests.
 - Each worker serves one pooled runtime: `vm` (containers on Docker or podman) or `remote` (Firecracker microVMs). A host that can do both serves `remote`.
 - `native` runs commands as the daemon's own user, so it belongs only on a trusted developer machine, never on a root-run worker (section 5.5).
 - Workers never talk to each other. Capacity is a calculation (section 2), not autoscaling.
@@ -70,6 +72,7 @@ How the pieces work together:
 |---|---|
 | control plane | nothing beyond the OS: a static binary with the dashboard built in (or the `controlplane` container) |
 | `vm` worker | Docker Engine 26+ or podman 4.4+ with `podman.socket`; cgroup v2. Docker below 26 is refused at start (its internal networks forwarded DNS outside, CVE-2024-29018). Optionally a sandboxing OCI runtime (gVisor `runsc`, Kata) registered with the engine (section 5.1, "Sandbox runtime"). |
+| `vm` worker on Kubernetes (v5.5) | Kubernetes 1.29+ with a network plugin that enforces NetworkPolicy ([section 9](#9-kubernetes)) |
 | `remote` worker | `/dev/kvm` (bare metal, or nested virtualisation), cgroup v2, `nft` (nftables), `ip` (iproute2), `mkfs.ext4` (e2fsprogs), podman for building templates, and the `qafas-firecracker` bundle (section 5.4) |
 | `native` (dev only) | macOS 14+: Seatbelt (`/usr/bin/sandbox-exec`). Linux: `bwrap` (bubblewrap) on `PATH`, Landlock in the kernel (ABI 2+), and `qafas` running as the developer's own user, never as root (section 5.5). |
 
@@ -89,7 +92,7 @@ Every sandbox has a fixed size, and placement never overcommits by default. A wo
 - Example: a 16 vCPU / 64 GiB worker runs 8 `medium` sandboxes (CPU-bound: 16 ÷ 2), or 16 `mini`. Leave 1–2 GiB for the host itself.
 - Scratch disk is RAM-backed, so memory is what runs out first when sandboxes fill `/tmp`.
 - To cap a host below its hardware, set `max_cpus`, `max_mem_mib`, `max_disk_mib` in `/etc/qafas/qafas.toml`.
-- To overcommit deliberately, set `SBX_OVERCOMMIT_CPU` / `SBX_OVERCOMMIT_MEM` on the control plane (default 1.0).
+- To overcommit deliberately, set `SBX_OVERCOMMIT_CPU` / `SBX_OVERCOMMIT_MEM` on the control plane (default 1.0; on Kubernetes, [section 9](#control-plane-settings)).
 - Disk: the guest image is about 1.4 GB. Each template adds its image (`vm`) or a 2 GiB disk plus a memory capture the size of its RAM (`remote`). Templates have no quota, so size `/var/lib/qafas` for the templates you plan to keep.
 - A Firecracker worker runs at most 126 microVMs. It serves the `high` size only with `[firecracker] mem_mib = 4096` or more (the guest's RAM is fixed by its template).
 
@@ -97,7 +100,9 @@ Every sandbox has a fixed size, and placement never overcommits by default. A wo
 
 - 2 vCPUs and 2–4 GiB RAM serve a small-to-medium fleet.
 - SQLite takes on the order of 2,000 events a second.
-- Its disk grows with the event history (`SBX_RETENTION_DAYS`, default 30). Start with 20 GiB and watch `/var/lib/controlplane`.
+- Its disk grows with the event history (`SBX_RETENTION_DAYS`, default 30; on Kubernetes, [section 9](#control-plane-settings)). Start with 20 GiB and watch `/var/lib/controlplane`.
+- Retention deletes events, and the rows of destroyed sandboxes, after those days. Lists cover destroyed sandboxes for that time only. An API key keeps its `sandbox_seconds` and `by_tier` totals; its other usage figures cover what is still stored.
+- Measured with 2 million sandbox rows: a heartbeat takes 13.5 ms (223 ms without the indexes of this release), and the retention delete blocks other queries for 326 ms (42.5 s before).
 
 ### Address ranges a worker uses
 
@@ -118,10 +123,14 @@ Allow these; everything else can be denied.
 | Port | Protocol | Source | Destination | Description |
 |---|---|---|---|---|
 | 7800 | TCP | clients, browsers | control plane | API, dashboard, event stream |
-| 7800 | TCP | workers | control plane | registration, heartbeats (10 s), events (1 s batches) |
+| 7801 | TCP | clients, browsers | control plane | v5.5: sandbox previews, on an origin of their own (`SBX_PREVIEW_LISTEN`) |
+| 7800 | TCP | workers | control plane | registration, heartbeats (10 s), events (1 s batches); v5.5: join and the tunnel of a Kubernetes worker |
 | 7800 | TCP | Prometheus (optional) | control plane | metrics; worker metrics are fetched *through* the control plane |
 | 7700 | TCP | control plane | workers | create, destroy, lifecycle, worker metrics, preview URLs |
 | 7700 | TCP | clients | workers | the data path: exec, files, shell and browser (WebSocket) |
+| 3128 | TCP | sandbox pods | worker pod (Kubernetes) | the egress proxy, inside the cluster only |
+| 3127 | TCP | sandbox namespace | worker pod (Kubernetes) | the canary of the network check: the policy lets it in, and the sandbox pods' egress policy must block it |
+| 7777 | TCP | worker pod (Kubernetes) | sandbox pods | the guest agent, inside the cluster only |
 | 22 | TCP | admin bastion | all | SSH, as your site requires |
 
 Never make these reachable from off the host:
@@ -137,6 +146,7 @@ Never make these reachable from off the host:
 | workers | DNS, UDP/TCP 53 | the proxy resolves allow-listed names on the worker; sandboxes have no resolver of their own |
 | workers | your registry, TCP 443 | only when the guest image or a template's base image is not pre-loaded |
 | control plane | your OTLP receiver | only if trace export is switched on |
+| Kubernetes worker (v5.5) | the control plane's URL | registration, events and the tunnel. Nothing comes in to the cluster |
 | all | NTP | recommended: events carry the worker's clock |
 
 ### Worker address (`public_url`)
@@ -148,6 +158,7 @@ A multi-host worker must set `public_url` to the address clients and the control
 ```sh
 # ufw — control plane
 sudo ufw allow from 10.0.10.0/24 to any port 7800 proto tcp     # clients
+sudo ufw allow from 10.0.10.0/24 to any port 7801 proto tcp     # clients: sandbox previews
 sudo ufw allow from 10.0.20.0/24 to any port 7800 proto tcp     # workers
 # ufw — worker
 sudo ufw allow from 10.0.1.5 to any port 7700 proto tcp         # the control plane
@@ -332,6 +343,7 @@ Notes:
 - Mount every directory people work in at the same path (`/home` and `/root` are there already).
 - Mount your own `egress.json` over `/etc/qafas/egress.json`. Route secrets go in as compose secrets (section 7).
 - The control plane's TLS pair mounts into its container (`SBX_TLS_CERT`, `SBX_TLS_KEY`; section 6).
+- v5.5: previews are on port 7801. Set `SBX_PREVIEW_URL` in `.env` when browsers reach that port under another name or port; `SBX_PREVIEW_LISTEN` changes the port inside.
 
 ### 5.3 By hand, from the tarball
 
@@ -493,6 +505,8 @@ The adversarial escape battery (`make escape TIER=native`, 21 probes) passes on 
 | `SBX_HOST_TOKEN` = worker `host_token` | both | workers (and Prometheus) | control plane | registering and reporting |
 | `SBX_TOKEN_SECRET` = worker `token` | both | control plane | workers | administering a worker; the worker signs per-sandbox tokens with it |
 | per-sandbox token | minted by the worker | clients | that worker, that sandbox only | 12 hours (`token_ttl_secs`) |
+| v5.5 join token (`qjt_…`) | made on the control plane (dashboard → Hosts → Add cluster) | a new cluster's worker, once | control plane | joining; 1 hour (`SBX_JOIN_TTL_SECS`; on Kubernetes, [section 9](#control-plane-settings)) |
+| v5.5 a joined cluster's host token and signing secret | made at join, kept in the worker's `join.json` and the control plane's database | that worker; the control plane | control plane; that worker | what `SBX_HOST_TOKEN` and `SBX_TOKEN_SECRET` do, for that cluster only |
 
 - Whoever holds `SBX_HOST_TOKEN` can register a worker under any name: treat it like the admin token.
 - To rotate a token, change it on both sides and restart both services.
@@ -509,6 +523,20 @@ The adversarial escape battery (`make escape TIER=native`, 21 probes) passes on 
 
 3. On each worker, set `cp_url = "https://cp.example:7800"` and `ca_file` (or put the CA in the system bundle).
 4. Clients trust the same CA: the CLI and the SDKs through `SBX_CA_FILE` (Node also honours `NODE_EXTRA_CA_CERTS`), browsers through the OS trust store.
+
+### Sandbox previews (v5.5)
+
+A preview URL shows a web server that runs inside a sandbox. Its pages are not trusted, so the control plane serves them on their own port, away from the dashboard's origin.
+
+| Setting (`/etc/controlplane/env`) | Default | Meaning |
+|---|---|---|
+| `SBX_PREVIEW_LISTEN` | `:7801` | address of the preview listener. It uses the same TLS pair. It must not share a port with `SBX_LISTEN` |
+| `SBX_PREVIEW_URL` | the request's host, or `SBX_PUBLIC_URL`'s, on the preview port | the preview origin as browsers reach it |
+
+- Set `SBX_PREVIEW_URL` behind a reverse proxy, a load balancer or a port mapping. Behind a proxy that terminates TLS it is required.
+- Its form is `http(s)://host[:port]`, with no path. Give it a name or port of its own: the control plane refuses to start when it is the dashboard's origin.
+- `/preview/…` on port 7800 answers `307` to the preview origin.
+- All previews share one origin: a page of one sandbox can reach another sandbox's preview in the same browser ([security.md](security.md) M58).
 
 ### TLS on workers
 
@@ -534,6 +562,8 @@ Every sandbox's only way out is the proxy on its worker. The proxy reads `/etc/q
 }
 ```
 
+- An unspecified address (`::`, `0.0.0.0`) in a DNS answer is ignored.
+- The proxy looks up IPv4 and IPv6 addresses separately, so one family that does not answer does not block a name.
 - A destination must match an `allow` glob and resolve to a public address. Loopback, private ranges, link-local (so `169.254.169.254`), CGNAT and multicast are refused whatever `allow` says.
 - Internal mirrors: list their private range in `allow_private_cidrs` and their names in `allow`, for example `"allow": ["nexus.corp.example"], "allow_private_cidrs": ["10.20.0.0/16"]`. Only RFC1918 and IPv6 unique-local ranges can be opened; loopback, link-local and CGNAT stay shut.
 - A harness may add names for one sandbox (`egress_allow` on create; an API key can limit which names its holder may add). It can never add ranges. The model inside the sandbox can change nothing.
@@ -598,14 +628,71 @@ A route lets a sandbox use a credential it never holds ([D34](decisions.md#d34--
 ### Upgrades
 
 1. On a worker that cannot pull, load the new guest image first ([airgap.md](airgap.md)). The new package pins it, and a worker whose image is missing does not start.
-2. Upgrade the control plane, then the workers, with the same `apt`/`dnf install` command and the new files. Database migrations run forward on start. Your edited config files are kept:
+2. Upgrade the control plane, then the workers, with the same `apt`/`dnf install` command and the new files. Database migrations run forward on start. The first start on a database of an earlier version also adds indexes and reads the event table once, so a large database takes time. Your edited config files are kept:
    - apt asks when the packaged default changed too. Keep yours (`N`; unattended, `apt-get -o Dpkg::Options::=--force-confold install …`) and compare it with the new default it leaves beside it (`qafas.toml.dpkg-dist`).
    - dnf keeps yours without asking and writes `.rpmnew`.
 3. On Firecracker workers, extract the new bundle with `tar -m` before restarting `qafas`. The `base` capture is redone automatically.
 4. Rebuild your own templates after an upgrade (dashboard → Templates → delete and recreate, or the API): they carry the guest agent from when they were built. A template built before 0.4 has no `POST /ca`: with routes configured its sandboxes log a warning and TLS to a route host fails closed until the template is rebuilt.
 5. Running `vm` and `native` sandboxes that were adopted from before 0.4 come back as untrusted and without their `egress_allow` (the live table gained those fields), so they get no route placeholders and no interception until they are recreated.
 
-A worker restart destroys its running `vm` sandboxes; `remote` sandboxes are paused to disk and resumed.
+A worker restart destroys its running `vm` sandboxes; `remote` sandboxes are paused to disk and resumed. A Kubernetes worker with a storage class also brings its sandboxes back (section 9).
+
+#### Upgrading from 0.3.2 or earlier
+
+Sandbox previews move to port 7801. On the earlier versions a preview page ran in the dashboard's origin and could read the admin token.
+
+Before you upgrade, back up the database. With packages or the tarball:
+
+```sh
+sudo sqlite3 /var/lib/controlplane/sandbox.db ".backup '/backup/sandbox-before-upgrade.db'"
+```
+
+With Docker Compose, in the directory of `compose.yml`:
+
+```sh
+docker compose stop controlplane
+docker cp "$(docker compose ps -aq controlplane)":/var/lib/controlplane ./controlplane-backup
+docker compose start controlplane
+```
+
+Then:
+
+1. Open port 7801 to browsers, or set `SBX_PREVIEW_URL` to the URL that reaches it. Behind a proxy that terminates TLS, `SBX_PREVIEW_URL` is required (section 6).
+2. Upgrade as above. With Docker Compose, take the new `compose.yml`: it passes `SBX_PREVIEW_LISTEN` and `SBX_PREVIEW_URL` to the control plane.
+
+   ```sh
+   cp compose.yml compose.yml.old
+   curl -fLO https://raw.githubusercontent.com/exitCodeNihil/qafas-sandbox/v$V/deploy/docker/compose.yml
+   sed -i "s/^QAFAS_VERSION=.*/QAFAS_VERSION=$V/" .env
+   docker compose up -d controlplane        # then "docker compose up -d qafas" on each worker
+   ```
+
+   Copy your own changes (mounts, `egress.json`, secrets) from `compose.yml.old` first. The file uses host networking, so port 7801 is open on the host. If you changed it to `ports:`, publish `7801:7801`.
+3. Reload the dashboard once in each browser that opened previews. This removes a service worker that a sandbox page may have left on the dashboard's origin.
+4. If untrusted previews were ever opened, rotate `SBX_ADMIN_TOKEN` (section 6).
+
+Also check these changes:
+
+- Downloading a folder with an SDK or the pi extension now writes only history under `.git`, and keeps a local file that the upload leaves out. Scripts that need more must allow it (the SDK READMEs).
+- An API key with `max_ttl_secs` now limits the age of its sandboxes: each one is destroyed after that time at the latest.
+- The retention sweep now also removes the rows of destroyed sandboxes (section 2). Raise `SBX_RETENTION_DAYS` first if you need older lists or usage figures.
+
+The control plane exits at start if port 7801 is taken. Its log says `listen tcp :7801: bind: address already in use`. Free the port, or set `SBX_PREVIEW_LISTEN` to another one.
+
+#### Rolling back
+
+The database changes only add (tables, columns, indexes and a view), so the older control plane opens the upgraded database. A rollback also gives up the preview fix: previews share the dashboard's origin again.
+
+- Packages: install the older files, the control plane first.
+
+  ```sh
+  OLD=0.3.2     # the version you came from; A is the architecture, as in the README
+  sudo apt install --allow-downgrades ./qafas-controlplane_$OLD-1_$A.deb     # or: sudo dnf downgrade ./qafas-controlplane-$OLD-1.$A.rpm
+  sudo apt install --allow-downgrades ./qafas_$OLD-1_$A.deb                  # on each worker; or: sudo dnf downgrade ./qafas-$OLD-1.$A.rpm
+  ```
+
+- Docker Compose: put `compose.yml.old` back, set `QAFAS_VERSION` in `.env` to the older version, then run `docker compose up -d`.
+- Helm chart: `helm rollback` ([section 9](#upgrades-and-uninstall)).
 
 ### Backups
 
@@ -617,6 +704,10 @@ sudo sqlite3 /var/lib/controlplane/sandbox.db ".backup '/backup/sandbox-$(date +
 
 To restore: stop the service, put the file back, start it. Workers re-register by themselves.
 
+A host that joined after the backup was made is not in the restored database. It gets `401` and keeps its sandboxes; nothing is deleted. Join it again with a new token ([section 9](#remove-a-cluster-and-add-it-again)).
+
+On Kubernetes, see [Back up and restore a cluster](#back-up-and-restore-a-cluster).
+
 Workers: back up `/etc/qafas/`, `/var/lib/qafas/tls/` (its pinned certificate) and, with routes, `/var/lib/qafas/egress-ca/` (keep it as private as the secrets). Templates can be rebuilt; the rest is per-sandbox state.
 
 ### Monitoring
@@ -624,6 +715,17 @@ Workers: back up `/etc/qafas/`, `/var/lib/qafas/tls/` (its pinned certificate) a
 - Metrics: the control plane serves `GET /metrics` (`sbxcp_*`) and `GET /api/prometheus/targets`, a service-discovery list that routes every worker's metrics (`sbx_*`) through the control plane, so Prometheus needs no route to the workers. Authenticate with `SBX_HOST_TOKEN` or the admin token.
 - Ready-made stack: `deploy/monitoring/` holds Prometheus, Alertmanager, Grafana (fleet, security and control-plane dashboards), Jaeger and node-exporter. Run `cp .env.example .env`, set the token, then `make monitoring-up`. It scrapes the control plane on the same machine; for another machine, edit the two addresses in `prometheus.yml`.
 - Traces: the dashboard's Settings → Observability pushes OTLP/HTTP to a receiver you run (Jaeger, Tempo, Langfuse self-hosted).
+- For a cluster, see [Watch a cluster](#watch-a-cluster).
+
+### Verify an install
+
+From a checkout, with Node.js 22, run the acceptance test against the control plane. It checks every connected host, or those that `--host` names ([tests/README.md](../tests/README.md)). It has 16 checks, 11 of them on each host, so two hosts give 27 results. `--templates` adds the template build, which is skipped without it.
+
+```sh
+node tests/acceptance.mjs http://cp.example:7800 "$SBX_ADMIN_TOKEN"
+```
+
+The lines before the result start with `covered <host>`. They say what the run exercised on that host: the tier and backend, the workspace mode (`mount` or `upload`), how the memory limit showed (`outcome a`: only the process was killed; `outcome b`: the sandbox stopped), and whether stop/start and templates ran. A part that says `not run`, and every name after `skipped:`, was not checked.
 
 ### Troubleshooting
 
@@ -645,10 +747,594 @@ Workers: back up `/etc/qafas/`, `/var/lib/qafas/tls/` (its pinned certificate) a
 | a client in the sandbox rejects a route host's certificate | it ignores the CA variables (a Java client, a pinned certificate): point it at `$SSL_CERT_FILE` |
 | `qafas doctor`: `native user` FAIL | the daemon runs as root, and a root daemon does not serve `native`: run `qafas` as the developer's own user (section 5.5) |
 | `qafas doctor`: `bwrap sandbox` FAIL, `bwrap: setting up uid map: Permission denied` | AppArmor restricts unprivileged user namespaces (Ubuntu 24.04 and later): add the `bwrap` profile in section 5.5 |
+| an allowed host is refused with `resolves only to unspecified addresses` | the resolver answers only `::` or `0.0.0.0` for that name, as a DNS blocker does: fix the resolver |
+| an allowed host is refused with `dns resolution failed` | neither the A nor the AAAA lookup on the worker gave an address; the event's `dns` field says why. A network without working IPv6 DNS needs no workaround |
+| an allowed host is refused with `resolves to non-public address ::` (0.3.2 and earlier) | upgrade: a newer worker ignores `::` |
+| `504 the sandbox is still starting` | the create took over 240 s (a large image pull) and goes on. The SDKs and `sbx` repeat it for up to 10 minutes. With the API, send the same body with the same `request_id` again |
+| `controlplane` exits with `cannot lock the database` | another control plane runs on this database: stop one of them |
+| `413` from the control plane | a JSON body over 1 MiB (16 MiB for `exec` and host batches): send files with the file API of the sandbox |
 
 ### Known limits
 
-- One control plane, SQLite, no high availability: keep backups.
+- One control plane, SQLite, no high availability: keep backups. Only one control plane can use a database: it locks `<database>.lock`, and a second one exits.
+- Capacity is checked on a wake only through the control plane, its relay included. A wake that does not fit answers `503`. A request that goes straight to a worker is not checked, and two wakes at the same moment can both pass.
+- The idle timer does not see a process that a finished command left in the background: a sandbox with only such a process is stopped as idle.
 - A worker serves one pooled runtime.
 - The Firecracker `/30` range and the 126-microVM limit are fixed in this release.
 - Template pulls on Docker are anonymous: pre-load private base images, or use a registry that allows anonymous pulls on the internal network.
+
+## 9. Kubernetes
+
+v5.5. A sandbox is a pod. The `vm` tier of a cluster is served by a `qafas` worker that runs inside that cluster ([D35](decisions.md#d35--on-kubernetes-a-sandbox-is-a-pod-served-as-the-vm-tier-by-our-own-engine-2026-12-30)). One control plane can have many clusters, and hosts outside Kubernetes beside them.
+
+```
+ clients ─► control plane :7800 ◄── outbound tunnel ── worker (cluster "east")
+                  ▲                                      └ sandbox pods
+                  └─────────────── outbound tunnel ── worker (home cluster)
+                                                         └ sandbox pods
+```
+
+Every Kubernetes worker connects outwards, the one beside the control plane too ([D36](decisions.md#d36--clusters-join-with-a-one-time-token-and-connect-outwards-the-control-plane-relays-2026-12-30)). Clients talk to the control plane only, and it relays exec, files and shells to the worker. Size the control plane for that traffic.
+
+### What gets installed
+
+The Helm chart installs both parts, or the worker alone. Every release publishes it as `oci://ghcr.io/exitcodenihil/charts/qafas` and attaches `qafas-chart-$V.tgz`; its source is `deploy/helm/qafas`. With release name `qafas`:
+
+| Object | Where | What it is |
+|---|---|---|
+| Deployment, Service and PVC `qafas-controlplane*` | release namespace | control plane, dashboard (7800), previews (7801), SQLite (`controlplane.enabled`) |
+| StatefulSet `qafas-worker`, one replica, with a state PVC | release namespace | the worker and its egress proxy (`worker.enabled`) |
+| Secret `qafas-tokens` | release namespace | admin token, host token, signing secret |
+| Namespace `<release namespace>-sandboxes` | cluster | sandbox pods only; enforces Pod Security `restricted` |
+| Namespace `<release namespace>-builds` | cluster | Dockerfile template builds; Pod Security `privileged`. Only with `build.enabled` |
+| Role and RoleBinding | sandbox namespace, and the build namespace | the worker's rights: pods, PVCs and its Lease for sandboxes; Jobs, the build pods and their logs for builds |
+| ValidatingAdmissionPolicy and its binding | cluster | bounds the pods of the build namespace. Only with `build.admissionPolicy`; the only cluster-scoped objects apart from the namespaces |
+| NetworkPolicies | both | deny all for sandboxes; sandbox → worker 3128; worker → sandbox 7777 |
+
+The worker takes no rights outside these namespaces.
+
+The release name is `qafas` on the cluster with the control plane, and `qafas-worker` on an added cluster: the dashboard's command uses that name. So on an added cluster the StatefulSet is `qafas-worker-worker`, its pod is `qafas-worker-worker-0`, and `helm upgrade` names `qafas-worker`.
+
+Do not scale the worker StatefulSet above one replica. One worker serves one host id: it holds a Lease in the sandbox namespace, and a second one only waits for it. For more capacity, raise `worker.capacity` or add a cluster.
+
+### Requirements
+
+- Kubernetes 1.29 or later, and Helm 3.14 or later.
+- A network plugin that **enforces** NetworkPolicy. Some accept the objects and ignore them. The worker checks this at start and refuses to run.
+- Pod Security admission, for the `restricted` label on the sandbox namespace.
+- A storage class for the control plane's volume (20 GiB) and the worker's state volume (10 GiB). Empty values use the default class.
+- Nodes that can pull `controlplane`, `qafas` and `sbx-base` (about 1.4 GB) from `ghcr.io` or your registry ([airgap.md](airgap.md#7-kubernetes)).
+- Room for the capacity you offer, plus the warm pods: `worker.poolSize` of size `medium`, and one more for each template used in the last hour (at most `SBX_POOL_RECENT_MAX`, default 4). A warm pod reserves its full memory (2 GiB for `medium`). The control plane counts sandboxes, not warm pods.
+
+Tested on:
+
+- k3s 1.37.4 on Rancher Desktop (Docker runtime, kube-router);
+- kind (kindnet). Use kind 0.24 or later: older kindnet does not enforce NetworkPolicy;
+- the GitHub CI job `kubernetes`, on kind (`.github/workflows/e2e.yml`).
+
+Other distributions and network plugins are not tested.
+
+### Install on one cluster
+
+1. Install the release's chart, with the capacity this cluster offers to sandboxes.
+
+   ```sh
+   helm install qafas oci://ghcr.io/exitcodenihil/charts/qafas --version $V -n qafas --create-namespace \
+     --set worker.capacity.cpus=8 --set worker.capacity.memMib=16384
+   ```
+
+   Until the release that ships Kubernetes support, the OCI chart does not exist and `$V` names an older release: install from a checkout (`helm install qafas deploy/helm/qafas …`, with `image.registry` and `image.tag` set to images built from the same commit).
+
+2. Open the dashboard and get the admin token.
+
+   ```sh
+   kubectl -n qafas port-forward svc/qafas-controlplane 7800:7800 7801:7801     # 7801: sandbox previews
+   kubectl -n qafas get secret qafas-tokens -o jsonpath='{.data.admin}' | base64 -d
+   ```
+
+Verify: **Hosts** shows the host `qafas` with `tunnel · connected`. The worker's log says `NetworkPolicy is enforced`.
+
+```sh
+kubectl -n qafas logs statefulset/qafas-worker
+```
+
+From a checkout, the [acceptance test](#verify-an-install) checks the whole path: `node tests/acceptance.mjs http://127.0.0.1:7800 "$SBX_ADMIN_TOKEN" --host qafas`, with the port-forward running and `SBX_ADMIN_TOKEN` set as below.
+
+### First sandbox on a cluster
+
+1. Keep the port-forward running. It carries both ports: 7800 for the API and 7801 for previews.
+2. In another terminal, set the URL and the admin token.
+
+   ```sh
+   export SBX_URL=http://127.0.0.1:7800
+   export SBX_ADMIN_TOKEN=$(kubectl -n qafas get secret qafas-tokens -o jsonpath='{.data.admin}' | base64 -d)
+   ```
+
+3. Get the `sbx` CLI: the `qafas-cli` package or the `sbx` container alias, as in the [README](../README.md) quick starts. From a checkout, run `make sdk`, then `alias sbx="node $PWD/sdk/ts/bin/sbx"`.
+4. Run a command from a directory under `/home`, `/Users` or `/workspace`.
+
+   ```sh
+   sbx doctor
+   sbx run -- 'uname -a; python3 --version'
+   ```
+
+5. The pod works on a copy of the directory. To get the changes back, pull them.
+
+   ```sh
+   sbx run --pull -- 'date > hello.txt'     # hello.txt is now in this directory
+   ```
+
+A `409` that says `… is not under a workspace root of this cluster` means that the directory is outside `sandbox.workspaceRoots`. Change to a directory under a root, or add yours to that value.
+
+### Expose the control plane
+
+For real use, expose the control plane:
+
+- Set `controlplane.service.type` to `NodePort` or `LoadBalancer`, or put your ingress in front of the Service.
+- Set `controlplane.publicUrl` to the URL clients and other clusters use. Sandbox endpoints are built from it.
+- Previews are a second port, 7801. With `NodePort`, a load balancer or an ingress, route it too and set `controlplane.previewUrl` to its URL (`controlplane.service.previewNodePort` fixes the node port). See section 6.
+- The chart serves plain HTTP. Terminate TLS in front of it.
+- A proxy in front must pass the `Upgrade: qafas-tunnel/1` request and WebSockets. One that passes only WebSocket upgrades blocks the workers.
+
+### Add another cluster
+
+The new cluster needs no inbound route. Its worker needs to reach the control plane's URL, and what any worker needs: DNS, the image registry and the destinations in its egress allowlist.
+
+Before you start:
+
+- Make the control plane reachable from the new cluster. Its Service is `ClusterIP` by default. See [Expose the control plane](#expose-the-control-plane): a `controlplane.service.type`, an Ingress or a load balancer, TLS, `controlplane.publicUrl` and `controlplane.previewUrl`.
+- The worker does not use `HTTP_PROXY` or `HTTPS_PROXY` for its connection to the control plane. A site that allows only a forward proxy cannot join.
+- Keep NTP on. The control plane drops events of a joined cluster whose time is more than 10 minutes off its own clock ([protocol.md §4c](protocol.md#4c-v55-hosts-that-join-by-tunnel); the counter is `sbxcp_events_dropped_total`).
+- The dashboard's command does not set these values. Add them to it when they apply:
+
+  | Value | When |
+  |---|---|
+  | `worker.caSecret.name` | the control plane's certificate is from your own CA ([A private CA](#a-private-ca)) |
+  | `image.registry` | the images come from your registry |
+  | `image.pullSecrets` | the worker pod needs a registry login |
+  | `sandbox.imagePullSecret` | sandbox pods need a registry login |
+
+1. In the dashboard, open **Hosts** → **Add cluster**. Give a name, the CPUs and memory the cluster offers, and the control plane's address as that cluster sees it.
+
+   The name is the host id: 1 to 63 of `a-z`, `0-9`, `.`, `_`, `-`, with a letter or digit at both ends.
+
+2. Run the command it shows on the new cluster. The token works once and expires after one hour.
+
+   It looks like this:
+
+   ```sh
+   helm install qafas-worker oci://ghcr.io/exitcodenihil/charts/qafas --version $V -n qafas --create-namespace \
+     --set controlplane.enabled=false \
+     --set worker.hostId=east \
+     --set worker.controlPlaneUrl=https://qafas.example.com \
+     --set worker.joinToken=qjt_... \
+     --set worker.capacity.cpus=8 --set worker.capacity.memMib=16384
+   ```
+
+Verify: the host appears under **Hosts** with `tunnel · connected`. Until then it is listed under **Pending**. On the new cluster:
+
+```sh
+kubectl -n qafas rollout status statefulset/qafas-worker-worker
+kubectl -n qafas logs statefulset/qafas-worker-worker
+```
+
+If the join fails, the worker restarts and its log says `joining failed`. Make a new token with the same name, then upgrade the release with it:
+
+```sh
+helm upgrade qafas-worker oci://ghcr.io/exitcodenihil/charts/qafas --version $V -n qafas --reset-then-reuse-values --set worker.joinToken=qjt_...
+kubectl -n qafas delete pod qafas-worker-worker-0     # a StatefulSet does not replace a pod that never became ready
+```
+
+Or uninstall first (`helm uninstall qafas-worker -n qafas`), then run the new command. If the dashboard says that the host already exists, **Remove** it first.
+
+Without the dashboard, make the token with `POST /api/hosts/join-tokens` ([protocol.md §4c](protocol.md#4c-v55-hosts-that-join-by-tunnel)). A cluster is offered the `vm` tier unless the token says otherwise.
+
+The worker keeps its credentials on its state volume (`join.json`). They are valid for that cluster only.
+
+### Chart values
+
+| Value | Default | Purpose |
+|---|---|---|
+| `image.registry`, `image.tag` | `ghcr.io/exitcodenihil/qafas-sandbox`, the chart's appVersion | where the three images come from. Quote the tag in a values file |
+| `image.pullSecrets` | `[]` | pull secrets for the control plane and worker pods |
+| `controlplane.enabled`, `worker.enabled` | `true`, `true` | which parts to install |
+| `controlplane.publicUrl` | `""` | URL clients and other clusters use |
+| `controlplane.previewUrl` | `""` | URL of the preview port as browsers reach it |
+| `controlplane.service.type` | `ClusterIP` | `ClusterIP`, `NodePort` or `LoadBalancer` |
+| `controlplane.persistence.size` | `20Gi` | the database volume. An existing claim keeps its size |
+| `controlplane.resources`, `worker.resources` | requests only | `100m` and `256Mi` for the control plane, `200m` and `256Mi` for the worker. Set limits for your fleet |
+| `controlplane.service.nodePort`, `previewNodePort` | `""` | fixed node ports for 7800 and 7801 |
+| `controlplane.extraEnv`, `worker.extraEnv` | `[]` | more environment variables for the control plane or the worker |
+| `worker.hostId` | the release name | the host id |
+| `worker.controlPlaneUrl` | the in-release Service | required without the control plane |
+| `worker.joinToken` | `""` | one-time token of an added cluster |
+| `worker.capacity.cpus`, `memMib` | `4`, `8192` | capacity offered to sandboxes; also the largest sandbox. `cpus` is a whole number of 1 or more: the chart refuses a fraction |
+| `worker.poolSize` | `2` | warm sandboxes, of size `medium` |
+| `worker.tunnelIdle` | `4` | idle tunnel streams, 1 to 16 |
+| `worker.caSecret.name`, `key` | `""`, `ca.crt` | private CA of the control plane URL |
+| `sandbox.namespace` | `<release namespace>-sandboxes` | a namespace for sandbox pods only; never the release namespace |
+| `sandbox.workspaceRoots` | `/home`, `/Users`, `/workspace` | directories a workspace may be under |
+| `sandbox.storageClass` | `""` | a volume claim per sandbox, which enables stop and start |
+| `sandbox.cpuRequestPercent` | `100` | CPU request as a percent of the limit. Below 100 overcommits CPU |
+| `sandbox.runtimeClass` | `""` | `runtimeClassName` of sandbox pods |
+| `sandbox.imagePullSecret` | `""` | pull secret for sandbox pods, in the sandbox namespace |
+| `sandbox.quota.enabled`, `hard` | `false`, `{}` | a ResourceQuota on the sandbox namespace |
+| `build.enabled` | `false` | build templates from a Dockerfile (below) |
+| `build.registry`, `registryPull` | `""` | where builds push, and the same registry as the nodes reach it |
+| `build.insecure`, `pushSecret`, `image` | `false`, `""`, `""` | a plain HTTP registry; its login; another BuildKit image |
+| `build.namespace`, `createNamespace` | `<release namespace>-builds`, `true` | the namespace of the build Jobs |
+| `build.admissionPolicy` | `false` | refuse privileged pods in the build namespace (Kubernetes 1.30+). Recommended with builds |
+| `tokens.existingSecret` | `""` | your Secret with keys `admin`, `host`, `secret`. `secret` needs at least 32 characters |
+| `egress.policy` | the chart's copy of `policy/egress.json` | `egress.json` of this cluster (section 7). A change restarts the worker |
+
+The control plane and the worker have a start-up probe of up to 10 minutes. Both set `fsGroupChangePolicy: OnRootMismatch`, so a mount does not change the modes of the files on their volumes.
+
+`helm template` (GitOps tools) cannot read the size of an existing claim. When you upgrade a control plane that has a smaller claim, set `controlplane.persistence.size` to that size.
+
+`values.yaml` lists every value. Credential routes (section 7) go in `egress.policy`. Give their secrets as `env://NAME` through `worker.extraEnv`; the chart mounts no extra files.
+
+### Control plane settings
+
+The chart sets the tokens, the public URL and the preview URL. Give the other settings of the control plane as environment variables in `controlplane.extraEnv`:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SBX_OVERCOMMIT_CPU`, `SBX_OVERCOMMIT_MEM` | `1.0` | overcommit factor for placement |
+| `SBX_RETENTION_DAYS` | `30` | days of events to keep; `0` keeps them all |
+| `SBX_JOIN_TTL_SECS` | `3600` | lifetime of a join token |
+| `SBX_SIZES` | the table in section 2 | JSON `{name: {cpus, mem_mib, disk_mib, pids}}`; replaces the whole table |
+
+Put them in a values file, `control-plane.yaml`:
+
+```yaml
+controlplane:
+  extraEnv:
+    - name: SBX_RETENTION_DAYS
+      value: "90"
+```
+
+```sh
+helm upgrade qafas oci://ghcr.io/exitcodenihil/charts/qafas --version $V -n qafas --reset-then-reuse-values -f control-plane.yaml
+```
+
+The chart cannot serve TLS from the control plane: it mounts no certificate and its probes use HTTP. Terminate TLS in front of it.
+
+### A private CA
+
+If the control plane's certificate comes from your own CA, give the worker that CA.
+
+```sh
+kubectl create namespace qafas
+kubectl -n qafas create secret generic qafas-ca --from-file=ca.crt=./corp-ca.crt
+```
+
+Add `--set worker.caSecret.name=qafas-ca` to the install command. Clients trust the same CA as in section 6.
+
+### Choose a cluster
+
+Without a choice, placement picks a host. To pick one:
+
+```sh
+sbx run --host east -- 'python3 --version'
+```
+
+The SDKs take `hostId` (`host_id`, `HostID`), the API takes `host_id`, and the dashboard's Create Sandbox form has a Host picker. The dashboard shows the `vm` tier of a cluster as **Kubernetes pod**.
+
+A create that names a host does not move to another one. It answers why that host cannot take it: `404` for an id that no host has, `503` when the host is not connected or has no room, `409` when it does not serve the runtime or could never hold the size. An API key gets these without the host's figures.
+
+### What is different in a pod
+
+- **The folder is a copy.** It is uploaded to the same path, without build output and credentials ([security.md](security.md) M32). Changes are not copied back by themselves: use `sbx pull` (below) or download what you need before the sandbox goes. The pi extension downloads them at the end of a session.
+- **Upgrade your clients.** SDKs and `sbx` from 0.3.2 or earlier send no files to a Kubernetes host: the sandbox sees an empty folder.
+- **Workspace roots.** A folder outside `sandbox.workspaceRoots` is a `409`.
+- **Disk.** The workspace and `/home/agent` count against the size's disk limit. Without a storage class the cluster evicts a pod that goes over it; with one, the provisioner decides. `/tmp` is memory: the disk limit, at most half of the size's memory.
+- **Stop and start** need a storage class (below). Without one, an idle sandbox is destroyed after its TTL (default 1 hour).
+- **No templates from a running sandbox.** Use an image or a Dockerfile (below).
+- **Processes.** A size's process limit is not enforced. Set the kubelet's `podPidsLimit`.
+- **Warm pool.** Only `medium` sandboxes start warm.
+- **A worker restart destroys its sandboxes,** unless there is a storage class.
+
+### Get the changes back
+
+```sh
+sbx run --pull -- 'make build'     # run, pull, destroy
+sbx shell --pull                   # pull when the shell ends
+sbx pull <sandbox_id>              # pull from a sandbox that runs, into the current directory (--to <dir>)
+```
+
+- Files from the sandbox replace local files of the same path. Nothing is deleted.
+- Everything comes back, build output included. A local file that the upload leaves out (`.env`, `node_modules`, `build`, the `.sbxignore` rules) and that differs is kept. So a second pull does not refresh build output that the first one wrote.
+- `--overwrite-ignored` (`overwriteIgnored` in the SDKs) replaces those files too. `--skip-ignored` leaves out everything the upload leaves out.
+- Under `.git`, only history comes back (`objects`, `refs`, `logs`, `HEAD`, `index` and the like). Hooks, config and rebase state do not, because git could run them on your machine. `--allow-git-config` trusts the sandbox's `.git` and copies all of it.
+- `--max-size <n[K|M|G]>` refuses an archive above that size (default 2G).
+- Links that point outside the folder are not created. `sbx` lists what it skipped.
+- When a pull fails, the sandbox is kept and `sbx` shows the command to try again. The pi extension keeps the sandbox too, and shows the `sbx pull` command.
+
+### Stop and start
+
+Set a storage class to keep a sandbox's files while it is stopped:
+
+```sh
+helm upgrade qafas oci://ghcr.io/exitcodenihil/charts/qafas --version $V -n qafas --reset-then-reuse-values --set sandbox.storageClass=local-path
+```
+
+On an added cluster, name the release `qafas-worker`.
+
+Turning it on restarts the worker, which destroys the sandboxes it has. Each new sandbox then has a volume claim of its size's disk. Warm sandboxes have one too.
+
+- `stop` (or an idle sandbox after `auto_stop_secs`, default 30 minutes) deletes the pod and keeps the claim. `start`, or the next use, makes a new pod on it.
+- A sandbox is not idle while a command runs, a shell or a preview socket is open, or an `async` session command runs. A process that a finished command left in the background does not count. `max_age_secs` still applies. After 12 hours of work without a gap (`SBX_MAX_HOLD_SECS` in `worker.extraEnv`, `0` = no limit), the work no longer holds the sandbox.
+- The workspace and `/home/agent` are kept. Processes, `/tmp` and `/dev/shm` are lost.
+- Deleting the sandbox deletes the claim.
+- A stopped sandbox is destroyed, files included, after `auto_delete_secs` (default 86400 seconds, 24 hours). Set it for one sandbox with `auto_delete_secs` in the create request (the SDKs have a matching option), or for a worker with `SBX_AUTO_DELETE_SECS` in `worker.extraEnv`. `0` destroys the sandbox the moment it stops.
+- A wake is checked against the host's declared capacity only through the control plane ([Known limits](#known-limits)).
+- A worker restart or upgrade parks running sandboxes and resumes them. Stopped ones stay stopped. Sandboxes with `auto_delete_secs: 0` are destroyed.
+- A sandbox whose pod dies (evicted, out of memory) becomes `stopped` and keeps its files. The next use starts it.
+- After a worker crash, sandboxes that were running come back `stopped`, with their files.
+- A stopped `base` sandbox starts on the base image of the running release.
+
+The worker signs what it writes on a claim with its signing secret (`secret` in the tokens, or the one of its join). If that secret changes, the sandboxes made before the change do not start: the worker's log says `sandbox not taken back`, and keeps the claims. To get them back, restore the earlier secret and restart the worker. Else copy what you need out of each claim from a pod of your own, then delete the claim. A claim made by a test build of v5.5 that did not sign claims is refused the same way.
+
+Limits:
+
+- Some provisioners do not enforce the claim's size (`local-path` is one). The disk limit then does not hold.
+- The park budget is 45 s for all sandboxes. One that is not parked in time is destroyed with its files.
+- The worker's records are on its state volume. If that volume is lost, the next start deletes the sandboxes' claims.
+- If you unset the storage class later, existing claims stay in the sandbox namespace and nothing deletes them. Delete them yourself.
+
+### Remove a cluster, and add it again
+
+1. In **Hosts**, choose **Remove** for the cluster (or `DELETE /api/hosts/{id}`). Its credentials stop working and its sandboxes are marked destroyed. The control plane answers the worker `410`, and after about a minute the worker destroys their pods. Only the control plane's own `410` answer makes it destroy anything: a `401`, a `403` or another `410` does not. The control plane gives the `410` for 30 days; a worker that stays offline for longer keeps its sandboxes until you uninstall it.
+2. Uninstall the worker on that cluster.
+
+   ```sh
+   helm uninstall qafas-worker -n qafas
+   ```
+
+To add it again, make a new join token and install as above.
+
+To keep the install, upgrade it with the new token. A changed token restarts the worker.
+
+```sh
+helm upgrade qafas-worker oci://ghcr.io/exitcodenihil/charts/qafas --version $V -n qafas --reset-then-reuse-values --set worker.joinToken=qjt_...
+```
+
+The home cluster's worker uses the shared tokens, so **Remove** does not keep it out: it registers again. Set `worker.enabled=false` to take it away. This also deletes the sandbox namespace with every sandbox and its files on that cluster, the build namespace, and the worker's state volume. A namespace that the chart did not create (`sandbox.createNamespace: false`, `build.createNamespace: false`) stays.
+
+### Upgrades and uninstall
+
+Use `--reset-then-reuse-values` (Helm 3.14 or later), not `--reuse-values`: a newer chart has values the old release does not, and `--reuse-values` fails on them.
+
+Upgrade with the new release's chart and the same values:
+
+```sh
+helm upgrade qafas oci://ghcr.io/exitcodenihil/charts/qafas --version $V -n qafas -f my-values.yaml
+```
+
+- Generated tokens are kept. `helm template` cannot read them, so GitOps tools must set `tokens.existingSecret`.
+- The upgrade restarts the worker. Without a storage class this destroys its sandboxes; with one, they are parked and resumed.
+- Volume sizes and storage classes are set at install and cannot change.
+- Upgrade the control plane first, then the other clusters. On an added cluster, the command names `qafas-worker`.
+
+To roll back, return to the previous revision. The database changes only add, so the older control plane opens the database.
+
+```sh
+helm rollback qafas -n qafas           # on an added cluster: helm rollback qafas-worker -n qafas
+```
+
+`helm uninstall qafas -n qafas` deletes everything the release made, including the control plane's database volume, the worker's state volume, the tokens, the sandbox namespace with its sandboxes' volume claims, and the build namespace. With `sandbox.createNamespace: false`, the namespace and its claims stay; a new install with the same host id deletes those claims at start. Images that builds pushed stay in the registry.
+
+On an added cluster, the command is `helm uninstall qafas-worker -n qafas`. Back up first.
+
+### Back up and restore a cluster
+
+Two volumes hold state: `qafas-controlplane-data` (the database) and `state-qafas-worker-0` (the worker: its join record, egress CA, templates, and the records of stopped sandboxes). The control plane image has no shell, and `local-path` has no volume snapshots. So stop the workload and copy its volume from a pod of your own. The workload is down while you do this.
+
+For the database:
+
+```sh
+kubectl -n qafas scale deployment/qafas-controlplane --replicas=0
+kubectl -n qafas wait --for=delete pod -l app.kubernetes.io/component=controlplane --timeout=2m
+kubectl -n qafas apply -f - <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: qafas-backup
+spec:
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  securityContext:
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    fsGroupChangePolicy: OnRootMismatch
+  containers:
+    - name: backup
+      image: ghcr.io/exitcodenihil/qafas-sandbox/sbx-base:$V
+      command: ["sleep", "3600"]
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: qafas-controlplane-data
+EOF
+kubectl -n qafas wait --for=condition=Ready pod/qafas-backup --timeout=5m
+kubectl -n qafas exec qafas-backup -- tar -C /data --exclude=./lost+found -cf - . > controlplane-data.tar
+kubectl -n qafas delete pod qafas-backup
+kubectl -n qafas scale deployment/qafas-controlplane --replicas=1
+```
+
+To restore, run the same commands, but replace the `tar` line with these two:
+
+```sh
+kubectl -n qafas exec qafas-backup -- find /data -mindepth 1 -maxdepth 1 ! -name lost+found -exec rm -rf {} +
+kubectl -n qafas exec -i qafas-backup -- tar -C /data --no-overwrite-dir -xpf - < controlplane-data.tar
+```
+
+For the worker, do the same with `statefulset/qafas-worker`, the label `app.kubernetes.io/component=worker` and the claim `state-qafas-worker-0`. On an added cluster they are `statefulset/qafas-worker-worker` and `state-qafas-worker-worker-0`. Stopping the worker destroys its sandboxes; with a storage class it parks them.
+
+If you installed from your own registry, name its `sbx-base` image in the pod, with a pull secret if it needs one.
+
+Keep the archives private: they hold credentials. Also keep the values of the `qafas-tokens` Secret. An install after an uninstall needs them in `tokens.admin`, `tokens.host` and `tokens.secret`.
+
+### Templates on Kubernetes
+
+A template is an image. The worker runs a pod of it and the security scan before it becomes `active`.
+
+From an existing image, nothing to set up:
+
+```sh
+curl -s -X POST -H "Authorization: Bearer $SBX_ADMIN_TOKEN" -H 'content-type: application/json' \
+  http://127.0.0.1:7800/api/snapshots \
+  -d '{"name":"node22","runtime":"vm","source":{"image":"node:22-bookworm"}}'
+```
+
+The image needs `/bin/bash`, `sh`, `base64`, coreutils, `grep`, `sed` and `find`. It needs no particular user. It must declare no `VOLUME`: that is a writable mount outside the sandbox's disk limit, and the template fails with its path. A private registry needs `sandbox.imagePullSecret`.
+
+Sandboxes run the template by the digest that was verified. To take a new image behind the same tag, delete the template and create it again.
+
+A template exists per host. A cluster that you add later does not get the templates made before: create it again on the new cluster, with the same request. The hosts that have it answer that it already exists and keep it. Placement only picks a host where the template is `active`. A create that names a host without it answers `409 host "east" does not have template "py312"`.
+
+From a Dockerfile, you need a registry that the build can push to and the nodes can pull from. For `registry.corp.example`:
+
+1. Turn builds on. Read the limits below first.
+
+   ```sh
+   helm upgrade qafas oci://ghcr.io/exitcodenihil/charts/qafas --version $V -n qafas --reset-then-reuse-values \
+     --set build.enabled=true \
+     --set build.registry=registry.corp.example/qafas \
+     --set build.pushSecret=registry-push \
+     --set build.admissionPolicy=true
+   ```
+
+   On an added cluster, name the release `qafas-worker`.
+
+2. Create the push secret in the build namespace. Give the account rights on the template repository only. A `RUN` step can read the secret, so the account must not be able to write the repository of the base image.
+
+   ```sh
+   kubectl -n qafas-builds create secret docker-registry registry-push \
+     --docker-server=registry.corp.example --docker-username=... --docker-password=...
+   ```
+
+3. If the nodes need a login to pull, create a pull secret in `qafas-sandboxes` and set `sandbox.imagePullSecret`.
+
+4. Build.
+
+   ```sh
+   curl -s -X POST -H "Authorization: Bearer $SBX_ADMIN_TOKEN" -H 'content-type: application/json' \
+     http://127.0.0.1:7800/api/snapshots \
+     -d '{"name":"py312","runtime":"vm","source":{"dockerfile":"FROM python:3.12-slim\nRUN pip install --no-cache-dir pytest\n"}}'
+   ```
+
+Verify: the template is `active` on each cluster.
+
+```sh
+curl -s -H "Authorization: Bearer $SBX_ADMIN_TOKEN" http://127.0.0.1:7800/api/snapshots/py312
+```
+
+Notes:
+
+- The dashboard's Templates page does the same. A template is built on every cluster of the `vm` tier; a cluster without build settings shows it in `error`.
+- `build.registryPull` is the same registry under the name the nodes use, when it differs. `build.insecure=true` is for a plain HTTP registry; the nodes' runtime must allow it as well.
+- A registry with a private CA is not supported for builds: the build Job mounts no CA ([airgap.md](airgap.md#templates)).
+- The build has the Dockerfile only: `COPY` and `ADD` of local files fail. At most 90 KiB, 30 minutes, 2 CPUs and 4 GiB.
+- Deleting a template leaves its image in the registry.
+
+Limits, before you turn builds on:
+
+- The build namespace is Pod Security `privileged`, and the worker may create Jobs there. **Turn `build.admissionPolicy` on** (Kubernetes 1.30+): without it, whoever takes over the worker can run a privileged pod on a node. The policy also refuses a probe with a `host` of its own and lifecycle hooks, and it checks debug containers added to a running pod. It is a cluster-scoped object, so the install needs that right.
+- Build steps are admin-trusted code. They use the cluster's ordinary network, not the egress proxy, and can read the push secret.
+
+### gVisor and Kata
+
+Install the runtime on the nodes and create its `RuntimeClass`. Then name it:
+
+```sh
+helm upgrade qafas oci://ghcr.io/exitcodenihil/charts/qafas --version $V -n qafas --reset-then-reuse-values --set sandbox.runtimeClass=gvisor
+```
+
+On an added cluster, name the release `qafas-worker`. Sandbox pods then run under that class. The worker and its proxy keep the default. A class that does not exist stops the worker at its network check.
+
+`kubectl -n qafas exec statefulset/qafas-worker -- /usr/bin/qafas doctor` (on an added cluster, `statefulset/qafas-worker-worker`) shows the `vm runtime` line. It judges by the class name (`gvisor`, `runsc` or `kata` in it). gVisor and Kata are not tested on Kubernetes.
+
+### A damaged record
+
+At start, a worker moves a record that it cannot read to `<id>.json.corrupt-<unix seconds>` on its state volume. It keeps the sandbox's volume claim as long as that file is there, so you can still get the files out. The log line `a volume claim of this name is never swept` names the claim.
+
+Copy what you need from the claim with a pod of your own in `qafas-sandboxes`. Then release the claim:
+
+```sh
+kubectl -n qafas-sandboxes delete pvc <claim>
+```
+
+The moved file stays, and `sbx_state_corrupt_records` counts it. To remove it, open the state volume as in [Back up and restore a cluster](#back-up-and-restore-a-cluster).
+
+### Watch a cluster
+
+These show a cluster that is not healthy. The control plane's metrics are on its `/metrics`; a worker's are on `GET /api/hosts/{id}/metrics`.
+
+| Look at | Unhealthy when |
+|---|---|
+| `sbxcp_host_connected{host}` | `0`: clients and placement cannot reach the host |
+| `sbxcp_tunnel_streams{host,state}`, `sbx_tunnel_seconds_since_stream`, `sbx_tunnel_dial_failures_total` | no parked or active stream; the worker is not ready after 60 s |
+| `sbxcp_host_clock_skew_seconds{host}` | over 300 either way: fix NTP |
+| `sbxcp_events_restamped_total{host}` | it rises: the clock is wrong, or old events arrive after an outage |
+| `sbxcp_events_dropped_total{host}` | it rises: the host sends events that are refused |
+| `sbx_state_write_failing` | `1`: the worker cannot write its records |
+| `sbx_state_corrupt_records` | over `0`: records were moved aside (below) |
+| `sbx_events_overflowed_total` | it rises: the control plane does not take events fast enough, or not at all |
+| **Hosts** in the dashboard, `version` in `GET /api/hosts` | the worker's minor version differs from the control plane's |
+
+Log lines of the worker (`kubectl -n qafas logs statefulset/qafas-worker`):
+
+- `no tunnel stream to the control plane is open`
+- `waiting for this host id's lease`, `could not renew the lease`, `another worker took this host id's lease`
+- `sandbox records cannot be written`, `unreadable sandbox record moved aside`
+- `the control plane refuses this host's credentials`, `the control plane says that this host was removed`
+
+Log lines of the control plane: `host clock differs from the control plane`, `worker version differs from the control plane`, `events dropped`, `sandbox stays without an owner`.
+
+A worker that is not ready shows `0/1`. Its readiness probe runs `qafas ready`, which fails with the reason when a tunnel worker has had no stream for 60 s. Its sandboxes keep running.
+
+### Troubleshooting a cluster
+
+| Symptom | Look at |
+|---|---|
+| the worker restarts, its log says `NetworkPolicy is not enforced` | the network plugin does not enforce NetworkPolicy, or the chart's policies are missing |
+| `a sandbox pod cannot reach the egress proxy` | a policy of your own blocks sandbox pods from the worker's port 3128 |
+| a create fails with `NetworkPolicy is not enforced for this pod` | the policies were changed or removed: `helm upgrade` puts them back |
+| `the NetworkPolicy probe did not run: … cannot pull image` | `image.registry`, `image.tag`, `sandbox.imagePullSecret` |
+| `SBX_TOKEN has N characters` | the `secret` key of your tokens needs at least 32 random characters |
+| a create fails with `no node can take it` | the cluster has less room than `worker.capacity` plus the warm pods |
+| a create fails with `403` and `exceeded quota` | the ResourceQuota of the sandbox namespace (`sandbox.quota`, or one of your own) is full. Warm pods count against it |
+| `serve` exits with `pod source addresses are rewritten on this cluster` | the network plugin or a mesh rewrites the source address of pod-to-pod traffic (masquerade): turn that off |
+| `egress.deny` `unknown peer` | something that is not one of this worker's sandbox pods used the proxy |
+| the worker stays `0/1`, its log says `waiting for this host id's lease` | another worker runs with the same `worker.hostId` (a second release, or a scaled StatefulSet): remove it |
+| `the worker's Role needs get, create and update on leases.coordination.k8s.io` | the Role is older than the image: upgrade the chart |
+| the worker stays `0/1`, its log says `no tunnel stream to the control plane is open` | the control plane's URL, the CA, or a proxy that blocks the `qafas-tunnel/1` upgrade |
+| `sbx` says `folder uploaded as a copy: changes are not copied back (use --pull)` | expected on Kubernetes and on `remote` ([Get the changes back](#get-the-changes-back)) |
+| `stop needs a storage class on this cluster` | set `sandbox.storageClass` |
+| `volume claim …: its qafas.dev/pod annotation was changed, or written with another worker token` | see Stop and start: restore the earlier secret, or copy the files out and delete the claim |
+| a template is in `error` with `the image adds a writable volume at …` | use an image whose Dockerfile has no `VOLUME` |
+| a preview does not open | port 7801 is not reachable: forward or route it, and set `controlplane.previewUrl` behind a proxy |
+| a template is in `error` with `it needs /bin/bash, sh and coreutils` | the image is too small for a sandbox |
+| a Dockerfile template says `this cluster does not build Dockerfile templates` | set `build.enabled` and `build.registry` |
+| `the build Job has no pod` | the build namespace must be Pod Security `privileged` and have quota |
+| `… is not under a workspace root of this cluster` | work under a root, or add yours to `sandbox.workspaceRoots` |
+| `host "east" is not connected` (`503` on create; `502 host east is not connected` on a sandbox) | the worker's log (`tunnel stream lost`, `tunnel refused`): the URL, the CA, a proxy that blocks the upgrade |
+| `409 host "east" does not serve the vm runtime` | the create asks for a runtime that this host does not offer: change it, or do not name the host |
+| `503 host "east" does not have 4 cpus / 4096 MiB free (it has …)` | destroy sandboxes there, ask for a smaller size, or raise `worker.capacity` |
+| `503` `… cannot start this sandbox: it needs …`, or `the host has no room to start this sandbox` | the same, for a stopped sandbox |
+| `409 no host is large enough for this size` | no registered host has that much capacity at all: ask for a smaller size, or raise `worker.capacity` |
+| `503 host "east" has no room for this size` (API keys) | the same as `does not have … free` |
+| `409 host "east" does not have template "py312"` | create the template again |
+| `502 the sandbox ran out of memory and was stopped`, with a `resource.limit` alert | the pod hit its memory limit and the cluster killed it whole: use a larger size. With a storage class the files are kept |
+| `the sandbox request failed (request <id>)` | the worker failed the request: the control plane's log has its reply under the id |
+| `pod … is stuck on a node that does not answer` | the node is down and a forced delete did not remove the pod: delete the pod, or bring the node back |
+| `sandbox records cannot be written` in the worker's log; `the sandbox record cannot be written to the state directory` on create | the state volume is full or broken: free space or enlarge it |
+| `unreadable sandbox record moved aside` | a record on the state volume is damaged ([A damaged record](#a-damaged-record)) |
+| `sandbox records are unreadable; no volume claim is swept` | the worker cannot read its records directory: check the state volume, then restart the worker |
+| `the control plane refuses this host's credentials` | a `401`, a `403` or a `410` that is not the control plane's: a proxy, a WAF or an ingress answers in front of the control plane, or its database is older than the join. Sandboxes keep running |
+| `joining failed` in the worker's log | the token was used or has expired: make a new one. The worker retries other errors for 5 minutes |

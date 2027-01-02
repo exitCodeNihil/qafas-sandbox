@@ -42,6 +42,9 @@ public final class Qafas {
         DEFAULT_SIZES = java.util.Collections.unmodifiableMap(m);
     }
 
+    private static final java.time.Duration CREATE_RETRY = java.time.Duration.ofSeconds(5);
+    private static final java.time.Duration CREATE_TIMEOUT = java.time.Duration.ofMinutes(10);
+
     public static final List<String> RUNTIME_VALUES = List.of("auto", "process", "docker", "firecracker");
     private static final Map<String, String> RUNTIME_TO_ISOLATION =
             Map.of("process", "native", "docker", "vm", "firecracker", "remote");
@@ -94,14 +97,18 @@ public final class Qafas {
     /**
      * Acquires a sandbox. {@code url} may point at the control plane (:7800) or straight at a worker (:7700);
      * null falls back to {@code $SANDBOX_URL}, then {@code http://127.0.0.1:7700}. {@code piSession} defaults to
-     * {@code sbx-java-<pid>}. {@code cwd} is never defaulted: pass it to mount (native, vm) or upload (remote) a
-     * workspace; null gives the sandbox its own /home/agent. {@code options} may be null.
+     * {@code sbx-java-<pid>}. {@code cwd} is never defaulted: pass it to mount or upload (the reply's
+     * {@code workspace_mode}) a workspace; null gives the sandbox its own /home/agent. {@code options} may be null.
      */
     public static Sandbox acquire(String url, String cwd, String piSession, AcquireOptions options) throws IOException {
         AcquireOptions o = options != null ? options : AcquireOptions.defaults();
         String base = url != null && !url.isEmpty() ? url : envOr("SANDBOX_URL", "http://127.0.0.1:7700");
         String pi = piSession != null && !piSession.isEmpty() ? piSession : "sbx-java-" + ProcessHandle.current().pid();
         boolean worker = isWorker(base);
+
+        if (worker && o.hostId != null && !o.hostId.isEmpty()) {
+            throw new IllegalArgumentException("hostId needs the control plane URL: " + base + " is a worker");
+        }
 
         String isolation = runtimeToIsolation(o.runtime);
         if (isolation == null) isolation = o.isolation;
@@ -123,11 +130,33 @@ public final class Qafas {
         if (o.maxAgeSecs != null) req.put("max_age_secs", o.maxAgeSecs);
         if (o.size != null) req.put("size", o.size);
         if (o.limits != null) req.put("limits", o.limits);
+        if (o.hostId != null && !o.hostId.isEmpty()) req.put("host_id", o.hostId);
 
         String tok = o.token != null && !o.token.isEmpty() ? o.token
                 : worker ? envOr("SBX_TOKEN", "") : controlPlaneToken(o.apiKey);
-        JsonObject r = Http.json("POST", base + (worker ? "/sandboxes" : "/api/sandboxes"),
-                Map.of("Authorization", "Bearer " + tok), req).getAsJsonObject();
+        if (!worker) {
+            byte[] random = new byte[16];
+            new java.security.SecureRandom().nextBytes(random);
+            req.put("request_id", java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(random));
+        }
+        String createUrl = base + (worker ? "/sandboxes" : "/api/sandboxes");
+        JsonObject r;
+        long deadline = System.nanoTime() + CREATE_TIMEOUT.toNanos();
+        while (true) {
+            try {
+                r = Http.json("POST", createUrl, Map.of("Authorization", "Bearer " + tok), req).getAsJsonObject();
+                break;
+            } catch (SandboxException e) {
+                // The same request id returns the same sandbox.
+                if (worker || e.status() != 504 || System.nanoTime() + CREATE_RETRY.toNanos() >= deadline) throw e;
+                try {
+                    Thread.sleep(CREATE_RETRY.toMillis());
+                } catch (InterruptedException stop) {
+                    Thread.currentThread().interrupt();
+                    throw e;
+                }
+            }
+        }
 
         Sandbox sb = new Sandbox(
                 required(r, "endpoint"), required(r, "token"), pi, required(r, "id"), required(r, "backend"),
@@ -139,8 +168,11 @@ public final class Qafas {
                 present(r, "limits") ? Http.GSON.fromJson(r.get("limits"), SandboxLimits.class) : null,
                 present(r, "info") ? r.get("info").getAsJsonObject() : null);
 
-        // A microVM has no bind mount: the cwd travels as a tar, minus build output and credentials.
-        if (cwd != null && "remote".equals(sb.isolation()) && o.uploadWorkspace) {
+        // Without a bind mount the cwd travels as a tar, minus build output and credentials.
+        String mode = str(r, "workspace_mode");
+        if (mode == null || mode.isEmpty()) mode = "remote".equals(sb.isolation()) ? "upload" : "mount";
+        sb.workspaceMode = mode;
+        if (cwd != null && "upload".equals(mode) && o.uploadWorkspace) {
             try {
                 sb.uploadTar(cwd, Pack.packWorkspace(Path.of(cwd)));
             } catch (IOException | RuntimeException e) {

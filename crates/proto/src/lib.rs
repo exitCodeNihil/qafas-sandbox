@@ -358,6 +358,9 @@ pub struct CreateSandboxReq {
     /// The control plane resolves a name to these numbers and forwards both.
     #[serde(default)]
     pub limits: Option<SandboxLimits>,
+    /// Only the control plane reads it; the daemon ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
 }
 
 /// qafas `201` reply. Control plane adds `host_id`.
@@ -391,6 +394,9 @@ pub struct CreateSandboxResp {
     /// resolved timers, enforcement); authoritative over anything the client sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub info: Option<Box<SandboxInfo>>,
+    /// `mount` or `upload`; empty from an older daemon, which means `upload` only for `remote`.
+    #[serde(default)]
+    pub workspace_mode: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -605,6 +611,9 @@ pub struct HostCaps {
     pub kvm: bool,
     pub firecracker: bool,
     pub podman: bool,
+    /// The `vm` tier runs as pods in this cluster.
+    #[serde(default)]
+    pub kubernetes: bool,
     /// Seatbelt (macOS) or Landlock+bwrap (Linux): the process runtime.
     pub process_sandbox: bool,
     pub bpftrace: bool,
@@ -863,12 +872,21 @@ pub struct HostRegister {
     /// (see `agent_core::rules::policy_summary`). Opaque to the control plane.
     #[serde(default)]
     pub policy: serde_json::Value,
+    /// Empty from an older daemon.
+    #[serde(default)]
+    pub version: String,
+    /// Random and new at each daemon start; empty from an older daemon.
+    #[serde(default)]
+    pub boot_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Heartbeat {
     pub pool: PoolStats,
     pub sandboxes: Vec<SandboxInfo>,
+    /// RFC 3339 with milliseconds; empty from an older daemon.
+    #[serde(default)]
+    pub now: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1074,6 +1092,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_older_hosts_register_and_heartbeat_still_parse() {
+        let r: HostRegister =
+            serde_json::from_str(r#"{"host_id":"h","url":"u","backend":"podman","capacity":1}"#).unwrap();
+        assert_eq!((r.version.as_str(), r.boot_id.as_str()), ("", ""));
+        let h: Heartbeat = serde_json::from_str(r#"{"pool":{},"sandboxes":[]}"#).unwrap();
+        assert_eq!(h.now, "");
+        let sent = serde_json::to_value(Heartbeat { now: "2026-12-31T08:00:00.123Z".into(), ..h }).unwrap();
+        assert_eq!(sent["now"], "2026-12-31T08:00:00.123Z");
+        let sent = serde_json::to_value(HostRegister { version: "1.2.3".into(), boot_id: "b1".into(), ..r }).unwrap();
+        assert_eq!((&sent["version"], &sent["boot_id"]), (&"1.2.3".into(), &"b1".into()));
+    }
+
+    #[test]
     fn security_grade_is_f_on_any_boundary_failure_else_counts_hygiene() {
         let c =
             |class: &str, ok: bool| SecurityCheck { id: "x".into(), class: class.into(), ok, detail: String::new() };
@@ -1171,6 +1202,27 @@ mod tests {
         assert_eq!(r.isolation, Isolation::Native);
         assert_eq!(serde_json::to_value(EventType::SecurityAlert).unwrap(), "security.alert");
         assert!(Severity::Critical > Severity::Low);
+    }
+
+    #[test]
+    fn v5_5_fields_are_additive() {
+        let r: CreateSandboxReq = serde_json::from_str(r#"{"template":"base"}"#).unwrap();
+        assert_eq!(r.host_id, None);
+        assert!(!serde_json::to_string(&r).unwrap().contains("host_id"), "absent stays absent on the wire");
+        let r: CreateSandboxReq = serde_json::from_str(r#"{"template":"base","host_id":"east"}"#).unwrap();
+        assert_eq!(serde_json::to_value(&r).unwrap()["host_id"], "east");
+
+        let old = r#"{"id":"s","endpoint":"e","token":"t","backend":"podman","workspace_path":"/w","expires_at":"x"}"#;
+        let mut r: CreateSandboxResp = serde_json::from_str(old).unwrap();
+        assert_eq!(r.workspace_mode, "");
+        r.workspace_mode = "upload".into();
+        assert_eq!(serde_json::to_value(&r).unwrap()["workspace_mode"], "upload");
+
+        let old = r#"{"os":"linux","arch":"x86_64","cpus":4,"mem_mib":1,"kvm":false,"firecracker":false,
+            "podman":true,"process_sandbox":true,"bpftrace":false,"hugepages_mib":0}"#;
+        let c: HostCaps = serde_json::from_str(old).unwrap();
+        assert!(!c.kubernetes && c.podman);
+        assert_eq!(serde_json::to_value(HostCaps { kubernetes: true, ..c }).unwrap()["kubernetes"], true);
     }
 
     #[test]

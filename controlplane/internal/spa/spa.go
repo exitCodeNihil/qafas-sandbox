@@ -14,6 +14,8 @@ import (
 func Handler(dist fs.FS) http.Handler {
 	fileServer := http.FileServer(http.FS(dist))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A preview page is same-site, so a framed dashboard would be signed in and clickable.
+		w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
 		path := strings.TrimPrefix(r.URL.Path, "/")
 		if path == "" {
 			path = "index.html"

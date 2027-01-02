@@ -281,6 +281,11 @@ fn run() -> anyhow::Result<()> {
         // gives `scrub_initial_env` nothing to overwrite). Before any thread.
         agent_core::stash_token();
     }
+    // Set after the re-exec, which resets it; stops same-uid reads of memory and environment.
+    // SAFETY: prctl with integer arguments only.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        tracing::warn!(err = %std::io::Error::last_os_error(), "PR_SET_DUMPABLE failed: the sandbox can read the agent's memory");
+    }
 
     // Build the seccomp programs once, in the parent, so `pre_exec` only has to
     // call prctl(2) on already-allocated BPF.

@@ -364,7 +364,7 @@ const alertColumns = [
 // ---------------------------------------------------------------- Page
 
 export default function SessionDetailPage() {
-  const { id } = useParams<{ id: string }>();
+  const { id = "" } = useParams<{ id: string }>();
   const [params, setParams] = useSearchParams();
   const tab = (params.get("tab") as TabKey | null) ?? "timeline";
   const highlightToolCall = params.get("tool_call");
@@ -381,22 +381,22 @@ export default function SessionDetailPage() {
 
   const detailQuery = useQuery({
     queryKey: ["session", id],
-    queryFn: () => api.get<SessionDetailT>(`/api/sessions/${id}`),
+    queryFn: () => api.get<SessionDetailT>(`/api/sessions/${encodeURIComponent(id)}`),
     enabled: !!id,
   });
   const eventsQuery = useQuery({
     queryKey: ["session-events", id],
-    queryFn: () => api.get<Event[]>(`/api/sessions/${id}/events?limit=1000`),
+    queryFn: () => api.get<Event[]>(`/api/sessions/${encodeURIComponent(id)}/events?limit=1000`),
     enabled: !!id,
   });
   const traceQuery = useQuery({
     queryKey: ["session-trace", id],
-    queryFn: () => api.get<OtlpTrace>(`/api/sessions/${id}/trace`),
+    queryFn: () => api.get<OtlpTrace>(`/api/sessions/${encodeURIComponent(id)}/trace`),
     enabled: !!id && tab === "trace",
   });
   const processesQuery = useQuery({
     queryKey: ["session-processes", id],
-    queryFn: () => api.get<ProcessNode[]>(`/api/sessions/${id}/processes`),
+    queryFn: () => api.get<ProcessNode[]>(`/api/sessions/${encodeURIComponent(id)}/processes`),
     enabled: !!id && tab === "processes",
   });
 

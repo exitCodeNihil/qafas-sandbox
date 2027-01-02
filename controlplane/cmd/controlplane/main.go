@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -44,6 +45,13 @@ func main() {
 		os.Exit(1)
 	}
 
+	unlock, err := lockDB(cfg.DB)
+	if err != nil {
+		log.Error("cannot lock the database; only one control plane can use it", "db", cfg.DB, "err", err)
+		os.Exit(1)
+	}
+	defer unlock()
+
 	s, err := store.Open(cfg.DB)
 	if err != nil {
 		log.Error("store.Open", "err", err)
@@ -54,6 +62,8 @@ func main() {
 	hub := events.NewHub()
 	a := api.New(s, hub, cfg.AdminToken, cfg.HostToken, cfg.TokenSecret, log)
 	a.SetSizes(cfg.Sizes, cfg.OvercommitCPU, cfg.OvercommitMem)
+	a.SetJoinTTL(cfg.JoinTTL)
+	a.SetPreview(cfg.PreviewListen, cfg.PreviewURL)
 
 	dist, err := fs.Sub(web.Dist, web.DistDir)
 	if err != nil {
@@ -73,6 +83,8 @@ func main() {
 		Handler:           a.HTTPMiddleware(mux),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
+	previewSrv := &http.Server{Addr: cfg.PreviewListen, Handler: a.PreviewHandler(), ReadHeaderTimeout: 5 * time.Second}
+	servers := []*http.Server{srv, previewSrv}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -117,23 +129,36 @@ func main() {
 	a.SetPusher(pusher)
 	go pusher.Run(ctx, 5*time.Second)
 
-	go func() {
-		log.Info("listening", "addr", cfg.Listen, "tls", cfg.TLSCert != "")
-		serve := srv.ListenAndServe
-		if cfg.TLSCert != "" {
-			serve = func() error { return srv.ListenAndServeTLS(cfg.TLSCert, cfg.TLSKey) }
-		}
-		if err := serve(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Error("ListenAndServe", "err", err)
-			os.Exit(1)
-		}
-	}()
+	for _, s := range servers {
+		go func() {
+			log.Info("listening", "addr", s.Addr, "tls", cfg.TLSCert != "", "preview", s == previewSrv)
+			serve := s.ListenAndServe
+			if cfg.TLSCert != "" {
+				serve = func() error { return s.ListenAndServeTLS(cfg.TLSCert, cfg.TLSKey) }
+			}
+			if err := serve(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Error("ListenAndServe", "addr", s.Addr, "err", err)
+				os.Exit(1)
+			}
+		}()
+	}
 
 	<-ctx.Done()
 	log.Info("shutting down")
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		log.Error("Shutdown", "err", err)
+	shutdown(log, 5*time.Second, servers)
+}
+
+// shutdown closes every listener at once and gives each server its own drain budget.
+func shutdown(log *slog.Logger, budget time.Duration, servers []*http.Server) {
+	var wg sync.WaitGroup
+	for _, s := range servers {
+		wg.Go(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), budget)
+			defer cancel()
+			if err := s.Shutdown(ctx); err != nil {
+				log.Error("Shutdown", "addr", s.Addr, "err", err)
+			}
+		})
 	}
+	wg.Wait()
 }

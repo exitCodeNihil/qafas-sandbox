@@ -233,6 +233,53 @@ class ClientTest {
         }
     }
 
+    @Test
+    void uploadFollowsWorkspaceModeAndSendsHostId(@TempDir Path local) throws IOException {
+        Files.writeString(local.resolve("f.txt"), "x");
+        String tar = "PUT /sandboxes/sbx_1/agent/fs/tar?path=" + Http.quote(local.toString());
+        for (String mode : new String[] {"upload", "mount", ""}) {
+            try (FakeServer srv = new FakeServer()) {
+                srv.on("GET /healthz", 200, "{}")
+                        .on("POST /api/sandboxes", 201,
+                                CREATE_CP.formatted(srv.url).replaceFirst("\\{", "{\"workspace_mode\":\"" + mode + "\","))
+                        .on(tar, 204, "");
+                Sandbox sb = Qafas.acquire(srv.url, local.toString(), "sess", AcquireOptions.builder().hostId("east").build());
+                assertEquals(mode.isEmpty() ? "mount" : mode, sb.workspaceMode());
+                assertEquals("east", srv.requests.get(1).json().get("host_id").getAsString());
+                assertEquals("upload".equals(mode), srv.seen.contains(tar));
+            }
+        }
+    }
+
+    @Test
+    void createIsRepeatedOn504WithTheSameRequestId() throws IOException {
+        try (FakeServer srv = new FakeServer()) {
+            java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+            srv.on("GET /healthz", 200, "{}").on("POST /api/sandboxes", req -> calls.getAndIncrement() == 0
+                    ? new FakeServer.Reply(504, "{\"error\":\"the sandbox is still starting\"}")
+                    : new FakeServer.Reply(201, CREATE_CP.formatted(srv.url)));
+            Qafas.acquire(srv.url, null, "sess");
+            java.util.List<String> ids = new java.util.ArrayList<>();
+            for (FakeServer.Req r : srv.requests) {
+                if (r.method().equals("POST")) ids.add(r.json().get("request_id").getAsString());
+            }
+            assertEquals(2, ids.size());
+            assertEquals(ids.get(0), ids.get(1));
+            assertTrue(ids.get(0).length() >= 22);
+        }
+    }
+
+    @Test
+    void hostIdAgainstAWorkerIsRefused() throws IOException {
+        try (FakeServer srv = new FakeServer()) {
+            srv.on("GET /healthz", 200, "{\"backend\":\"podman\"}");
+            IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                    () -> Qafas.acquire(srv.url, null, "sess", AcquireOptions.builder().hostId("east").build()));
+            assertTrue(e.getMessage().contains("needs the control plane URL"), e.getMessage());
+            assertEquals(1, srv.seen.size());
+        }
+    }
+
     // ---- sandbox handle
 
     @Test

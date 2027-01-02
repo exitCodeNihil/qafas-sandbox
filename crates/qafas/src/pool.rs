@@ -112,6 +112,8 @@ struct Inner {
     warm: HashMap<String, u32>,
     /// Set by `drain` at shutdown: nothing is pooled or handed out after it.
     closed: bool,
+    /// The control plane refuses this host, so all targets are 0.
+    paused: bool,
 }
 
 impl Inner {
@@ -128,6 +130,9 @@ impl Inner {
     }
 
     fn target(&self, template: &str, recent: &HashSet<String>, p: &Policy) -> u32 {
+        if self.paused {
+            return 0;
+        }
         let warm = self.warm.get(template).copied().unwrap_or_else(|| default_warm(template, p));
         target_for(template, warm, recent.contains(template))
     }
@@ -216,6 +221,7 @@ impl Pool {
             let targets: HashMap<String, u32> =
                 g.slots.values().map(|s| (s.template.clone(), g.target(&s.template, &recent, &self.policy))).collect();
             let explicit: HashSet<String> = g.warm.keys().cloned().collect();
+            let paused = g.paused;
             g.slots.retain(|_, s| {
                 let t = targets[&s.template] as usize;
                 while s.warm.len() > t {
@@ -228,7 +234,7 @@ impl Pool {
                 // unless its template has a `warm` someone set, even 0: a container
                 // pool learns a workspace only from a create, so forgetting it left
                 // a later `PUT /snapshots/{name} {warm: n}` nothing to fill.
-                t > 0 || !s.warm.is_empty() || explicit.contains(&s.template)
+                t > 0 || !s.warm.is_empty() || paused || explicit.contains(&s.template)
             });
         }
         for sb in extra {
@@ -238,6 +244,11 @@ impl Pool {
         for (template, workspace, image, snapshot) in short {
             self.spawn_refill(template, workspace, image, snapshot);
         }
+    }
+
+    pub async fn pause(&self, paused: bool) {
+        self.inner.lock().await.paused = paused;
+        self.reconcile().await;
     }
 
     pub fn backend(&self) -> &Arc<dyn Backend> {
@@ -319,12 +330,13 @@ impl Pool {
         // first exec is what discovers it. Ask the guest before promising it, and
         // keep asking down the queue.
         let mut warm = None;
+        let fits = self.backend.can_resize() || *limits == self.default_limits;
         loop {
             // The guard is taken and dropped inside the block: the probe below can
             // take a second and nothing else may wait on the whole pool for it.
             let next = {
                 let mut g = self.inner.lock().await;
-                g.slots.get_mut(&k).and_then(|s| s.warm.pop_front())
+                g.slots.get_mut(&k).filter(|_| fits).and_then(|s| s.warm.pop_front())
             };
             let Some(sb) = next else { break };
             if crate::backend::wait_healthy(&sb.connector, DEAD_WARM_PROBE).await.is_ok() {
@@ -539,6 +551,46 @@ mod tests {
         fn destroy(&self, _sb: &Sandbox) -> BoxFut<'_, anyhow::Result<()>> {
             Box::pin(async { Ok(()) })
         }
+    }
+
+    struct Fixed(Fake);
+
+    impl Backend for Fixed {
+        fn name(&self) -> &'static str {
+            "fixed"
+        }
+        fn create(&self, spec: Spec) -> BoxFut<'_, anyhow::Result<Sandbox>> {
+            self.0.create(spec)
+        }
+        fn destroy(&self, sb: &Sandbox) -> BoxFut<'_, anyhow::Result<()>> {
+            self.0.destroy(sb)
+        }
+        fn create_sets_limits(&self) -> bool {
+            true
+        }
+        fn can_resize(&self) -> bool {
+            false
+        }
+        fn apply_limits(&self, _sb: &Sandbox, _l: &proto::SandboxLimits) -> BoxFut<'_, anyhow::Result<()>> {
+            Box::pin(async { anyhow::bail!("cannot resize") })
+        }
+    }
+
+    /// Where a sandbox cannot resize, another size starts cold.
+    #[tokio::test]
+    async fn a_backend_that_cannot_resize_serves_other_sizes_cold() {
+        let backend = Arc::new(Fixed(Fake(AtomicU32::new(0), healthz().await)));
+        let pool = Pool::new(backend, policy(1), crate::events::bus(), "h".into(), MINI);
+        pool.acquire("base", "/w", &[], "", None, &MINI).await.unwrap();
+        settle(&pool, 1).await;
+
+        let big = proto::SandboxLimits { cpus: 4.0, ..MINI };
+        let (_, warm) = pool.acquire("base", "/w", &[], "", None, &big).await.unwrap();
+        assert!(!warm, "the warm one has another size");
+        assert_eq!(pool.stats().await["base"].warm, 1, "and is still there");
+        let (_, warm) = pool.acquire("base", "/w", &[], "", None, &MINI).await.unwrap();
+        assert!(warm);
+        pool.drain().await;
     }
 
     const MINI: proto::SandboxLimits = proto::SandboxLimits { cpus: 1.0, mem_mib: 1024, disk_mib: 1024, pids: 256 };

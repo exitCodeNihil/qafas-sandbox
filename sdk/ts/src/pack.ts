@@ -10,8 +10,10 @@
 // for directories only, a `/` anywhere to anchor to the workspace root.
 
 import { spawn } from "node:child_process";
-import { readdir, readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { randomBytes } from "node:crypto";
+import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { lstat, mkdir, readdir, readFile, readlink, realpath, rename, rm, rmdir, symlink, utimes, writeFile } from "node:fs/promises";
+import { dirname, join, sep } from "node:path";
 import type { Readable } from "node:stream";
 
 /** Never uploaded. Build output and caches (big, reproducible) then secrets (small, catastrophic). */
@@ -78,11 +80,30 @@ export function isIgnored(rules: Rule[], relPath: string, isDir: boolean): boole
 	return ignored;
 }
 
+async function uploadRules(cwd: string, fold: (s: string) => string): Promise<(path: string, isDir: boolean) => boolean> {
+	const sbxignore = await readFile(join(cwd, ".sbxignore"), "utf8").catch(() => "");
+	const rules = compileIgnore([...DEFAULT_IGNORE, ...sbxignore.split("\n")].map(fold));
+	return (path, isDir) => {
+		const parts = fold(path).split("/");
+		return parts.some((_, i) => isIgnored(rules, parts.slice(0, i + 1).join("/"), isDir || i < parts.length - 1));
+	};
+}
+
+/** False when the upload rules leave out the path or a parent directory. */
+export async function workspaceFilter(cwd: string): Promise<(path: string, isDir: boolean) => boolean> {
+	const excluded = await uploadRules(cwd, (s) => s);
+	return (path, isDir) => !excluded(path, isDir);
+}
+
+// Ignore case, so `.ENV` cannot replace `.env`.
+const excludedFromUpload = (cwd: string) => uploadRules(cwd, (s) => s.toLowerCase());
+
 /** Every path under `root` that survives the rules, relative to `root`, sorted by discovery. */
 export async function listWorkspace(root: string, rules: Rule[]): Promise<string[]> {
 	const out: string[] = [];
 	const walk = async (rel: string): Promise<void> => {
 		const entries = await readdir(rel ? join(root, rel) : root, { withFileTypes: true });
+		if (rel && !entries.length) out.push(rel);
 		for (const e of entries) {
 			const path = rel ? `${rel}/${e.name}` : e.name;
 			const isDir = e.isDirectory();
@@ -132,7 +153,7 @@ export async function packWorkspaceStream(cwd: string, extraIgnore: string[] = [
 	const sbxignore = await readFile(join(cwd, ".sbxignore"), "utf8").catch(() => "");
 	const rules = compileIgnore([...DEFAULT_IGNORE, ...sbxignore.split("\n"), ...extraIgnore]);
 	const files = await listWorkspace(cwd, rules);
-	const child = spawn("tar", ["-cf", "-", "-C", cwd, "--null", "-T", "-"]);
+	const child = spawn("tar", ["-cf", "-", "-C", cwd, "--no-recursion", "--null", "-T", "-"], TAR_ENV);
 	const errs: Buffer[] = [];
 	child.stderr.on("data", (d: Buffer) => errs.push(d));
 	child.on("close", (code) => {
@@ -144,22 +165,33 @@ export async function packWorkspaceStream(cwd: string, extraIgnore: string[] = [
 }
 
 const TAR_BLOCK = 512;
+// Without this, macOS tar adds an `._name` member for files with extended attributes.
+const TAR_ENV = { env: { ...process.env, COPYFILE_DISABLE: "1" } };
 
-/** typeflag -> what it is, for members `validateTar` refuses outright: links (can point
- * anywhere on the host filesystem), device/FIFO nodes, and GNU/PAX extended headers
- * (long names, long links, per-entry/global attributes) we don't parse and so can't
- * trust the following entries' names/sizes against. */
-const UNSAFE_TAR_TYPEFLAGS: Record<string, string> = {
-	"1": "hard link",
-	"2": "symlink",
+const TAR_TYPES: Record<string, string> = {
 	"3": "character device",
 	"4": "block device",
 	"6": "FIFO",
-	L: "GNU long-name header",
-	K: "GNU long-link header",
-	x: "PAX extended header",
-	g: "PAX global header",
+	S: "GNU sparse file",
 };
+
+export type TarSource = Pick<Buffer, "length" | "subarray">;
+
+export interface TarMember {
+	path: string;
+	type: "file" | "dir" | "symlink";
+	link: string;
+	mode: number;
+	mtime: number;
+	size: number;
+	/** Hard links only: the member that this copies. */
+	hardlink?: string;
+	data: Buffer;
+	chunks: () => Iterable<Buffer>;
+}
+
+const refuse = (why: string): Error => new Error(`refusing to extract tar: ${why}`);
+const outside = (path: string): Error => new Error(`refusing to extract tar member outside the destination: ${path}`);
 
 function tarField(header: Buffer, offset: number, length: number): string {
 	const raw = header.subarray(offset, offset + length);
@@ -167,70 +199,349 @@ function tarField(header: Buffer, offset: number, length: number): string {
 	return (nul === -1 ? raw : raw.subarray(0, nul)).toString("utf8");
 }
 
-/** Octal ASCII only (the format `packWorkspace`/qafas produce); base-256 GNU size
- * encoding (files >= 8 GiB) isn't handled — reject rather than misparse. */
-function tarSize(header: Buffer): number {
-	const raw = header.subarray(124, 124 + 12);
-	if (raw[0] & 0x80) throw new Error("refusing to extract tar: base-256 size field not supported");
-	const s = raw.toString("ascii").replace(/\0.*$/, "").trim();
+function tarOctal(header: Buffer, offset: number, length: number, what: string): number {
+	if (header[offset] & 0x80) throw refuse(`base-256 ${what} field not supported`);
+	const s = header.toString("latin1", offset, offset + length).replace(/^[\0 ]+|[\0 ]+$/g, "");
+	if (!/^[0-7]*$/.test(s)) throw refuse(`${what} field is not octal`);
 	return s ? Number.parseInt(s, 8) : 0;
 }
 
-/**
- * Walks a tar's 512-byte headers (no extraction, just enough parsing to check every
- * member) and throws if any member is absolute, escapes the destination via a `..`
- * segment, or is a link/device/FIFO/extended-header type. Mirrors the checks
- * sdk/python's `unpack_tar` gets from the stdlib `tarfile` `data` filter — qafas/
- * guest-agent already enforce the real workspace boundary server-side, this guards
- * against a compromised or misbehaving host handing back a hostile archive.
- */
-export function validateTar(tar: Buffer): void {
-	let pos = 0;
-	while (pos + TAR_BLOCK <= tar.length) {
-		const header = tar.subarray(pos, pos + TAR_BLOCK);
-		if (header.every((b) => b === 0)) break; // end-of-archive marker
-		const typeflag = String.fromCharCode(header[156]);
-		const unsafe = UNSAFE_TAR_TYPEFLAGS[typeflag];
-		if (unsafe) throw new Error(`refusing to extract tar: member is a ${unsafe}`);
-		const prefix = tarField(header, 345, 155); // ustar prefix, joined with name for long paths
-		const name = tarField(header, 0, 100);
-		const full = prefix ? `${prefix}/${name}` : name;
-		if (full.startsWith("/") || full.split("/").includes("..")) {
-			throw new Error(`refusing to extract tar member outside the destination: ${full}`);
+/** PAX values can hold any byte, so parse by length. */
+function paxRecords(data: Buffer): [string, string][] {
+	const out: [string, string][] = [];
+	for (let at = 0; at < data.length; ) {
+		const space = data.indexOf(0x20, at);
+		const digits = data.toString("latin1", at, space);
+		const end = at + Number(digits);
+		if (space < 0 || !/^[0-9]+$/.test(digits) || end <= space + 1 || end > data.length || data[end - 1] !== 0x0a) throw refuse("malformed PAX record");
+		const eq = data.indexOf(0x3d, space);
+		if (eq < 0 || eq >= end) throw refuse("malformed PAX record");
+		out.push([data.toString("utf8", space + 1, eq), data.toString("utf8", eq + 1, end - 1)]);
+		at = end;
+	}
+	return out;
+}
+
+export interface Skipped {
+	path: string;
+	/** `local`: your copy stays. `link`: a hard link to a file that was not copied. */
+	reason: "outside" | "git" | "local" | "link";
+}
+
+/** Compare names as case-insensitive file systems and HFS+ do. */
+const gitName = (s: string): string => s.replace(/[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g, "").toUpperCase().toLowerCase();
+
+// Git only reads this data; other `.git` files can make it run commands.
+const GIT_DATA_FILES = ["head", "orig_head", "fetch_head", "merge_head", "cherry_pick_head", "revert_head", "index", "packed-refs", "shallow", "description", "commit_editmsg", "merge_msg"];
+const GIT_DATA_DIRS = ["objects", "refs", "logs"];
+
+function gitSensitive(parts: string[], type: TarMember["type"]): boolean {
+	const p = parts.map(gitName);
+	const at = p.indexOf(".git");
+	if (at < 0) return false;
+	// A `.git` file or link redirects the repository.
+	if (p[p.length - 1] === ".git") return type !== "dir";
+	let after = p.slice(at + 1);
+	if (type === "symlink" || after.includes(".git")) return true;
+	while (after.length > 1 && (after[0] === "modules" || after[0] === "worktrees")) after = after.slice(2);
+	const [top, next] = after;
+	if (type === "dir") return !(top === undefined || [...GIT_DATA_DIRS, "info", "modules", "worktrees"].includes(top));
+	if (after.length === 1) return !GIT_DATA_FILES.includes(top);
+	return !(GIT_DATA_DIRS.includes(top) || (after.length === 2 && top === "info" && (next === "exclude" || next === "refs")));
+}
+
+const segments = (path: string): string[] => path.split("/").filter((p) => p && p !== ".");
+// Ignore case, because the destination file system can ignore it.
+const key = (parts: string[]): string => parts.join("/").toLowerCase();
+
+function leaves(m: TarMember, links: Set<string>): boolean {
+	if (!m.link || m.link.startsWith("/")) return true;
+	const stack = m.path.split("/").slice(0, -1);
+	let crossed = false;
+	for (const s of segments(m.link)) {
+		if (s === "..") {
+			// After a symlink, `..` does not mean what the text says.
+			if (crossed || !stack.length) return true;
+			stack.pop();
+		} else {
+			stack.push(s);
+			crossed ||= links.has(key(stack));
 		}
-		pos += TAR_BLOCK + Math.ceil(tarSize(header) / TAR_BLOCK) * TAR_BLOCK;
+	}
+	return false;
+}
+
+function checkLinks(members: TarMember[], skipped: Skipped[]): TarMember[] {
+	const symlinks = members.filter((m) => m.type === "symlink");
+	const links = new Set(symlinks.map((m) => m.path.toLowerCase()));
+	const out = new Set(symlinks.filter((m) => leaves(m, links)).map((m) => m.path.toLowerCase()));
+	return members.filter((m) => {
+		const parts = m.path.split("/");
+		const parents = parts.slice(0, -1).map((_, i) => key(parts.slice(0, i + 1)));
+		if (!parents.some((p) => out.has(p))) {
+			if (parents.some((p) => links.has(p))) throw refuse(`${m.path} is written through a symlink`);
+			if (m.type !== "symlink" && links.has(key(parts))) throw refuse(`${m.path} is both a symlink and not`);
+			if (!out.has(key(parts))) return true;
+		}
+		skipped.push({ path: m.path, reason: "outside" });
+		return false;
+	});
+}
+
+/** Throws on any member it cannot account for, so no member can skip the checks. */
+export function validateTar(tar: TarSource): TarMember[] {
+	return parseTar(tar).members;
+}
+
+function parseTar(tar: TarSource): { members: TarMember[]; skipped: Skipped[] } {
+	const members: TarMember[] = [];
+	const skipped: Skipped[] = [];
+	const files = new Map<string, { start: number; size: number; mode: number }>();
+	/** Applies to the next member only. */
+	let next: { path?: string; linkpath?: string; size?: number } = {};
+	const override = <K extends keyof typeof next>(k: K, v: (typeof next)[K]) => {
+		if (next[k] !== undefined) throw refuse(`two overrides of one member's ${k}`);
+		next[k] = v;
+	};
+	const zero = (at: number) => at + TAR_BLOCK <= tar.length && tar.subarray(at, at + TAR_BLOCK).every((b) => b === 0);
+	for (let pos = 0; ; ) {
+		if (pos + TAR_BLOCK > tar.length) throw refuse("truncated: no end-of-archive marker");
+		if (zero(pos)) {
+			if (!zero(pos + TAR_BLOCK)) throw refuse("truncated: incomplete end-of-archive marker");
+			if (Object.keys(next).length) throw refuse("extended header without a member");
+			return { members: checkLinks(members, skipped), skipped };
+		}
+		const header = tar.subarray(pos, pos + TAR_BLOCK);
+		let sum = 0;
+		for (let i = 0; i < TAR_BLOCK; i++) sum += i >= 148 && i < 156 ? 0x20 : header[i];
+		if (sum !== tarOctal(header, 148, 8, "checksum")) throw refuse("header checksum does not match");
+
+		const type = String.fromCharCode(header[156]);
+		const meta = type === "L" || type === "K" || type === "x" || type === "g";
+		const size = (!meta ? next.size : undefined) ?? tarOctal(header, 124, 12, "size");
+		const start = pos + TAR_BLOCK;
+		pos = start + Math.ceil(size / TAR_BLOCK) * TAR_BLOCK;
+		if (pos > tar.length) throw refuse("truncated member");
+		let at = { start, size };
+
+		if (type === "L" || type === "K") {
+			override(type === "L" ? "path" : "linkpath", tarField(tar.subarray(start, start + size), 0, size));
+			continue;
+		}
+		if (type === "x" || type === "g") {
+			for (const [k, v] of paxRecords(tar.subarray(start, start + size))) {
+				if (k.startsWith("GNU.sparse")) throw refuse("member is a GNU sparse file");
+				if (type === "g") continue;
+				if (k === "path" || k === "linkpath") override(k, v);
+				else if (k === "size") {
+					if (!/^[0-9]+$/.test(v)) throw refuse("size field is not decimal");
+					override("size", Number(v));
+				}
+			}
+			continue;
+		}
+
+		const name = tarField(header, 0, 100);
+		// Only a POSIX header has a prefix; GNU keeps timestamps there.
+		const prefix = header.toString("latin1", 257, 263) === "ustar\0" ? tarField(header, 345, 155) : "";
+		const full = next.path ?? (prefix ? `${prefix}/${name}` : name);
+		const link = next.linkpath ?? tarField(header, 157, 100);
+		next = {};
+		if (full.startsWith("/") || full.includes("\0") || full.split("/").includes("..")) throw outside(full);
+		if (!["0", "\0", "1", "2", "5"].includes(type)) throw refuse(`member is a ${TAR_TYPES[type] ?? "special file"}: ${full}`);
+
+		const dir = type === "5" || ((type === "0" || type === "\0") && full.endsWith("/"));
+		if (size !== 0 && (dir || type === "1" || type === "2")) throw refuse(`link or directory with data: ${full}`);
+		const path = segments(full).join("/");
+		if (!path) {
+			if (dir) continue;
+			throw refuse("member without a name");
+		}
+		let mode = tarOctal(header, 100, 8, "mode");
+		let hardlink: string | undefined;
+		if (type === "1") {
+			if (link.startsWith("/") || link.split("/").includes("..") || skipped.some((k) => k.path === segments(link).join("/"))) {
+				skipped.push({ path, reason: "outside" });
+				continue;
+			}
+			hardlink = segments(link).join("/");
+			const target = files.get(hardlink);
+			if (!target) throw refuse(`hard link to something not extracted before it: ${path} -> ${link}`);
+			at = target;
+			mode = target.mode;
+		}
+		const { start: from, size: length } = at;
+		const member: TarMember = {
+			path,
+			type: dir ? "dir" : type === "2" ? "symlink" : "file",
+			link: type === "2" ? link : "",
+			mode,
+			mtime: tarOctal(header, 136, 12, "mtime"),
+			size: length,
+			hardlink,
+			get data() {
+				return tar.subarray(from, from + length);
+			},
+			*chunks() {
+				for (let i = 0; i < length; i += 1 << 20) yield tar.subarray(from + i, from + Math.min(length, i + (1 << 20)));
+			},
+		};
+		if (member.link.includes("\0")) throw refuse(`link name with a NUL: ${path}`);
+		if (member.type === "file") files.set(path, { start: from, size: length, mode });
+		else files.delete(path);
+		members.push(member);
 	}
 }
 
-/**
- * Extracts a tar stream (as produced by `packWorkspace`/`downloadTar`) into `destDir`,
- * after `validateTar` refuses anything unsafe. Mirrors pi-extension/index.ts's local
- * `unpackTar`; kept here so `client.download()` and any other consumer share one
- * implementation instead of copy-pasting the spawn.
- */
-export function unpackTar(tar: Buffer, destDir: string): Promise<void> {
-	return new Promise((resolve, reject) => {
-		try {
-			validateTar(tar);
-		} catch (err) {
-			reject(err);
-			return;
+/** Use no system `tar`, so no second parser reads members that the checks did not see. */
+export async function unpackTar(
+	tar: TarSource,
+	destDir: string,
+	opts: {
+		keepExisting?: boolean;
+		filter?: (path: string, isDir: boolean) => boolean;
+		allowGitConfig?: boolean;
+		/** Replace local files that the upload leaves out. */
+		overwriteIgnored?: boolean;
+		/** Its `.sbxignore` says what the upload leaves out; default `destDir`. */
+		ignoreFrom?: string;
+	} = {},
+): Promise<{ skipped: Skipped[]; written: number }> {
+	const parsed = parseTar(tar);
+	const { skipped } = parsed;
+	const root = await realpath(destDir);
+	const at = (path: string) => lstat(path).catch(() => undefined);
+	const same = async (m: TarMember): Promise<boolean> => {
+		const target = join(root, m.path);
+		const st = await at(target);
+		if (!st) return false;
+		if (m.type === "dir") return st.isDirectory();
+		if (m.type === "symlink") return st.isSymbolicLink() && (await readlink(target)) === m.link;
+		return st.isFile() && st.size === m.size && m.data.equals(await readFile(target));
+	};
+	const excluded = opts.overwriteIgnored ? undefined : await excludedFromUpload(opts.ignoreFrom ?? root);
+	/** The local path to keep, if the member replaces a file that was not uploaded. */
+	const localOnly = async (m: TarMember): Promise<boolean> => {
+		const parts = m.path.split("/");
+		for (let i = 1; i <= parts.length; i++) {
+			const sub = parts.slice(0, i).join("/");
+			const last = i === parts.length;
+			const st = await at(join(root, sub));
+			if (!st) return false;
+			if (st.isDirectory() && (!last || m.type === "dir")) continue;
+			if (excluded?.(sub, !last || m.type === "dir")) return true;
 		}
-		const child = spawn("tar", ["-xf", "-", "-C", destDir, "--no-same-owner", "--no-same-permissions"]);
-		const errs: Buffer[] = [];
-		child.stderr.on("data", (d: Buffer) => errs.push(d));
-		child.on("error", reject);
-		child.on("close", (code) =>
-			code === 0 ? resolve() : reject(new Error(`tar extract exit ${code}: ${Buffer.concat(errs).toString().trim()}`)),
-		);
-		child.stdin.on("error", reject);
-		child.stdin.end(tar);
-	});
+		return false;
+	};
+	const members: TarMember[] = [];
+	for (const m of parsed.members) {
+		if (opts.filter && !opts.filter(m.path, m.type === "dir")) continue;
+		if (!opts.allowGitConfig && gitSensitive(join(root, m.path).split(sep), m.type)) {
+			if (m.type !== "dir" && !(await same(m))) skipped.push({ path: m.path, reason: "git" });
+		} else if (!opts.keepExisting && (await localOnly(m))) {
+			if (!(await same(m))) skipped.push({ path: m.path, reason: "local" });
+		} else members.push(m);
+	}
+	const reachable = async (m: TarMember): Promise<boolean> => {
+		const parts = m.path.split("/");
+		let path = root;
+		for (const part of m.type === "dir" ? parts : parts.slice(0, -1)) {
+			path = join(path, part);
+			const st = await at(path);
+			if (!st) return true;
+			if (st.isSymbolicLink() || (opts.keepExisting && !st.isDirectory())) return false;
+		}
+		return true;
+	};
+	const through = (m: TarMember) => refuse(`${m.path} goes through a symlink on disk`);
+	if (!opts.keepExisting) {
+		for (const m of members) {
+			if (!(await reachable(m))) throw through(m);
+			const target = join(root, m.path);
+			if (m.type !== "dir" && (await at(target))?.isDirectory() && (await readdir(target)).length) {
+				throw refuse(`${m.path} would replace a directory that is not empty`);
+			}
+		}
+	}
+	const wrote = new Set<string>();
+	for (const m of members) {
+		if (!(await reachable(m))) {
+			if (opts.keepExisting) continue;
+			throw through(m);
+		}
+		const target = join(root, m.path);
+		const st = await at(target);
+		if (st && opts.keepExisting) continue;
+		// Rename a new file, so the old content stays until the new one is complete.
+		const temp = join(dirname(target), `.sbx-pull-${randomBytes(6).toString("hex")}`);
+		if (m.type === "dir") {
+			if (st && !st.isDirectory()) {
+				await rename(target, temp);
+				await mkdir(target).catch(async (err) => {
+					await rename(temp, target);
+					throw err;
+				});
+				await rm(temp);
+			} else await mkdir(target, { recursive: true });
+			continue;
+		}
+		if (m.hardlink !== undefined && !wrote.has(m.hardlink)) {
+			skipped.push({ path: m.path, reason: "link" });
+			continue;
+		}
+		await mkdir(dirname(target), { recursive: true });
+		try {
+			if (m.type === "symlink") await symlink(m.link, temp);
+			else {
+				await writeFile(temp, m.chunks(), { flag: "wx", mode: m.mode & 0o777 });
+				await utimes(temp, m.mtime, m.mtime);
+			}
+			if (st?.isDirectory()) await rmdir(target);
+			await rename(temp, target);
+		} catch (err) {
+			await rm(temp, { force: true });
+			throw err;
+		}
+		wrote.add(m.path);
+	}
+	return { skipped, written: wrote.size };
+}
+
+/** For a large archive, so memory never holds all of it. */
+export async function unpackTarFile(file: string, destDir: string, opts?: Parameters<typeof unpackTar>[2]): Promise<{ skipped: Skipped[]; written: number }> {
+	const fd = openSync(file, "r");
+	try {
+		const source: TarSource = {
+			length: fstatSync(fd).size,
+			subarray: (start = 0, end = 0) => {
+				const out = Buffer.alloc(Math.max(0, end - start));
+				for (let done = 0; done < out.length; ) done += readSync(fd, out, done, out.length - done, start + done);
+				return out;
+			},
+		};
+		return await unpackTar(source, destDir, opts);
+	} finally {
+		closeSync(fd);
+	}
+}
+
+export function skippedNotice(skipped: Skipped[]): string | undefined {
+	const line = (reason: Skipped["reason"], what: string) => {
+		const paths = skipped.filter((k) => k.reason === reason).map((k) => k.path);
+		return paths.length ? `${paths.length} ${what}: ${paths.slice(0, 3).join(", ")}${paths.length > 3 ? ", ..." : ""}` : undefined;
+	};
+	const lines = [
+		line("outside", "link(s) that point outside the folder were not copied"),
+		line("git", "git hook, config or state file(s) were not copied (git could run them here)"),
+		line("local", "file(s) kept your local copy (the upload leaves them out)"),
+		line("link", "hard link(s) to a file that was not copied were skipped"),
+	];
+	return lines.filter(Boolean).join("; ") || undefined;
 }
 
 function runTar(cwd: string, files: string[]): Promise<Buffer> {
 	return new Promise((resolve, reject) => {
-		const child = spawn("tar", ["-cf", "-", "-C", cwd, "--null", "-T", "-"]);
+		const child = spawn("tar", ["-cf", "-", "-C", cwd, "--no-recursion", "--null", "-T", "-"], TAR_ENV);
 		const chunks: Buffer[] = [];
 		const errs: Buffer[] = [];
 		child.stdout.on("data", (d: Buffer) => chunks.push(d));

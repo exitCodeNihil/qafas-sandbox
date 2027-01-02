@@ -13,7 +13,7 @@ import {
 	createWriteTool,
 	type GrepToolInput,
 } from "@earendil-works/pi-coding-agent";
-import { acquire, packWorkspace, parseLimits as sdkParseLimits, unpackTar, validateIsolation, type AcquireOpts, type AcquireResult, type SandboxClient } from "qafas-sandbox";
+import { acquire, packWorkspace, parseLimits as sdkParseLimits, skippedNotice, unpackTar, validateIsolation, type AcquireOpts, type AcquireResult, type SandboxClient, type Skipped } from "qafas-sandbox";
 import { bashOps, editOps, findOps, lsOps, readOps, sandboxGrep, writeOps } from "./ops.ts";
 import { BrowserSession, registerBrowserTools } from "./browser.ts";
 
@@ -89,9 +89,12 @@ export default function (pi: ExtensionAPI): void {
 		starting ??= (async () => {
 			const base = (pi.getFlag("sandbox-url") as string | undefined) || process.env.SBX_URL || DEFAULT_SANDBOX_URL;
 			ctx?.ui.setStatus("sandbox", ctx.ui.theme?.fg?.("accent", "sandbox: starting") ?? "sandbox: starting");
-			const result = await acquire(base, CWD, piSession, acquireOpts());
-			if (result.backend === "firecracker") {
-				await uploadWorkspace(result);
+			const result = await acquire(base, CWD, piSession, { ...acquireOpts(), uploadWorkspace: false });
+			if (result.workspaceMode === "upload") {
+				await uploadWorkspace(result).catch(async (err) => {
+					await result.client.destroy().catch(() => {});
+					throw err;
+				});
 			}
 			acquired = result;
 			ctx?.ui.setStatus("sandbox", ctx.ui.theme?.fg?.("accent", `sandbox: ${result.id} (${result.backend})`) ?? `sandbox: ${result.id}`);
@@ -187,7 +190,8 @@ export default function (pi: ExtensionAPI): void {
 		if (disabled()) return;
 		await ensureSandbox(ctx).catch(() => {}); // best-effort; don't block the turn on this
 		const line = `Current working directory: ${CWD}`;
-		const replacement = `${line} (sandboxed; host directory mounted at the same path)`;
+		const where = acquired?.workspaceMode === "upload" ? "a copy of the host directory is at the same path" : "host directory mounted at the same path";
+		const replacement = `${line} (sandboxed; ${where})`;
 		return {
 			systemPrompt: event.systemPrompt.includes(line)
 				? event.systemPrompt.replace(line, replacement)
@@ -208,38 +212,51 @@ export default function (pi: ExtensionAPI): void {
 		await bs?.close().catch(() => {});
 		const side = browserSidecar;
 		browserSidecar = undefined;
-		await side?.client.destroy().catch(() => {});
+		if (side && (await pull(side, ctx, true))) await side.client.destroy().catch(() => {});
 		if (a) {
-			// The remote tier works on an uploaded copy: bring the result back before
-			// the VM goes away. `/sandbox pull` does the same by hand; SBX_NO_AUTOPULL=1 opts out.
-			if (a.backend === "firecracker" && process.env.SBX_NO_AUTOPULL !== "1") {
-				try {
-					await unpackTar(await a.client.downloadTar(CWD), CWD);
-				} catch (err) {
-					ctx.ui.notify(`workspace pull failed: ${err instanceof Error ? err.message : String(err)}`, "error");
-				}
-			}
-			await a.client.destroy().catch(() => {});
+			if (await pull(a, ctx)) await a.client.destroy().catch(() => {});
 			ctx.ui.setStatus("sandbox", undefined);
 		}
 	});
 
+	// An uploaded workspace is a copy: bring the result back before the sandbox goes away.
+	// `/sandbox pull` does the same by hand; SBX_NO_AUTOPULL=1 opts out.
+	// If the pull fails, the caller must keep the sandbox, which has the only copy.
+	async function pull(result: AcquireResult, ctx: ExtensionContext, newOnly = false): Promise<boolean> {
+		if (result.workspaceMode !== "upload" || process.env.SBX_NO_AUTOPULL === "1") return true;
+		try {
+			const tar = await result.client.downloadTar(CWD);
+			reportSkipped(await unpackTar(tar, CWD, { keepExisting: newOnly }));
+			return true;
+		} catch (err) {
+			const base = (pi.getFlag("sandbox-url") as string | undefined) || process.env.SBX_URL || DEFAULT_SANDBOX_URL;
+			const message = `workspace pull failed: ${err instanceof Error ? err.message : String(err)}. Sandbox ${result.id} is kept; get the files with: sbx pull ${result.id} --url ${base}`;
+			process.stderr.write(`sandbox: ${message}\n`);
+			try {
+				ctx.ui.notify(message, "error");
+			} catch {
+				// The UI can be gone at shutdown.
+			}
+			return false;
+		}
+	}
+
 	pi.registerCommand("sandbox", {
-		description: "Sandbox status, or sync/pull the workspace for the firecracker backend (usage: /sandbox [status|sync|pull])",
+		description: "Sandbox status, or sync/pull an uploaded workspace (usage: /sandbox [status|sync|pull])",
 		async handler(args, ctx) {
 			const sub = args.trim() || "status";
 			try {
 				const result = await ensureSandbox(ctx);
 				if (sub === "sync" || sub === "pull") {
-					if (result.backend !== "firecracker") {
-						ctx.ui.notify(`${sub} is only needed for the firecracker backend (podman shares the host filesystem)`, "info");
+					if (result.workspaceMode !== "upload") {
+						ctx.ui.notify(`${sub} is only needed for an uploaded workspace (this sandbox mounts the host filesystem)`, "info");
 						return;
 					}
 					if (sub === "sync") {
 						const { bytes, files } = await uploadWorkspace(result);
 						ctx.ui.notify(`workspace synced to sandbox (${files} files, ${Math.round(bytes / 1024)} KiB)`, "info");
 					} else {
-						await unpackTar(await result.client.downloadTar(CWD), CWD);
+						reportSkipped(await unpackTar(await result.client.downloadTar(CWD), CWD));
 						ctx.ui.notify("workspace pulled from sandbox", "info");
 					}
 					return;
@@ -259,8 +276,13 @@ export default function (pi: ExtensionAPI): void {
 	});
 }
 
+function reportSkipped({ skipped }: { skipped: Skipped[] }): void {
+	const notice = skippedNotice(skipped);
+	if (notice) process.stderr.write(`sandbox: ${notice}\n`);
+}
+
 /**
- * Uploads the workspace to a remote sandbox, minus build output and credentials
+ * Uploads the workspace into the sandbox, minus build output and credentials
  * (docs/security.md M32; the exclusion list and `.sbxignore` live in the SDK's
  * `packWorkspace`). qafas's proxy logs the PUT as `file.write` with the byte
  * count; the file count is only knowable here, so this adds its own event.

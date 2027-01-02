@@ -10,12 +10,14 @@ mod config;
 mod doctor;
 mod events;
 mod intercept;
+mod join;
 mod livetable;
 mod metrics;
 mod policy;
 mod pool;
 mod preview;
 mod proxy;
+mod ready;
 mod sblog;
 mod scan;
 mod seatbelt;
@@ -23,6 +25,7 @@ mod shim;
 mod snapshots;
 mod tls;
 mod tools;
+mod tunnel;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -64,6 +67,8 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Exit 0 when the local daemon answers; for a probe in an image without a shell.
+    Ready,
     /// The native tier's in-sandbox agent (spawned by `serve`, never by hand).
     Shim {
         #[arg(long)]
@@ -102,12 +107,26 @@ fn init_logging(to_stderr: bool) {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cmd = Cli::parse().cmd.unwrap_or(Cmd::Serve);
-    init_logging(matches!(cmd, Cmd::Doctor { .. }));
+    // `ready` prints one line at most.
+    if !matches!(cmd, Cmd::Ready) {
+        init_logging(matches!(cmd, Cmd::Doctor { .. }));
+    }
     // The shim runs inside the sandbox with a curated environment and no config.
     if let Cmd::Shim { socket } = cmd {
         return shim::run(socket).await;
     }
-    let cfg = Arc::new(Config::load()?);
+    let mut cfg = Config::load()?;
+    if matches!(cmd, Cmd::Serve) {
+        // Check before the join, so a bad id does not use up the token.
+        if cfg.on_kubernetes() {
+            backend::kubernetes::check_host_id(&cfg.host_id)?;
+        }
+        join::apply(&mut cfg).await?;
+        if cfg.on_kubernetes() {
+            backend::kubernetes::check_worker_token(&cfg.token)?;
+        }
+    }
+    let cfg = Arc::new(cfg);
     match cmd {
         Cmd::Proxy { sink, listen, relay, relay_net } => {
             if let (Some(relay), Some(net)) = (relay, relay_net) {
@@ -123,9 +142,28 @@ async fn main() -> anyhow::Result<()> {
             }
             // The daemon's own certificate, when its API (and so the sink) is TLS.
             let sink_ca = std::env::var("SBX_SINK_CA").ok().filter(|p| !p.is_empty()).map(String::into_bytes);
-            proxy::run(listen, &cfg.policy, sink, sink_ca, cfg.token.clone(), cfg.host_id.clone(), None, None).await
+            proxy::run(
+                listen,
+                &cfg.policy,
+                sink,
+                sink_ca,
+                cfg.token.clone(),
+                cfg.host_id.clone(),
+                None,
+                None,
+                Vec::new(),
+                None,
+            )
+            .await
         }
         Cmd::Doctor { json } => doctor::run(cfg, json).await,
+        Cmd::Ready => {
+            if let Err(e) = ready::check(cfg.listen.port()).await {
+                eprintln!("not ready: {e:#}");
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         Cmd::Shim { .. } => unreachable!("handled above"),
         Cmd::Bench { url, isolation, count, workspace } => bench::run(&cfg, &url, &isolation, count, workspace).await,
         Cmd::Serve => serve(cfg).await,
@@ -141,6 +179,9 @@ async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
         } else {
             tracing::warn!(check = c.name, detail = %c.detail, "host capability missing");
         }
+    }
+    if let Some(why) = doctor::kubernetes_refusal(&checks) {
+        anyhow::bail!("{why}");
     }
     if caps.tiers().is_empty() {
         anyhow::bail!("no tier available on this host; run `qafas doctor`");
@@ -168,25 +209,60 @@ async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
     // D34: routes, their secrets and the egress CA, before any proxy starts
     // (the proxy container gets them in its environment). A route whose secret
     // cannot be read stops the daemon here, naming the route.
-    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     let intercept = intercept::init(&cfg)?;
 
-    // The persisted sandbox table, read before anything sweeps: it is the only
-    // thing that says which jail, archive and /30 slot still has an owner.
-    // `stopped`/`archived` microVMs whose files are there come back; everything
-    // else in the table died with the previous process.
-    let (adopt, gone) = {
-        let records = livetable::load_all(&cfg);
-        match caps.remote {
-            true => livetable::plan(&cfg, records, |p| p.exists()),
-            false => (Vec::new(), records),
-        }
+    let kube = match caps.vm && cfg.on_kubernetes() {
+        true => Some(Arc::new(backend::kubernetes::Kubernetes::new(cfg.clone())?)),
+        false => None,
     };
+
+    if let Some(k) = &kube {
+        tokio::select! {
+            _ = k.take_lease() => {}
+            _ = terminate() => return Ok(()),
+        }
+        let k = k.clone();
+        tokio::spawn(async move {
+            let holder = k.keep_lease().await;
+            tracing::error!(holder, "another worker took this host id's lease; stopping without a cleanup");
+            std::process::exit(1);
+        });
+    }
+
+    // The persisted sandbox table, read before anything sweeps: it is the only
+    // Read before any sweep: it says which jails, archives, claims and /30 slots have an owner.
+    let livetable::Loaded { records, aside, complete } = livetable::load_all(&cfg);
+    if let Some(k) = &kube {
+        if !complete {
+            tracing::error!(
+                dir = %livetable::dir(&cfg).display(),
+                "sandbox records are unreadable; no volume claim is swept until a start that reads them",
+            );
+            k.records_missing.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        k.keep_claims(&aside);
+    }
+    let claims = match &kube {
+        Some(k) => k.claims(&records).await?,
+        None => Default::default(),
+    };
+    let (adopt, gone) = livetable::plan(
+        &cfg,
+        records,
+        |p| caps.remote && p.exists(),
+        |id| claims.contains(&backend::kubernetes::pod_name(id)),
+    );
+    if let Some(k) = &kube {
+        k.hold(&adopt);
+        k.reconcile_pods().await?;
+    }
 
     // The pooled backend: one of them, chosen by which container/VM tier the
     // host serves. `caps` already made them exclusive (D25: remote wins over vm),
     // so this is a lookup, not a preference. The native tier has no pool.
-    let pooled: Arc<dyn backend::Backend> = if caps.vm {
+    let pooled: Arc<dyn backend::Backend> = if let Some(k) = &kube {
+        k.clone()
+    } else if caps.vm {
         let p = backend::podman::Podman::new(cfg.clone())?;
         // Idempotent: the internal network plus the egress proxy container.
         p.ensure_infra().await?;
@@ -213,7 +289,16 @@ async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
     snapshots::sweep_builds(&cfg);
     state.pool.load_warm(state.snapshots.warm_targets().await).await;
     state.tls_fingerprint = tls.as_ref().map(|t| t.fingerprint.clone()).unwrap_or_default();
-    state.host_caps = doctor::host_caps(&checks);
+    state.host_caps = doctor::host_caps(&cfg, &checks);
+    state.metrics.corrupt_records.store(aside.len() as u64, std::sync::atomic::Ordering::Relaxed);
+
+    // Before any pod exists: start the egress proxy and prove that NetworkPolicy holds.
+    if let Some(k) = &kube {
+        spawn_proxy(&state, tls.as_ref(), intercept.clone(), k.own_addresses().await?, Some(k.pods.clone()));
+        let canary = tokio::net::TcpListener::bind(("0.0.0.0", backend::kubernetes::CANARY_PORT)).await?;
+        tokio::spawn(async move { axum::serve(canary, axum::Router::new().fallback(|| async { "canary" })).await });
+        k.probe_network().await?;
+    }
 
     if caps.native {
         // Anything a previous run left behind is killed before we start, so a
@@ -230,6 +315,7 @@ async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
     state.metrics.spawn(bus.clone());
     events::spawn_egress_rules(bus.clone(), cfg.host_id.clone());
     api::spawn_reaper(state.clone());
+    api::spawn_usage(state.clone());
 
     // A microVM pool is not tied to a workspace, so it can be warm before the
     // first request — but v4 captures `base`'s memory first, so the pool fills
@@ -242,6 +328,14 @@ async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
             let dir = st.snapshots.dir_of(snapshots::BASE);
             let snap = crate::snapshots::has_memory(&dir).then_some(backend::SnapshotRef { dir });
             st.pool.spawn_refill(snapshots::BASE.into(), String::new(), String::new(), snap);
+            if st.pool.backend().name() == "kubernetes" {
+                for t in st.snapshots.list().await {
+                    if t.name != snapshots::BASE && t.state == proto::SnapshotState::Active {
+                        let image = st.pool.backend().template_image(&t);
+                        st.pool.spawn_refill(t.name, String::new(), image, None);
+                    }
+                }
+            }
         });
     }
     // v5.2: a container pool fills per workspace, so nothing waits on this scan.
@@ -261,6 +355,9 @@ async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
     // so say why it is gone rather than leaving the control plane to infer it
     // from the next heartbeat's silence.
     for rec in &gone {
+        if kube.as_ref().is_some_and(|k| k.holds(&rec.id)) {
+            continue;
+        }
         state.forget(&rec.id);
         state.emit(
             &rec.id,
@@ -290,8 +387,14 @@ async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
     // (An id whose adoption failed above is simply not live, which `resume_parked` skips.)
     let parked: Vec<String> = adopt.iter().filter(|r| r.resume_on_start).map(|r| r.id.clone()).collect();
     if !parked.is_empty() {
-        let n = api::resume_parked(&state, &parked).await;
-        tracing::info!(resumed = n, "resumed {n} parked sandboxes");
+        let st = state.clone();
+        let resume = tokio::spawn(async move {
+            let n = api::resume_parked(&st, &parked).await;
+            tracing::info!(resumed = n, "resumed {n} parked sandboxes");
+        });
+        // A pod can wait minutes, so later resumes run behind the API.
+        let wait = if kube.is_some() { std::time::Duration::from_secs(30) } else { std::time::Duration::MAX };
+        let _ = tokio::time::timeout(wait, resume).await;
     }
 
     events::spawn_registrar(cfg.clone(), http, state.clone());
@@ -299,17 +402,7 @@ async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
     // The Firecracker backend has no proxy container to run for it.
     #[cfg(target_os = "linux")]
     if caps.remote && !caps.vm {
-        let (policy, token, host_id) = (cfg.policy.clone(), cfg.token.clone(), cfg.host_id.clone());
-        let sink = format!("{}://127.0.0.1:{}/internal/events", cfg.scheme(), cfg.listen.port());
-        let sink_ca = tls.as_ref().map(|t| t.cert_pem.clone());
-        // Per-sandbox `egress_allow` straight from the live table: same process.
-        let peer = Some(state.peer_lookup());
-        tokio::spawn(async move {
-            let listen = SocketAddr::from(([0, 0, 0, 0], proto::EGRESS_PROXY_PORT));
-            if let Err(e) = proxy::run(listen, &policy, Some(sink), sink_ca, token, host_id, peer, intercept).await {
-                tracing::error!(error = %e, "in-process egress proxy died");
-            }
-        });
+        spawn_proxy(&state, tls.as_ref(), intercept, Vec::new(), None);
     }
 
     tracing::info!(
@@ -317,17 +410,21 @@ async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
         tls = cfg.tls, "qafas listening",
     );
     let app = api::router(state.clone());
+    let tunnel = tunnel::spawn(&cfg, app.clone(), state.metrics.tunnel.clone(), terminate())?;
     match tls {
         Some(t) => {
             let rustls_cfg = axum_server::tls_rustls::RustlsConfig::from_pem(t.cert_pem, t.key_pem).await?;
             let handle = axum_server::Handle::new();
             tokio::spawn({
-                let (handle, state) = (handle.clone(), state.clone());
+                let (handle, state, kube) = (handle.clone(), state.clone(), kube.clone());
                 async move {
                     terminate().await;
                     let since = std::time::Instant::now();
                     tracing::info!("shutting down; parking or destroying sandboxes");
                     api::shutdown(&state).await;
+                    if let Some(k) = &kube {
+                        k.release_lease().await;
+                    }
                     // The flusher posts once a second: give the park/destroy
                     // events one tick to reach the control plane before exit.
                     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
@@ -337,8 +434,7 @@ async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
             // With connect info: `/metrics` is open to a loopback peer only (§3 v4).
             // TCP_NODELAY on both listeners, as on the guest agent's: replies stream
             // through here in several writes.
-            let tls = axum_server::tls_rustls::RustlsAcceptor::new(rustls_cfg)
-                .acceptor(axum_server::accept::NoDelayAcceptor::new());
+            let tls = axum_server::tls_rustls::RustlsAcceptor::new(rustls_cfg).acceptor(Tuned);
             axum_server::bind(cfg.listen)
                 .acceptor(tls)
                 .handle(handle)
@@ -348,7 +444,7 @@ async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
         None => {
             use axum::serve::ListenerExt;
             let listener = tokio::net::TcpListener::bind(cfg.listen).await?.tap_io(|tcp| {
-                let _ = tcp.set_nodelay(true);
+                backend::tune(tcp);
             });
             let (grace_tx, grace_rx) = tokio::sync::oneshot::channel();
             let serve = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
@@ -357,6 +453,9 @@ async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
                     let since = std::time::Instant::now();
                     tracing::info!("shutting down; parking or destroying sandboxes");
                     api::shutdown(&state).await;
+                    if let Some(k) = &kube {
+                        k.release_lease().await;
+                    }
                     // The flusher posts once a second: give the park/destroy
                     // events one tick to reach the control plane before exit.
                     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
@@ -365,7 +464,46 @@ async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
             until_drained(std::future::IntoFuture::into_future(serve), grace_rx).await?;
         }
     }
+    if let Some(t) = tunnel {
+        let _ = tokio::time::timeout(connection_grace(SHUTDOWN_CAP), t).await;
+    }
     Ok(())
+}
+
+#[derive(Clone)]
+struct Tuned;
+
+impl<S> axum_server::accept::Accept<tokio::net::TcpStream, S> for Tuned {
+    type Stream = tokio::net::TcpStream;
+    type Service = S;
+    type Future = std::future::Ready<std::io::Result<(Self::Stream, S)>>;
+
+    fn accept(&self, tcp: Self::Stream, service: S) -> Self::Future {
+        backend::tune(&tcp);
+        std::future::ready(Ok((tcp, service)))
+    }
+}
+
+fn spawn_proxy(
+    state: &api::AppState,
+    tls: Option<&tls::Tls>,
+    intercept: Option<Arc<intercept::Intercept>>,
+    deny: Vec<std::net::IpAddr>,
+    pods: Option<Arc<proxy::Pods>>,
+) {
+    let cfg = &state.cfg;
+    let (policy, token, host_id) = (cfg.policy.clone(), cfg.token.clone(), cfg.host_id.clone());
+    let sink = format!("{}://127.0.0.1:{}/internal/events", cfg.scheme(), cfg.listen.port());
+    let sink_ca = tls.map(|t| t.cert_pem.clone());
+    let peer = Some(state.peer_lookup());
+    tokio::spawn(async move {
+        let listen = SocketAddr::from(([0, 0, 0, 0], proto::EGRESS_PROXY_PORT));
+        if let Err(e) =
+            proxy::run(listen, &policy, Some(sink), sink_ca, token, host_id, peer, intercept, deny, pods).await
+        {
+            tracing::error!(error = %e, "in-process egress proxy died");
+        }
+    });
 }
 
 /// The longest the daemon takes to exit after SIGTERM, whatever is still

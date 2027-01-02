@@ -5,10 +5,11 @@
 // fetch + Node's global WebSocket (undici-based; verified it forwards a non-standard
 // `headers` option to the upgrade request, which is how the scoped token gets there —
 // there is no browser here, so we don't need the query-token trick SSE needs).
+import { randomBytes } from "node:crypto";
 import { mkdir as fsMkdir, readFile as fsReadFile, stat as fsStat, writeFile as fsWriteFile } from "node:fs/promises";
 import { dirname, isAbsolute, relative } from "node:path";
 import { Readable } from "node:stream";
-import { packWorkspace, packWorkspaceStream, unpackTar } from "./pack.js";
+import { packWorkspace, packWorkspaceStream, unpackTar, type Skipped } from "./pack.js";
 import { trustHost } from "./tls.js";
 import { HDR_CLIENT, HDR_PI_SESSION, HDR_TOOL_CALL_ID } from "./types.js";
 import type {
@@ -30,14 +31,16 @@ import type {
 } from "./types.js";
 
 export { normaliseFingerprint, trustHost } from "./tls.js";
-export { DEFAULT_IGNORE, packWorkspace, packWorkspaceStream, unpackTar, validateTar } from "./pack.js";
-export type { Packed, PackedStream } from "./pack.js";
+export { DEFAULT_IGNORE, packWorkspace, packWorkspaceStream, skippedNotice, unpackTar, unpackTarFile, validateTar, workspaceFilter } from "./pack.js";
+export type { Packed, PackedStream, Skipped, TarMember, TarSource } from "./pack.js";
 export type { TrustOpts } from "./tls.js";
 export { Image } from "./image.js";
 export type * from "./types.js";
 
 /** `X-Sbx-Client` default: which library is talking, so host logs can attribute a request. SDK minor tracks contract version (v4). */
 export const CLIENT_ID = "sdk-ts/0.4";
+const CREATE_RETRY_MS = 5_000;
+const CREATE_TIMEOUT_MS = 600_000;
 
 /**
  * Daytona/E2B-style tier name ↔ this project's `isolation`. Purely a client-side
@@ -362,16 +365,16 @@ export class SandboxClient {
 	 * Downloads `remotePath` (file or directory) to `localPath`. Mirrors `upload()`'s
 	 * boundary guard, on the remote side of the path this time.
 	 */
-	async download(remotePath: string, localPath: string, opts?: { allowOutside?: boolean; toolCallId?: string }): Promise<void> {
+	async download(remotePath: string, localPath: string, opts?: { allowOutside?: boolean; toolCallId?: string; allowGitConfig?: boolean; overwriteIgnored?: boolean }): Promise<{ skipped: Skipped[] }> {
 		assertInsideWorkspace(remotePath, this.workspacePath, opts?.allowOutside);
 		const st = await this.stat(remotePath, opts?.toolCallId);
 		if (st.is_dir) {
 			await fsMkdir(localPath, { recursive: true });
-			await unpackTar(await this.downloadTar(remotePath, opts?.toolCallId), localPath);
-		} else {
-			await fsMkdir(dirname(localPath), { recursive: true });
-			await fsWriteFile(localPath, await this.readFile(remotePath, opts?.toolCallId));
+			return unpackTar(await this.downloadTar(remotePath, opts?.toolCallId), localPath, { allowGitConfig: opts?.allowGitConfig, overwriteIgnored: opts?.overwriteIgnored });
 		}
+		await fsMkdir(dirname(localPath), { recursive: true });
+		await fsWriteFile(localPath, await this.readFile(remotePath, opts?.toolCallId));
+		return { skipped: [] };
 	}
 
 	/** POST /sandboxes/{id}/events — the pi extension is the source of browser.navigate events. */
@@ -485,6 +488,8 @@ export class Sandbox extends SandboxClient {
 		public readonly isolation: string | undefined,
 		workspacePath: string,
 		clientId?: string,
+		/** `upload` means the sandbox holds a copy of the workspace, or needs one sent. */
+		public readonly workspaceMode?: "mount" | "upload",
 	) {
 		super(endpoint, token, piSession, workspacePath, clientId);
 	}
@@ -607,6 +612,7 @@ export interface AcquireResult {
 	size?: string; // v5: name or "custom"
 	limits?: SandboxLimits; // v5: ceilings actually applied
 	info?: SandboxInfo; // v5.1: the daemon's record right after create
+	workspaceMode: "mount" | "upload";
 }
 
 /** v2/v3 request knobs, on top of the required cwd/piSession. */
@@ -641,6 +647,8 @@ export interface AcquireOpts {
 	autoDeleteSecs?: number;
 	/** v3: wall clock from creation, any state → destroy. */
 	maxAgeSecs?: number;
+	/** The host (cluster) to place the sandbox on; control plane only. */
+	hostId?: string;
 	/** `X-Sbx-Client` for every request this sandbox's client makes. */
 	client?: string;
 	/** v5 (§3a "v5 sizes and limits"): named size, from the harness/API, never the model.
@@ -649,8 +657,8 @@ export interface AcquireOpts {
 	/** v5: custom ceilings; mutually exclusive with `size` (both → 400). */
 	limits?: SandboxLimits;
 	/**
-	 * Only applies when `cwd` is given. A microVM has no bind mount: when the resolved
-	 * tier is `remote`, the cwd is sent as a tar (minus build output and credentials,
+	 * Only applies when `cwd` is given. When the sandbox does not mount the host
+	 * (`workspace_mode: "upload"`), the cwd is sent as a tar (minus build output and credentials,
 	 * see `packWorkspace`) before acquire() returns. Default true; pass false to ship
 	 * it yourself. Omitting `cwd` already sends no workspace and uploads nothing.
 	 */
@@ -682,6 +690,7 @@ export async function acquire(baseUrl: string, cwd: string | undefined, piSessio
 	// the first request, not after it.
 	await trustHost(baseUrl, { caFingerprint: opts.caFingerprint, caFile: opts.caFile });
 	const { isQafas } = await detectTarget(baseUrl);
+	if (isQafas && opts.hostId) throw new Error(`hostId (--host) needs the control plane URL: ${baseUrl} is a worker`);
 
 	const req: CreateSandboxReq = {
 		template: opts.snapshot ?? opts.template ?? "base",
@@ -703,15 +712,25 @@ export async function acquire(baseUrl: string, cwd: string | undefined, piSessio
 		max_age_secs: opts.maxAgeSecs,
 		size: opts.size,
 		limits: opts.limits,
+		host_id: opts.hostId,
 	};
 	const url = isQafas ? `${baseUrl}/sandboxes` : `${baseUrl}/api/sandboxes`;
 	const token = isQafas ? (process.env.SBX_TOKEN ?? "") : controlPlaneToken(opts.apiKey);
 
-	const res = await fetch(url, {
+	if (!isQafas) req.request_id = randomBytes(16).toString("base64url");
+	const init = {
 		method: "POST",
 		headers: { Authorization: `Bearer ${token}`, "content-type": "application/json", [HDR_CLIENT]: opts.client ?? CLIENT_ID },
 		body: JSON.stringify(req),
-	});
+	};
+	const deadline = Date.now() + CREATE_TIMEOUT_MS;
+	let res = await fetch(url, init);
+	// The same request id returns the same sandbox.
+	while (!isQafas && res.status === 504 && Date.now() + CREATE_RETRY_MS < deadline) {
+		await res.text();
+		await new Promise((r) => setTimeout(r, CREATE_RETRY_MS));
+		res = await fetch(url, init);
+	}
 	if (!res.ok) throw new SandboxApiError(res.status, await res.text());
 	const resp = (await res.json()) as CreateSandboxResp;
 
@@ -719,11 +738,11 @@ export async function acquire(baseUrl: string, cwd: string | undefined, piSessio
 	// certificate. `tls_fingerprint` is the pin the control plane verified at registration.
 	await trustHost(resp.endpoint, { caFingerprint: opts.caFingerprint ?? resp.tls_fingerprint, caFile: opts.caFile });
 
-	const client = new Sandbox(resp.endpoint, resp.token, piSession, resp.id, resp.backend, resp.isolation, resp.workspace_path, opts.client ?? CLIENT_ID);
+	const workspaceMode = resp.workspace_mode || (resp.isolation === "remote" ? "upload" : "mount");
+	const client = new Sandbox(resp.endpoint, resp.token, piSession, resp.id, resp.backend, resp.isolation, resp.workspace_path, opts.client ?? CLIENT_ID, workspaceMode);
 	// Only when the caller actually passed a cwd: no cwd means no workspace was sent
-	// above, so there is nothing here to upload either. A microVM has no bind mount, so a
-	// `remote` tier sandbox needs this tar to see cwd's contents at all.
-	if (cwd && resp.isolation === "remote" && opts.uploadWorkspace !== false) {
+	// above, so there is nothing here to upload either.
+	if (cwd && workspaceMode === "upload" && opts.uploadWorkspace !== false) {
 		try {
 			const { tar } = await packWorkspace(cwd);
 			await client.uploadTar(cwd, tar);
@@ -746,6 +765,7 @@ export async function acquire(baseUrl: string, cwd: string | undefined, piSessio
 		size: resp.size,
 		limits: resp.limits,
 		info: resp.info,
+		workspaceMode,
 	};
 }
 

@@ -24,7 +24,7 @@ pub use client::{
     ExecOptions, Sandbox, Session, SnapshotSpec, Snapshots,
 };
 pub use image::Image;
-pub use pack::{pack_workspace, unpack_tar, DEFAULT_IGNORE};
+pub use pack::{pack_workspace, unpack_tar, unpack_tar_with, DEFAULT_IGNORE};
 
 // The wire types the daemon already defines, reused as they are.
 pub use proto::sizes::{default_table as default_sizes, DEFAULT as DEFAULT_SIZE};

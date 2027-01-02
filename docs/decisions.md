@@ -1,8 +1,8 @@
 # Decisions (ADR log)
 
-This is the log of decisions already made, D1 to D34, in the order they were made. Other docs and code cite them by ID (for example "D25"), so IDs never change and are never reused.
+This is the log of decisions already made, D1 to D37, in the order they were made. Other docs and code cite them by ID (for example "D25"), so IDs never change and are never reused.
 
-Each entry gives the decision (in the heading), why it was made, and, where the entry says so, what would change it or what was deliberately not done. Decisions are not re-opened. A later entry can amend an earlier one and says so: D27 amends D25, and D32 records a deviation from D7.
+Each entry gives the decision (in the heading), why it was made, and, where the entry says so, what would change it or what was deliberately not done. Decisions are not re-opened. A later entry can amend an earlier one and says so: D27 amends D25, D32 records a deviation from D7, and D36 amends D2.
 
 ## Index
 
@@ -42,6 +42,9 @@ Each entry gives the decision (in the heading), why it was made, and, where the 
 | [D32](#d32--the-vm-tier-also-runs-on-docker-engine-as-a-dialect-of-the-podman-backend-2026-10-06) | The vm tier also runs on Docker Engine (2026-10-06) |
 | [D33](#d33--on-podman-no_new_privs-is-set-per-process-not-on-the-container-2026-10-09) | On podman, no_new_privs is set per process (2026-10-09) |
 | [D34](#d34--credentials-are-attached-at-the-egress-proxy-for-bound-hosts-only-2026-10-20) | Credentials are attached at the egress proxy, for bound hosts only (2026-10-20) |
+| [D35](#d35--on-kubernetes-a-sandbox-is-a-pod-served-as-the-vm-tier-by-our-own-engine-2026-12-30) | On Kubernetes a sandbox is a pod, served as the `vm` tier by our own engine (2026-12-30) |
+| [D36](#d36--clusters-join-with-a-one-time-token-and-connect-outwards-the-control-plane-relays-2026-12-30) | Clusters join with a one-time token and connect outwards; the control plane relays (2026-12-30) |
+| [D37](#d37--sandbox-previews-are-served-on-their-own-origin-2026-12-30) | Sandbox previews are served on their own origin (2026-12-30) |
 
 ## D1 — Warm pool + snapshot machinery, not fast boot
 Nothing cold-boots a Linux userland in tens of ms; Firecracker's ~125 ms is the floor and every sub-100 ms vendor serves from a pool (RESEARCH §0, §2). The POC allocates from a warm pool and boots only to refill it. Snapshot restore with working-set prefetch is phase 2.
@@ -316,3 +319,89 @@ Known limits:
 - Rotation is deleting `<state_dir>/egress-ca/` and restarting: running sandboxes keep the old placeholders and CA, so recreate them.
 - On the native tier the sandbox runs as the daemon's user. The state directory and each `file://` secret are hidden by path, but everything else the daemon's user can read outside the credential directories (most of `/etc`) a native sandbox can read too, so a copy beside the secret (an editor's backup, a rotated file) is exposed. Keep secrets in the state directory; `doctor` warns about one under `/etc` when the native tier is on.
 - The vm tier's proxy container receives the secrets and the CA key in its environment (`SBX_ROUTES_JSON`), visible to whoever can inspect that container: the host operator.
+
+
+## D35 — On Kubernetes a sandbox is a pod, served as the vm tier, by our own engine (2026-12-30)
+Qafas ran sandboxes on single machines only. Teams also run clusters, and want the same sandboxes there, with the features of the `vm` tier.
+
+Decision (contract v5.5): the `vm` tier gets a second backend, `kubernetes`. Each sandbox is one pod, made with plain REST calls to the API server, in one namespace that only holds sandboxes. A small unprivileged worker runs in each cluster and manages only that namespace. The tier keeps its name (D25). gVisor and Kata are optional, through `runtimeClassName`.
+
+Why it is shaped so:
+
+- The boundary is the podman container spec restated as a pod: uid 1000, read-only root, no capabilities, `RuntimeDefault` seccomp, no service account token, no resolver. Pod Security `restricted` admits it.
+- The guest agent is put in by an init container, so any template image works.
+- The egress proxy runs in the worker, as for Firecracker. NetworkPolicy lets a sandbox reach only the worker's proxy port, and lets only the worker reach the agent. Some cluster networks ignore NetworkPolicy, so the worker proves it at start, and each pod proves it again before its main container starts.
+- A pod cannot see the client's disk, so the folder is uploaded to the same absolute path (D4). The reply says so (`workspace_mode`).
+- Capacity is the figure the operator declares, not the node's. Requests equal limits unless the operator lowers the CPU request.
+- Stop and start need a disk that outlives the pod: with a storage class each sandbox has a volume claim, stop deletes the pod and start makes it again. The claim carries what the new pod needs. Without a storage class there is no stop/start.
+- A template from an image is that image. A template from a Dockerfile is built by a rootless BuildKit Job and pushed to a registry, in a namespace of its own, off unless a registry is configured. There is no template from a running sandbox: Kubernetes has no commit. A template runs by the digest that its verification pod resolved, so a moved tag changes nothing.
+- A claim is signed with the worker's token: it decides which image and size the next pod gets, and others with rights in the namespace could edit it.
+- A pod that dies does not delete the files: the sandbox becomes `stopped`.
+
+Options, and why not:
+
+- **[kubernetes-sigs/agent-sandbox](https://github.com/kubernetes-sigs/agent-sandbox)** (v1.0.15, API `v1beta1`): it manages pods and warm pools, which Qafas already does, and isolates nothing itself. Env on a claim forces a cold start, a claim has no size field, egress inspection is out of its scope, and every cluster would need its controller and cluster-wide CRDs.
+- **A new tier name:** the names are frozen (D25).
+- **Taking over the cluster:** the worker stays unprivileged and manages pods in its own namespace only.
+
+Known limits:
+
+- Stop keeps files on the volume only: processes, `/tmp` and `/dev/shm` are lost. The disk size holds only as far as the storage provisioner enforces it.
+- Build steps are admin-trusted code: they run in a privileged namespace, outside the sandbox boundary and its egress policy. Only the optional admission policy stops a compromised worker from running a privileged pod there.
+- A claim is bound to the worker's token: after the token changes, the stopped sandboxes made under the old one do not start.
+- The warm pool serves the default size only: a running pod is not resized.
+- A pod has no process limit of its own. A size's `pids` is not enforced; set the kubelet's `podPidsLimit`.
+- One worker serves one host id: a Lease stops a second one, so the worker does not scale out.
+- A kill at the memory limit can take the whole pod, and the sandbox stops with it.
+- On a default runtime the boundary is a container on the node's kernel, as for `vm` on Linux.
+- The guarantee against direct egress depends on a network plugin that enforces NetworkPolicy.
+
+What would change it: a customer that requires agent-sandbox. Only the pod create, start, stop and destroy calls would change.
+
+
+## D36 — Clusters join with a one-time token and connect outwards; the control plane relays (2026-12-30)
+An added cluster can only connect outwards: nothing can dial into it. Every worker also used one shared host token and one shared signing secret, so one compromised cluster would expose the rest.
+
+Decision (contract v5.5):
+
+- An admin creates a join token for a host id. The worker swaps it for credentials of its own: a host token that works for that id only, and a signing secret that no other worker has. The token is spent when the host registers, so a lost reply costs nothing.
+- The worker keeps a few idle outbound connections to the control plane. The control plane uses one as a connection **to** the worker and speaks plain HTTP on it (`qafas-tunnel/1`), so exec, preview and WebSockets work unchanged, with no new Go dependency.
+- Clients cannot reach such a worker, so the control plane relays `/hosts/{id}/sandboxes/{sid}/…` to it. The client's per-sandbox token goes through, and the worker still checks it.
+- Every Kubernetes worker uses the tunnel, the home cluster's too: clients outside a cluster cannot reach a worker pod. One code path, and the chart exposes only the control plane.
+
+This amends D2: for a tunnel host the data path crosses the language boundary, through the Go control plane. Direct hosts are unchanged.
+
+Options, and why not:
+
+- **The control plane dials the cluster** (a LoadBalancer or NodePort per worker): needs an inbound route into every cluster.
+- **The shared tokens for joined clusters:** whoever takes one worker could register as, and administer, every other.
+- **A tunnel or multiplexing library:** a parked raw stream per connection is enough and adds no dependency.
+
+Known limits:
+
+- File and shell traffic of tunnel hosts passes through the control plane, which must be sized for it.
+- Tunnel streams in use are not bounded.
+- The tunnel is a raw upgraded stream. A proxy that passes only WebSocket upgrades blocks it.
+- A compromised joined worker can still forge telemetry about its own sandboxes, the session label included. It cannot write events for another host's sandboxes.
+- Hosts that do not join keep the shared tokens, the home cluster's worker included.
+
+What would change it: a site whose proxy allows only WebSocket (then the tunnel moves to WebSocket binary frames), or relay traffic that one control plane cannot carry.
+
+
+## D37 — Sandbox previews are served on their own origin (2026-12-30)
+The control plane served `/preview/{id}/{port}/` beside the dashboard. A page served by a sandbox therefore ran in the dashboard's origin and could read the admin token from `localStorage` (reproduced in headless Chrome; v0.3.2 has it). Sandbox content is exactly what must not be trusted.
+
+Decision (contract v5.5): a second listener, on its own port (`SBX_PREVIEW_LISTEN`, default `:7801`), serves previews and nothing else. The main listener only redirects `/preview/…` to it. Behind a proxy or a port mapping, `SBX_PREVIEW_URL` names the origin browsers use. The control plane refuses settings that would make both one origin.
+
+Options, and why not:
+
+- **`Content-Security-Policy: sandbox` on the same origin:** it breaks the preview's own cookies and same-origin requests.
+- **A subdomain per sandbox:** it needs wildcard DNS and certificates, which an air-gapped site may not have.
+
+Known limits:
+
+- All previews share one origin, so a page of one sandbox can reach the preview of another in the same browser.
+- One more port to open and, behind a proxy, to route. Behind a proxy that terminates TLS, `SBX_PREVIEW_URL` must be set.
+
+What would change it: sites that can give wildcard DNS and certificates, and want previews separated per sandbox.
+

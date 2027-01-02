@@ -43,7 +43,7 @@ export function WarmCell({ sn }: { sn: { name: string; warm: number; warmReady: 
     const n = value ?? 0;
     if (n === sn.warm) return;
     try {
-      await api.put(`/api/snapshots/${sn.name}`, { warm: n });
+      await api.put(`/api/snapshots/${encodeURIComponent(sn.name)}`, { warm: n });
       void qc.invalidateQueries({ queryKey: ["snapshots"] });
     } catch (err) {
       setValue(sn.warm);

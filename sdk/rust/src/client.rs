@@ -6,7 +6,8 @@ use std::path::Path;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
-use base64::{engine::general_purpose::STANDARD, Engine};
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine;
 use futures_util::{stream, SinkExt, Stream as FuturesStream, StreamExt};
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde::de::DeserializeOwned;
@@ -14,7 +15,7 @@ use serde_json::{json, Map, Value};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::net::{to_ws, transport, Headers, Ws};
-use crate::pack::{abspath, pack_workspace, unpack_tar};
+use crate::pack::{abspath, pack_workspace, unpack_tar_with};
 use crate::{
     Error, Event, ExecResult, FsStat, Image, PreviewInfo, Result, SandboxInfo, SandboxLimits, SessionCommand,
     SnapshotInfo, Stream, HDR_PI_SESSION, HDR_TOOL_CALL_ID,
@@ -72,12 +73,35 @@ fn agent_base(endpoint: &str) -> &str {
     endpoint.strip_suffix("/agent").unwrap_or(endpoint)
 }
 
+/// A tunnel endpoint forwards only `/sandboxes/{id}/...`.
+fn events_base(endpoint: &str) -> &str {
+    let relayed = endpoint
+        .rsplit_once("/hosts/")
+        .and_then(|(_, rest)| rest.split_once('/'))
+        .is_some_and(|(_, rest)| rest.starts_with("sandboxes/"));
+    if relayed {
+        agent_base(endpoint)
+    } else {
+        qafas_root(endpoint)
+    }
+}
+
 /// Up to `/sandboxes/`: where `/events/ws` lives.
 fn qafas_root(endpoint: &str) -> &str {
     endpoint.find("/sandboxes/").map_or(endpoint, |i| &endpoint[..i])
 }
 
 // ------------------------------------------------------------------ runtime naming
+
+const CREATE_RETRY: Duration = Duration::from_secs(5);
+const CREATE_TIMEOUT: Duration = Duration::from_secs(600);
+
+fn request_id() -> Result<String> {
+    let mut random = [0u8; 16];
+    let filled = rustls::crypto::ring::default_provider().secure_random.fill(&mut random);
+    filled.map_err(|e| Error::Transport(format!("no random bytes: {e:?}")))?;
+    Ok(URL_SAFE_NO_PAD.encode(random))
+}
 
 const RUNTIME_VALUES: &str = "auto|process|docker|firecracker";
 
@@ -219,8 +243,10 @@ pub struct AcquireOptions {
     /// `micro|mini|medium|high`; giving `limits` as well is a 400.
     pub size: Option<String>,
     pub limits: Option<SandboxLimits>,
-    /// `remote` tier only: tar the `cwd` up after create (default true).
+    /// Upload mode only: tar the `cwd` up after create (default true).
     pub upload_workspace: bool,
+    /// The host (cluster) to run on; control plane only.
+    pub host_id: Option<String>,
 }
 
 impl Default for AcquireOptions {
@@ -246,6 +272,7 @@ impl Default for AcquireOptions {
             size: None,
             limits: None,
             upload_workspace: true,
+            host_id: None,
         }
     }
 }
@@ -330,6 +357,10 @@ impl AcquireOptions {
         self.limits = Some(v);
         self
     }
+    pub fn host_id(mut self, v: impl Into<String>) -> Self {
+        self.host_id = Some(v.into());
+        self
+    }
     pub fn upload_workspace(mut self, v: bool) -> Self {
         self.upload_workspace = v;
         self
@@ -349,6 +380,12 @@ pub struct Sandbox {
     pub backend: String,
     pub workspace_path: String,
     pub isolation: Option<String>,
+    /// `mount` or `upload`; `None` on a handle that `acquire` did not make.
+    pub workspace_mode: Option<String>,
+    /// Lets `download` write git hooks and config, which git runs on this machine.
+    pub allow_git_config: bool,
+    /// Lets `download` replace local files that the upload leaves out.
+    pub overwrite_ignored: bool,
     pub tools: BTreeMap<String, String>,
     pub missing_tools: Vec<String>,
     /// v5: a named size, or `custom`.
@@ -377,6 +414,9 @@ impl Sandbox {
             backend: backend.into(),
             workspace_path: workspace_path.into(),
             isolation: None,
+            workspace_mode: None,
+            allow_git_config: false,
+            overwrite_ignored: false,
             tools: BTreeMap::new(),
             missing_tools: vec![],
             size: None,
@@ -574,7 +614,8 @@ impl Sandbox {
         let local = local.as_ref().to_path_buf();
         if self.stat(remote).await?.is_dir {
             let tar = self.download_tar(remote).await?;
-            tokio::task::spawn_blocking(move || unpack_tar(&tar, local))
+            let (allow, overwrite) = (self.allow_git_config, self.overwrite_ignored);
+            tokio::task::spawn_blocking(move || unpack_tar_with(&tar, local, allow, overwrite))
                 .await
                 .map_err(|e| Error::Transport(e.to_string()))?
         } else {
@@ -598,7 +639,7 @@ impl Sandbox {
     /// this sandbox that is not an `Event` the `proto` types know (a newer daemon's event type)
     /// is yielded as an `Err` and the stream goes on.
     pub async fn events(&self) -> Result<EventStream> {
-        let url = to_ws(qafas_root(&self.endpoint)) + "/events/ws";
+        let url = to_ws(events_base(&self.endpoint)) + "/events/ws";
         let ws = transport()?.ws_connect(&url, &auth(&self.token)).await?;
         let id = self.id.clone();
         Ok(Box::pin(stream::unfold(Some(ws), move |st| {
@@ -798,8 +839,8 @@ async fn is_worker(base: &str) -> Result<bool> {
 /// straight at qafas (`:7700`); it defaults to `$SANDBOX_URL`, then `http://127.0.0.1:7700`.
 /// `pi_session` defaults to `sbx-rust-<pid>`.
 ///
-/// `cwd` is optional and never defaulted to the current directory: pass it to mount (`native`,
-/// `vm`) or upload (`remote`) a workspace; omit it and the sandbox gets its own `/home/agent`,
+/// `cwd` is optional and never defaulted to the current directory: pass it to mount or upload
+/// (the reply's `workspace_mode`) a workspace; omit it and the sandbox gets its own `/home/agent`,
 /// no workspace sent, nothing uploaded. With neither `runtime` nor `isolation` set the request
 /// carries no `isolation` field at all and the control plane picks (Firecracker first, D25).
 /// `size` / `limits` are for the harness only: never expose them as a tool parameter a model
@@ -816,6 +857,9 @@ pub async fn acquire(
         .unwrap_or_else(|| "http://127.0.0.1:7700".into());
     let pi_session = pi_session.map(str::to_owned).unwrap_or_else(|| format!("sbx-rust-{}", std::process::id()));
     let worker = is_worker(&base).await?;
+    if worker && opts.host_id.as_ref().is_some_and(|h| !h.is_empty()) {
+        return Err(Error::Invalid(format!("host_id needs the control plane URL: {base} is a worker")));
+    }
 
     let isolation = match runtime_to_isolation(opts.runtime.as_deref())? {
         Some(i) => Some(i.to_owned()),
@@ -870,15 +914,36 @@ pub async fn acquire(
         }
         req.insert("limits".into(), m);
     }
+    if let Some(h) = opts.host_id.as_ref().filter(|h| !h.is_empty()) {
+        req.insert("host_id".into(), json!(h));
+    }
 
     let (path, tok) = if worker {
         ("/sandboxes", opts.token.clone().unwrap_or_else(|| std::env::var("SBX_TOKEN").unwrap_or_default()))
     } else {
         ("/api/sandboxes", opts.token.clone().unwrap_or_else(|| control_plane_token(opts.api_key.as_deref())))
     };
-    let resp: proto::CreateSandboxResp =
-        typed("POST", &format!("{base}{path}"), &auth(&tok), Some(&Value::Object(req))).await?;
+    if !worker {
+        req.insert("request_id".into(), request_id()?.into());
+    }
+    let (url, headers, body) = (format!("{base}{path}"), auth(&tok), Value::Object(req));
+    let deadline = Instant::now() + CREATE_TIMEOUT;
+    let resp: proto::CreateSandboxResp = loop {
+        match typed("POST", &url, &headers, Some(&body)).await {
+            // The same request id returns the same sandbox.
+            Err(Error::Http { status: 504, .. }) if !worker && Instant::now() + CREATE_RETRY < deadline => {
+                tokio::time::sleep(CREATE_RETRY).await;
+            }
+            r => break r?,
+        }
+    };
 
+    let mode = match resp.workspace_mode.as_str() {
+        "" if resp.isolation == "remote" => "upload",
+        "" => "mount",
+        m => m,
+    }
+    .to_owned();
     let non_empty = |s: String| Some(s).filter(|s| !s.is_empty());
     let sb = Sandbox {
         endpoint: resp.endpoint,
@@ -888,15 +953,17 @@ pub async fn acquire(
         backend: resp.backend,
         workspace_path: resp.workspace_path,
         isolation: non_empty(resp.isolation),
+        workspace_mode: Some(mode),
+        allow_git_config: false,
+        overwrite_ignored: false,
         tools: resp.tools,
         missing_tools: resp.missing_tools,
         size: non_empty(resp.size),
         limits: resp.limits,
         create_info: resp.info.map(|i| *i),
     };
-    // A microVM has no bind mount: the cwd travels as a tar, minus build output and credentials.
-    // Only when the caller passed a cwd (no cwd means no workspace sent above, nothing to upload).
-    if let (Some(cwd), Some("remote"), true) = (cwd, sb.isolation.as_deref(), opts.upload_workspace) {
+    // Without a bind mount, send the cwd as a tar without build output and credentials.
+    if let (Some(cwd), true) = (cwd, sb.workspace_mode.as_deref() == Some("upload") && opts.upload_workspace) {
         let dir = cwd.to_owned();
         let up = async {
             let tar = tokio::task::spawn_blocking(move || pack_workspace(dir, &[]))

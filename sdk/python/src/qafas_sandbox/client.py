@@ -10,15 +10,18 @@ import base64
 import dataclasses
 import io
 import json
+import logging
 import os
 import re
+import secrets
+import shutil
 import ssl
 import tarfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Union
 
 from .image import Image
 from .types import (
@@ -36,6 +39,10 @@ from .types import (
     SnapshotInfo,
     Trust,
 )
+
+
+CREATE_RETRY_SECS = 5.0
+CREATE_TIMEOUT_SECS = 600.0
 
 
 def _tls_context() -> Optional[ssl.SSLContext]:
@@ -95,6 +102,11 @@ def _agent_base(endpoint: str) -> str:
     return endpoint[: -len("/agent")] if endpoint.endswith("/agent") else endpoint
 
 
+def _events_base(endpoint: str) -> str:
+    # A relayed (tunnel) endpoint forwards only /sandboxes/{id}/...
+    return _agent_base(endpoint) if re.search(r"/hosts/[^/]+/sandboxes/", endpoint) else _qafas_root(endpoint)
+
+
 def _qafas_root(endpoint: str) -> str:
     """Strip the trailing /sandboxes/{id}/agent so callers can hit qafas-root routes
     like /events/ws (not scoped under /sandboxes/{id}/)."""
@@ -141,7 +153,8 @@ class Sandbox:
 
     def __init__(self, endpoint: str, token: str, pi_session: str, id: str, backend: str, workspace_path: str,
                  isolation: Optional[str] = None, tools: Optional[Dict[str, str]] = None, missing_tools: Optional[List[str]] = None,
-                 size: Optional[str] = None, limits: Optional[SandboxLimits] = None, create_info: Optional[Dict[str, Any]] = None):
+                 size: Optional[str] = None, limits: Optional[SandboxLimits] = None, create_info: Optional[Dict[str, Any]] = None,
+                 workspace_mode: Optional[str] = None):
         self.endpoint = endpoint
         self.token = token
         self.pi_session = pi_session
@@ -149,6 +162,7 @@ class Sandbox:
         self.backend = backend
         self.workspace_path = workspace_path
         self.isolation = isolation
+        self.workspace_mode = workspace_mode  # "mount" | "upload"
         self.tools = tools or {}
         self.missing_tools = missing_tools or []
         self.size = size  # v5: name or "custom"
@@ -303,19 +317,21 @@ class Sandbox:
             with open(local_path, "rb") as f:
                 self.write_file(remote_path, f.read())
 
-    def download(self, remote_path: str, local_path: str, allow_outside: bool = False) -> None:
+    def download(self, remote_path: str, local_path: str, allow_outside: bool = False,
+                 allow_git_config: bool = False, overwrite_ignored: bool = False) -> "List[tuple[str, str]]":
         """Downloads `remote_path` (file or directory) to `local_path`. Mirrors upload()'s
-        boundary guard, on the remote side of the path this time."""
+        boundary guard, on the remote side of the path this time. Returns what was skipped (see unpack_tar)."""
         _assert_inside_workspace(remote_path, self.workspace_path, allow_outside)
         st = self.stat(remote_path)
         if st.is_dir:
-            unpack_tar(self.download_tar(remote_path), local_path)
+            return unpack_tar(self.download_tar(remote_path), local_path, allow_git_config, overwrite_ignored)
         else:
             parent = os.path.dirname(local_path)
             if parent:
                 os.makedirs(parent, exist_ok=True)
             with open(local_path, "wb") as f:
                 f.write(self.read_file(remote_path))
+            return []
 
     # ------------------------------------------------------------ qafas
 
@@ -331,7 +347,7 @@ class Sandbox:
         except ImportError as e:
             raise RuntimeError("events() needs the `stream` extra: pip install qafas-sandbox[stream]") from e
 
-        ws_url = _qafas_root(self.endpoint).replace("http", "ws", 1) + "/events/ws"
+        ws_url = _events_base(self.endpoint).replace("http", "ws", 1) + "/events/ws"
         with connect(ws_url, additional_headers={"Authorization": f"Bearer {self.token}"}, **_ws_tls(ws_url)) as ws:
             for raw in ws:
                 try:
@@ -507,7 +523,7 @@ def acquire(url: Optional[str] = None, cwd: Optional[str] = None, pi_session: Op
             auto_stop_secs: Optional[int] = None, auto_archive_secs: Optional[int] = None,
             auto_delete_secs: Optional[int] = None, max_age_secs: Optional[int] = None,
             size: Optional[str] = None, limits: Optional[Union[Dict[str, Any], SandboxLimits]] = None,
-            upload_workspace: bool = True) -> Sandbox:
+            upload_workspace: bool = True, host_id: Optional[str] = None) -> Sandbox:
     """Acquire a sandbox. `url` may point at the control plane (:7800) or, for
     local/dev use, straight at qafas (:7700) — detected the same way as the
     Node SDK: GET /healthz has a `backend` field on qafas, not on the control
@@ -531,7 +547,9 @@ def acquire(url: Optional[str] = None, cwd: Optional[str] = None, pi_session: Op
     v5: `size` ("micro"|"mini"|"medium"|"high") or `limits` (a dict or `SandboxLimits`
     with cpus/mem_mib/disk_mib/pids) picks the sandbox's resource ceilings; giving both is
     a 400, giving neither defaults to "medium". Only the caller of acquire() picks this —
-    never expose it as a tool parameter a model can set (docs/protocol.md §3a)."""
+    never expose it as a tool parameter a model can set (docs/protocol.md §3a).
+
+    `host_id` picks the host (cluster) the sandbox runs on; control plane only."""
     base = url or os.environ.get("SANDBOX_URL", "http://127.0.0.1:7700")
     pi_session = pi_session or f"sbx-py-{os.getpid()}"
 
@@ -540,6 +558,9 @@ def acquire(url: Optional[str] = None, cwd: Optional[str] = None, pi_session: Op
         raise SandboxError(status, data)
     healthz = json.loads(data) if data else {}
     is_qafas = isinstance(healthz, dict) and "backend" in healthz
+
+    if is_qafas and host_id:
+        raise ValueError(f"host_id needs the control plane URL: {base} is a worker")
 
     resolved_isolation = runtime_to_isolation(runtime) or isolation
     req: Dict[str, Any] = {
@@ -573,12 +594,25 @@ def acquire(url: Optional[str] = None, cwd: Optional[str] = None, pi_session: Op
         req["max_age_secs"] = max_age_secs
     if size is not None:
         req["size"] = size
+    if host_id:
+        req["host_id"] = host_id
     if limits is not None:
         req["limits"] = dataclasses.asdict(limits) if dataclasses.is_dataclass(limits) else dict(limits)
     path = "/sandboxes" if is_qafas else "/api/sandboxes"
     tok = token or (os.environ.get("SBX_TOKEN", "") if is_qafas else control_plane_token(api_key))
 
-    resp = _json_request("POST", f"{base}{path}", {"Authorization": f"Bearer {tok}"}, req)
+    if not is_qafas:
+        req["request_id"] = secrets.token_urlsafe(16)
+    deadline = time.monotonic() + CREATE_TIMEOUT_SECS
+    while True:
+        try:
+            resp = _json_request("POST", f"{base}{path}", {"Authorization": f"Bearer {tok}"}, req)
+            break
+        except SandboxError as e:
+            # The same request id returns the same sandbox.
+            if is_qafas or e.status != 504 or time.monotonic() + CREATE_RETRY_SECS >= deadline:
+                raise
+            time.sleep(CREATE_RETRY_SECS)
     sb = Sandbox(
         endpoint=resp["endpoint"],
         token=resp["token"],
@@ -593,10 +627,9 @@ def acquire(url: Optional[str] = None, cwd: Optional[str] = None, pi_session: Op
         limits=SandboxLimits(**resp["limits"]) if resp.get("limits") else None,
         create_info=resp.get("info"),
     )
-    # A microVM has no bind mount: the cwd travels as a tar, minus build output and
-    # credentials. Only when the caller actually passed a cwd (no cwd -> no workspace
-    # sent above -> nothing here to upload either).
-    if cwd is not None and sb.isolation == "remote" and upload_workspace:
+    # Without a bind mount the cwd travels as a tar, minus build output and credentials.
+    sb.workspace_mode = resp.get("workspace_mode") or ("upload" if sb.isolation == "remote" else "mount")
+    if cwd is not None and sb.workspace_mode == "upload" and upload_workspace:
         try:
             sb.upload_tar(cwd, pack_workspace(cwd))
         except Exception as e:
@@ -786,6 +819,8 @@ def pack_workspace(cwd: str, extra_ignore: Sequence[str] = ()) -> bytes:
                 d for d in dirs
                 if not os.path.islink(os.path.join(root, d)) and not _is_ignored(rules, rel(d), True)
             )
+            if rel_root and not os.listdir(root):
+                tar.add(root, arcname=rel_root, recursive=False)
             for fn in sorted(files):
                 full = os.path.join(root, fn)
                 if _is_ignored(rules, rel(fn), False):
@@ -794,19 +829,280 @@ def pack_workspace(cwd: str, extra_ignore: Sequence[str] = ()) -> bytes:
     return buf.getvalue()
 
 
-def unpack_tar(data: bytes, dest: str) -> None:
+def _tar_octal(header: bytes, start: int, length: int, what: str) -> int:
+    if header[start] & 0x80:
+        raise ValueError(f"refusing to extract tar: base-256 {what} field not supported")
+    field = header[start:start + length].strip(b"\0 ")
+    if not re.fullmatch(rb"[0-7]*", field):
+        raise ValueError(f"refusing to extract tar: {what} field is not octal")
+    return int(field or b"0", 8)
+
+
+def _pax_size(records: bytes) -> Optional[int]:
+    size = None
+    while records:
+        length = records.split(b" ", 1)[0]
+        end = int(length) if length.isdigit() else 0
+        if end <= len(length) + 1 or end > len(records) or records[end - 1:end] != b"\n":
+            raise ValueError("refusing to extract tar: malformed PAX record")
+        key, _, value = records[len(length) + 1:end - 1].partition(b"=")
+        if key.startswith(b"GNU.sparse"):
+            raise ValueError("refusing to extract tar: GNU sparse member")
+        if key == b"size":
+            if not value.isdigit():
+                raise ValueError("refusing to extract tar: size field is not decimal")
+            size = int(value)
+        records = records[end:]
+    return size
+
+
+def _check_tar(data: bytes) -> None:
+    """Refuses what a tar library would accept, or silently stop at: the same rules in every SDK."""
+    pos = 0
+    pax_size: Optional[int] = None
+    while True:
+        header = data[pos:pos + 512]
+        if len(header) < 512:
+            raise ValueError("refusing to extract tar: truncated: no end-of-archive marker")
+        if header == bytes(512):
+            if data[pos + 512:pos + 1024] != bytes(512):
+                raise ValueError("refusing to extract tar: truncated: incomplete end-of-archive marker")
+            return
+        if sum(header[:148]) + 8 * 32 + sum(header[156:]) != _tar_octal(header, 148, 8, "checksum"):
+            raise ValueError("refusing to extract tar: header checksum does not match")
+        kind = header[156:157]
+        if kind not in (b"\0", b"0", b"1", b"2", b"5", b"L", b"K", b"x", b"g"):
+            raise ValueError(f"refusing to extract tar: special member type {kind!r}")
+        size = _tar_octal(header, 124, 12, "size")
+        if kind not in (b"L", b"K", b"x", b"g") and pax_size is not None:
+            size, pax_size = pax_size, None
+        if size and kind in (b"1", b"2", b"5"):
+            raise ValueError("refusing to extract tar: link or directory with data")
+        if kind in (b"x", b"g"):
+            found = _pax_size(data[pos + 512:pos + 512 + size])
+            if kind == b"x":
+                pax_size = found
+        pos += 512 + (size + 511) // 512 * 512
+        if pos > len(data):
+            raise ValueError("refusing to extract tar: truncated member")
+
+
+def _tar_parts(name: str) -> "tuple[str, ...]":
+    return tuple(p.casefold() for p in name.split("/") if p not in ("", "."))
+
+
+def _leaves(key: "tuple[str, ...]", target: str, links: "set[tuple[str, ...]]") -> bool:
+    """Absolute, or resolving outside: textually, or through another link of the archive."""
+    if not target or target.startswith("/"):
+        return True
+    stack, crossed = list(key[:-1]), False
+    for segment in target.split("/"):
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            # After a symlink, `..` does not mean what the text says.
+            if crossed or not stack:
+                return True
+            stack.pop()
+        else:
+            stack.append(segment.casefold())
+            crossed = crossed or tuple(stack) in links
+    return False
+
+
+def _git_name(name: str) -> str:
+    """Compared the way a case-insensitive file system, and HFS+, would."""
+    return re.sub("[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]", "", name).casefold()
+
+
+# Git only reads this data; other `.git` files can make it run commands.
+_GIT_DATA_FILES = ("head", "orig_head", "fetch_head", "merge_head", "cherry_pick_head", "revert_head", "index",
+                   "packed-refs", "shallow", "description", "commit_editmsg", "merge_msg")
+_GIT_DATA_DIRS = ("objects", "refs", "logs")
+
+
+def _git_sensitive(parts: Sequence[str], member: tarfile.TarInfo) -> bool:
+    p = [_git_name(x) for x in parts]
+    if ".git" not in p:
+        return False
+    if p[-1] == ".git":  # a `.git` file or link redirects the repo
+        return not member.isdir()
+    after = p[p.index(".git") + 1:]
+    if member.issym() or ".git" in after:
+        return True
+    while len(after) > 1 and after[0] in ("modules", "worktrees"):
+        after = after[2:]
+    if member.isdir():
+        return bool(after) and after[0] not in _GIT_DATA_DIRS + ("info", "modules", "worktrees")
+    if len(after) == 1:
+        return after[0] not in _GIT_DATA_FILES
+    return not (after[0] in _GIT_DATA_DIRS or after in (["info", "exclude"], ["info", "refs"]))
+
+
+def _excluded_from_upload(dest: str) -> Callable[[str, bool], bool]:
+    """The upload rules of `dest`, without case, so `.ENV` cannot replace `.env`."""
+    lines = list(DEFAULT_IGNORE)
+    try:
+        with open(os.path.join(dest, ".sbxignore")) as f:
+            lines += list(f)
+    except OSError:
+        pass
+    rules = _compile_ignore([line.lower() for line in lines])
+
+    def excluded(rel: str, is_dir: bool) -> bool:
+        parts = rel.lower().split("/")
+        return any(_is_ignored(rules, "/".join(parts[:i]), is_dir or i < len(parts)) for i in range(1, len(parts) + 1))
+
+    return excluded
+
+
+def _local_only(member: tarfile.TarInfo, parts: Sequence[str], root: str, excluded: Callable[[str, bool], bool]) -> bool:
+    """The member would replace something local that the upload never carried."""
+    for i in range(1, len(parts) + 1):
+        path, last = os.path.join(root, *parts[:i]), i == len(parts)
+        if not os.path.lexists(path):
+            return False
+        is_dir = not last or member.isdir()
+        if is_dir and os.path.isdir(path) and not os.path.islink(path):
+            continue
+        if excluded("/".join(parts[:i]), is_dir):
+            return True
+    return False
+
+
+def _same_on_disk(member: tarfile.TarInfo, target: str, archive: tarfile.TarFile) -> bool:
+    if member.isdir():
+        return os.path.isdir(target) and not os.path.islink(target)
+    if member.issym():
+        return os.path.islink(target) and os.readlink(target) == member.linkname
+    if os.path.islink(target) or not os.path.isfile(target):
+        return False
+    source = archive.extractfile(member)
+    with open(target, "rb") as f:
+        return source is not None and source.read() == f.read()
+
+
+def _check_members(members: List[tarfile.TarInfo]) -> "tuple[List[tarfile.TarInfo], List[str]]":
+    """What to extract, and the names of the links that point outside (with what sits under them)."""
+    links = {_tar_parts(m.name) for m in members if m.issym()}
+    out = {_tar_parts(m.name) for m in members if m.issym() and _leaves(_tar_parts(m.name), m.linkname, links)}
+    files: "set[tuple[str, ...]]" = set()
+    kept: List[tarfile.TarInfo] = []
+    skipped: List[str] = []
+    gone: "set[tuple[str, ...]]" = set()
+    for m in members:
+        refused = ValueError(f"refusing to extract tar member outside destination: {m.name}")
+        key = _tar_parts(m.name)
+        if m.name.startswith("/") or ".." in key:
+            raise refused
+        skip = any(key[:i] in out for i in range(1, len(key)))
+        if not skip:
+            if any(key[:i] in links for i in range(1, len(key))) or (not m.issym() and key in links):
+                raise refused
+            skip = key in out
+            if m.islnk():
+                target = _tar_parts(m.linkname)
+                if m.linkname.startswith("/") or ".." in target or target in gone:
+                    skip = True
+                elif target not in files:
+                    raise refused
+        if skip:
+            gone.add(key)
+            skipped.append(m.name)
+            continue
+        if m.isreg() or m.islnk():
+            files.add(key)
+        else:
+            files.discard(key)
+        kept.append(m)
+    return kept, skipped
+
+
+def _replace(target: str, member: tarfile.TarInfo, archive: tarfile.TarFile, link_source: str) -> None:
+    """A new name first, then a rename: the old content stays until the new one is complete."""
+    temp = os.path.join(os.path.dirname(target), ".sbx-pull-" + secrets.token_hex(6))
+    try:
+        if member.issym():
+            os.symlink(member.linkname, temp)
+        elif member.islnk():
+            os.link(link_source, temp)
+        else:
+            source = archive.extractfile(member)
+            with open(temp, "xb") as out:
+                shutil.copyfileobj(source, out)
+            os.chmod(temp, (member.mode & 0o755) | 0o600)
+            os.utime(temp, (member.mtime, member.mtime))
+        if os.path.isdir(target) and not os.path.islink(target):
+            os.rmdir(target)
+        os.replace(temp, target)
+    finally:
+        # A rename onto another name of the same file does nothing.
+        if os.path.lexists(temp):
+            os.remove(temp)
+
+
+def _check_on_disk(member: tarfile.TarInfo, dest_abs: str) -> None:
+    """Nothing is written through a symlink that is already there."""
+    parts = [p for p in member.name.split("/") if p not in ("", ".")]
+    path = dest_abs
+    for part in parts if member.isdir() else parts[:-1]:
+        path = os.path.join(path, part)
+        if os.path.islink(path):
+            raise ValueError(f"refusing to extract tar member outside destination: {member.name}")
+
+
+def unpack_tar(data: bytes, dest: str, allow_git_config: bool = False,
+               overwrite_ignored: bool = False) -> "List[tuple[str, str]]":
     """Extracts a tar (as produced by pack_workspace/download_tar) into `dest`, refusing
-    any member whose path would land outside it (defence in depth — the tar is our own
-    request's response, but a compromised or misbehaving host is exactly who this guards
-    against)."""
+    the whole archive if any member is malformed, special, or would land outside it (a
+    compromised or misbehaving host is exactly who this guards against).
+
+    Returns (path, reason) for what was not written: "outside" (a link that points outside),
+    "git" (under `.git` only history is written, unless `allow_git_config`, which trusts the
+    sandbox's `.git`), "local" (a local file that the upload leaves out, by the default rules and
+    `dest/.sbxignore`, is kept unless `overwrite_ignored`) and "link" (a hard link to a file
+    that was not written)."""
+    _check_tar(data)
     os.makedirs(dest, exist_ok=True)
     dest_abs = os.path.abspath(dest)
-    # Python 3.12+ has a stdlib member filter for exactly this; use it when available and
-    # keep our own boundary check either way (requires_python is 3.10, so it isn't a given).
-    extract_kwargs = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
+    root = os.path.realpath(dest_abs)
+    excluded = _excluded_from_upload(root)
     with tarfile.open(fileobj=io.BytesIO(data), mode="r") as tar:
-        for member in tar.getmembers():
-            target = os.path.abspath(os.path.join(dest, member.name))
-            if target != dest_abs and not target.startswith(dest_abs + os.sep):
-                raise ValueError(f"refusing to extract tar member outside destination: {member.name}")
-            tar.extract(member, path=dest, **extract_kwargs)
+        members, outside = _check_members(tar.getmembers())
+        skipped = [(name, "outside") for name in outside]
+        chosen: "List[tuple[tarfile.TarInfo, List[str]]]" = []
+        for member in members:
+            parts = [p for p in member.name.split("/") if p not in ("", ".")]
+            if not parts:
+                continue
+            target = os.path.join(root, *parts)
+            if not allow_git_config and _git_sensitive(root.split(os.sep) + parts, member):
+                if not member.isdir() and not _same_on_disk(member, target, tar):
+                    skipped.append((member.name, "git"))
+            elif not overwrite_ignored and _local_only(member, parts, root, excluded):
+                if not _same_on_disk(member, target, tar):
+                    skipped.append((member.name, "local"))
+            else:
+                chosen.append((member, parts))
+        for member, _ in chosen:
+            _check_on_disk(member, dest_abs)
+        wrote: "set[tuple[str, ...]]" = set()
+        for member, parts in chosen:
+            _check_on_disk(member, dest_abs)
+            target = os.path.join(root, *parts)
+            if member.isdir():
+                os.makedirs(target, exist_ok=True)
+                continue
+            link_to = tuple(p for p in member.linkname.split("/") if p not in ("", ".")) if member.islnk() else ()
+            if member.islnk() and link_to not in wrote:
+                skipped.append((member.name, "link"))
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            _replace(target, member, tar, os.path.join(root, *link_to))
+            wrote.add(tuple(parts))
+    for reason, what in (("outside", "link(s) that point outside the folder"), ("git", "git hook, config or state file(s)"),
+                         ("local", "local file(s) kept, not replaced by"), ("link", "hard link(s) to a file not copied")):
+        paths = [path for path, why in skipped if why == reason]
+        if paths:
+            logging.getLogger(__name__).warning("%d %s were not copied: %s", len(paths), what, ", ".join(paths[:3]))
+    return skipped

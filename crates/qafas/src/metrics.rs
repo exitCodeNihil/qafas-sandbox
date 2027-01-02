@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use proto::EventType;
@@ -79,7 +79,12 @@ pub struct Metrics {
     /// `[spooled, replayed, dropped]`. A spool that only grows is the signal an
     /// operator needs before the cap starts losing events.
     spool: [AtomicU64; 3],
+    oversized: AtomicU64,
     started: Started,
+    pub tunnel: Arc<crate::tunnel::Stats>,
+    pub state_unwritable: AtomicBool,
+    pub corrupt_records: AtomicU64,
+    overflowed: AtomicU64,
 }
 
 impl Metrics {
@@ -117,6 +122,18 @@ impl Metrics {
     pub fn spooled(&self, n: u64, dropped: u64) {
         self.spool[0].fetch_add(n, Relaxed);
         self.spool[2].fetch_add(dropped, Relaxed);
+    }
+
+    pub fn guest_event_oversized(&self) {
+        self.oversized.fetch_add(1, Relaxed);
+    }
+
+    pub fn overflowed(&self, n: u64) {
+        self.overflowed.fetch_add(n, Relaxed);
+    }
+
+    pub fn batch_dropped(&self) {
+        self.spool[2].fetch_add(1, Relaxed);
     }
 
     /// `n` spooled batches finally delivered.
@@ -215,6 +232,30 @@ impl Metrics {
             let _ = writeln!(s, "sbx_event_batches_total{{outcome=\"{outcome}\"}} {}", self.spool[i].load(Relaxed));
         }
 
+        s.push_str("# HELP sbx_guest_events_oversized_total Guest events over 64 KiB, not forwarded whole.\n# TYPE sbx_guest_events_oversized_total counter\n");
+        let _ = writeln!(s, "sbx_guest_events_oversized_total {}", self.oversized.load(Relaxed));
+
+        s.push_str("# HELP sbx_state_write_failing 1 while sandbox records cannot be written to the state directory.\n# TYPE sbx_state_write_failing gauge\n");
+        let _ = writeln!(s, "sbx_state_write_failing {}", u8::from(self.state_unwritable.load(Relaxed)));
+
+        s.push_str("# HELP sbx_state_corrupt_records Sandbox records moved aside because they were unreadable.\n# TYPE sbx_state_corrupt_records gauge\n");
+        let _ = writeln!(s, "sbx_state_corrupt_records {}", self.corrupt_records.load(Relaxed));
+        s.push_str("# HELP sbx_events_overflowed_total Events spooled because too many waited for the control plane.\n# TYPE sbx_events_overflowed_total counter\n");
+        let _ = writeln!(s, "sbx_events_overflowed_total {}", self.overflowed.load(Relaxed));
+
+        if gauges.tunnel {
+            let t = &self.tunnel;
+            s.push_str(
+                "# HELP sbx_tunnel_streams Open streams to the control plane.\n# TYPE sbx_tunnel_streams gauge\n",
+            );
+            let _ = writeln!(s, "sbx_tunnel_streams{{state=\"parked\"}} {}", t.parked.load(Relaxed));
+            let _ = writeln!(s, "sbx_tunnel_streams{{state=\"active\"}} {}", t.active.load(Relaxed));
+            s.push_str("# HELP sbx_tunnel_seconds_since_stream Seconds since a stream was open, 0 while one is.\n# TYPE sbx_tunnel_seconds_since_stream gauge\n");
+            let _ = writeln!(s, "sbx_tunnel_seconds_since_stream {}", t.since_last().as_secs());
+            s.push_str("# HELP sbx_tunnel_dial_failures_total Streams that could not be opened.\n# TYPE sbx_tunnel_dial_failures_total counter\n");
+            let _ = writeln!(s, "sbx_tunnel_dial_failures_total {}", t.failed.load(Relaxed));
+        }
+
         s.push_str("# HELP sbx_events_total Events emitted, by type.\n# TYPE sbx_events_total counter\n");
         for (ty, n) in self.events.lock().unwrap().iter() {
             let _ = writeln!(s, "sbx_events_total{{type=\"{ty}\"}} {n}");
@@ -279,6 +320,7 @@ pub struct Gauges {
     pub idle_max: BTreeMap<String, u64>,
     pub pool: BTreeMap<String, u64>,
     pub tiers: Vec<String>,
+    pub tunnel: bool,
     /// v5 §3a: one row per live sandbox, limits and latest usage sample.
     pub per_sandbox: Vec<SandboxGauge>,
 }
@@ -328,6 +370,7 @@ mod tests {
         m.pool_result(false);
 
         let g = Gauges {
+            tunnel: false,
             sandboxes: BTreeMap::from([(("native".into(), "ready".into()), 2), (("vm".into(), "stopped".into()), 1)]),
             age_max: BTreeMap::from([("native".into(), 900)]),
             idle_max: BTreeMap::from([("native".into(), 12)]),

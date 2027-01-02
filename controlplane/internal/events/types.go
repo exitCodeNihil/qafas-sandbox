@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -57,6 +58,15 @@ const (
 	// v5.1: pushed by the guest agent while an exec is live; data is a SandboxUsage
 	SandboxUsageEvent = "sandbox.usage"
 )
+
+var knownTypes = []string{
+	SandboxCreated, SandboxReady, SandboxDestroyed, ExecStart, ExecEnd, FileRead, FileWrite, FileEdit, BrowserNavigate,
+	EgressAllow, EgressDeny, PoolRefill, ErrorEvent, SandboxTierSelected, ProcessStart, ProcessExit, FileAccess, NetConnect,
+	SecurityAlert, SandboxStopped, SandboxStarted, SandboxPaused, SandboxResumed, SandboxArchived, SnapshotBuilding,
+	SnapshotReady, SnapshotError, PreviewCreated, SandboxUsageEvent,
+}
+
+func KnownType(t string) bool { return slices.Contains(knownTypes, t) }
 
 // Isolation tiers and trust levels (v2).
 const (
@@ -126,6 +136,18 @@ const (
 	RuleTemplateInsecure   = "template.insecure"    // v5.2
 )
 
+var knownRules = []string{
+	RuleSeccompViolation, RuleSensitivePathWrite, RuleSensitivePathRead, RuleCanaryRead, RuleEgressDenyBurst,
+	RuleMetadataProbe, RuleEscapeProbe, RulePtraceAttempt, RuleMountAttempt, RuleSetuidExec, RuleWorkspaceEscape,
+	RuleResourceLimit, RuleSandboxDenied, RuleHostRecon, RuleSandboxLongRunning, RuleTemplateInsecure,
+}
+
+func KnownRule(r string) bool { return slices.Contains(knownRules, r) }
+
+func KnownSeverity(s string) bool {
+	return s == SevLow || s == SevMedium || s == SevHigh || s == SevCritical
+}
+
 // AlertData is the data payload of a security.alert event.
 type AlertData struct {
 	Severity string          `json:"severity"`
@@ -146,6 +168,7 @@ type Event struct {
 	ToolCallID string          `json:"tool_call_id"`
 	Type       string          `json:"type"`
 	Data       json.RawMessage `json:"data"`
+	Origin     string          `json:"-"` // the joined host's own event id
 }
 
 // ClientEvent is the body of POST /sandboxes/{id}/events.
@@ -240,6 +263,9 @@ type CreateSandboxReq struct {
 	// name to Limits and forwards both to the daemon.
 	Size   string         `json:"size,omitempty"`
 	Limits *SandboxLimits `json:"limits,omitempty"`
+	HostID string         `json:"host_id,omitempty"` // control plane only
+	// RequestID makes a repeated create return the first sandbox. Control plane only.
+	RequestID string `json:"request_id,omitempty"`
 }
 
 type CreateSandboxResp struct {
@@ -261,7 +287,8 @@ type CreateSandboxResp struct {
 	Limits *SandboxLimits `json:"limits,omitempty"`
 	// v5.1: the daemon's own record right after create — name, labels, resolved
 	// timers, enforcement. Authoritative over the request when present.
-	Info *SandboxInfo `json:"info,omitempty"`
+	Info          *SandboxInfo `json:"info,omitempty"`
+	WorkspaceMode string       `json:"workspace_mode,omitempty"` // mount | upload
 }
 
 // SandboxState values: creating | ready | busy | paused | stopped | archived | destroyed (v3 adds paused|stopped|archived).
@@ -560,6 +587,7 @@ type HostCaps struct {
 	Bpftrace       bool     `json:"bpftrace"`
 	HugepagesMiB   uint64   `json:"hugepages_mib"`
 	Supported      []string `json:"supported"`
+	Kubernetes     bool     `json:"kubernetes"`
 }
 
 type HostRegister struct {
@@ -572,13 +600,17 @@ type HostRegister struct {
 	// when the host serves plain HTTP. Trust on first use, bounded by SBX_HOST_TOKEN.
 	TLSFingerprint string `json:"tls_fingerprint,omitempty"`
 	// v2: what the host enforces and watches ({egress, rules, watch}); opaque, shown on the Policy page.
-	Policy json.RawMessage `json:"policy,omitempty"`
-	Caps   HostCaps        `json:"caps"` // v4c
+	Policy  json.RawMessage `json:"policy,omitempty"`
+	Caps    HostCaps        `json:"caps"`
+	Version string          `json:"version,omitempty"`
+	BootID  string          `json:"boot_id,omitempty"` // new at each worker start
 }
 
 type Heartbeat struct {
 	Pool      PoolStats     `json:"pool"`
 	Sandboxes []SandboxInfo `json:"sandboxes"`
+	Now       string        `json:"now,omitempty"` // the worker's clock, RFC 3339
+	ClockSkew *int64        `json:"-"`             // worker minus control plane, set at receipt
 }
 
 type Host struct {
@@ -593,6 +625,18 @@ type Host struct {
 	Policy         json.RawMessage `json:"policy,omitempty"`          // v2
 	Caps           HostCaps        `json:"caps"`                      // v4c
 	Committed      HostCommitted   `json:"committed"`                 // v5
+	Connection     string          `json:"connection"`                // direct | tunnel
+	Connected      bool            `json:"connected"`
+	Joined         bool            `json:"joined"`
+	WorkerToken    string          `json:"-"` // bearer towards a joined host
+	Version        string          `json:"version,omitempty"`
+	ClockSkewSecs  *int64          `json:"clock_skew_secs,omitempty"`
+	TunnelStreams  *TunnelStreams  `json:"tunnel_streams,omitempty"` // tunnel hosts only
+}
+
+type TunnelStreams struct {
+	Parked int `json:"parked"`
+	Active int `json:"active"`
 }
 
 // ---- egress

@@ -163,10 +163,121 @@ class PackTest {
     }
 
     @Test
-    void unpackRefusesSymlinksThatEscape(@TempDir Path base) {
+    void unpackSkipsSymlinksThatEscape(@TempDir Path base) throws IOException {
         Path dest = base.resolve("dest");
-        assertThrows(IOException.class, () -> Pack.unpackTar(tarWith("l", TarConstants.LF_SYMLINK, "../outside"), dest));
-        assertThrows(IOException.class, () -> Pack.unpackTar(tarWith("l", TarConstants.LF_SYMLINK, "/etc/passwd"), dest));
+        assertEquals(java.util.List.of(new Pack.Skipped("l", "outside")), Pack.unpack(tarWith("l", TarConstants.LF_SYMLINK, "../outside"), dest, false, false));
+        assertEquals(java.util.List.of(new Pack.Skipped("l", "outside")), Pack.unpack(tarWith("l", TarConstants.LF_SYMLINK, "/etc/passwd"), dest, false, false));
         assertFalse(Files.exists(dest.resolve("l"), java.nio.file.LinkOption.NOFOLLOW_LINKS));
+    }
+
+    private static void realTree(Path root, boolean modules) throws IOException {
+        String deep = "deep/" + "d".repeat(60) + "/" + "e".repeat(60);
+        Files.createDirectories(root.resolve(deep));
+        Files.writeString(root.resolve(deep + "/" + "f".repeat(120) + ".txt"), "long");
+        Files.writeString(root.resolve("name with spaces \u00fcn\u00efcode.txt"), "u");
+        Files.writeString(root.resolve("run.sh"), "#!/bin/sh\n");
+        root.resolve("run.sh").toFile().setExecutable(true, false);
+        Files.createSymbolicLink(root.resolve("run-link"), Path.of("run.sh"));
+        Files.createDirectories(root.resolve("empty"));
+        if (!modules) return;
+        Files.createDirectories(root.resolve("node_modules/pkg/bin"));
+        Files.createDirectories(root.resolve("node_modules/.bin"));
+        Files.writeString(root.resolve("node_modules/pkg/bin/tool.js"), "t");
+        root.resolve("node_modules/pkg/bin/tool.js").toFile().setExecutable(true, false);
+        Files.createSymbolicLink(root.resolve("node_modules/.bin/tool"), Path.of("../pkg/bin/tool.js"));
+    }
+
+    private static java.util.Map<String, String> snapshot(Path root) throws IOException {
+        java.util.Map<String, String> out = new java.util.TreeMap<>();
+        try (java.util.stream.Stream<Path> paths = Files.walk(root)) {
+            for (Path p : paths.filter(x -> !x.equals(root)).toList()) {
+                String what;
+                if (Files.isSymbolicLink(p)) what = "link " + Files.readSymbolicLink(p);
+                else if (Files.isDirectory(p)) what = "dir";
+                else what = "file " + Files.isExecutable(p) + " " + Files.readString(p);
+                out.put(root.relativize(p).toString(), what);
+            }
+        }
+        return out;
+    }
+
+    @Test
+    void roundTripsARealTree(@TempDir Path base) throws IOException, InterruptedException {
+        String[][] variants = {{"gnu", "gnutar"}, {"pax"}, {}};
+        for (int v = 0; v < variants.length; v++) {
+            Path src = Files.createDirectories(base.resolve("src" + v));
+            Path dest = base.resolve("out" + v);
+            realTree(src, variants[v].length > 0);
+            byte[] data = variants[v].length == 0 ? Pack.packWorkspace(src) : null;
+            for (String format : variants[v]) {
+                ProcessBuilder tar = new ProcessBuilder("tar", "--format=" + format, "-cf", "-", "-C", src.toString(), ".");
+                tar.environment().put("COPYFILE_DISABLE", "1");
+                tar.redirectError(ProcessBuilder.Redirect.DISCARD);
+                Process p = tar.start();
+                byte[] out = p.getInputStream().readAllBytes();
+                if (p.waitFor() == 0) {
+                    data = out;
+                    break;
+                }
+            }
+            if (data == null) continue;
+            for (int pass = 0; pass < 2; pass++) {
+                Pack.unpackTar(data, dest);
+                assertEquals(snapshot(src), snapshot(dest));
+            }
+        }
+    }
+
+    @Test
+    void gitHooksAndConfigAreNotWrittenButObjectsAre(@TempDir Path dest) throws IOException {
+        java.util.List<String> bad = java.util.List.of(".git/config", ".git/hooks/pre-commit", ".git/info/attributes", "sub/.GIT/Config",
+                ".git/rebase-merge/git-rebase-todo", ".git/sequencer/todo", ".git/anything");
+        java.util.List<String> good = java.util.List.of(".git/objects/ab/cd", ".git/index", ".git/info/exclude", "config");
+        java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
+        try (org.apache.commons.compress.archivers.tar.TarArchiveOutputStream tar =
+                new org.apache.commons.compress.archivers.tar.TarArchiveOutputStream(buf)) {
+            for (String name : java.util.stream.Stream.concat(bad.stream(), good.stream()).toList()) {
+                tar.putArchiveEntry(new org.apache.commons.compress.archivers.tar.TarArchiveEntry(name));
+                tar.closeArchiveEntry();
+            }
+        }
+        Files.createDirectories(dest.resolve(".git/hooks"));
+        Files.writeString(dest.resolve(".git/hooks/pre-commit"), "mine");
+        java.util.List<Pack.Skipped> skipped = Pack.unpack(buf.toByteArray(), dest, false, false);
+        assertEquals(bad, skipped.stream().map(Pack.Skipped::path).toList());
+        assertEquals("mine", Files.readString(dest.resolve(".git/hooks/pre-commit")));
+        assertFalse(Files.exists(dest.resolve(".git/config")));
+        for (String name : good) assertTrue(Files.isRegularFile(dest.resolve(name)), name);
+        Pack.unpackTar(buf.toByteArray(), dest, true);
+        assertEquals("", Files.readString(dest.resolve(".git/hooks/pre-commit")));
+    }
+
+    @Test
+    void localFilesTheUploadLeavesOutAreKeptAndHardLinksBindOnlyWrittenFiles(@TempDir Path dest) throws IOException {
+        java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
+        try (org.apache.commons.compress.archivers.tar.TarArchiveOutputStream tar =
+                new org.apache.commons.compress.archivers.tar.TarArchiveOutputStream(buf)) {
+            for (String name : new String[] {".git/config", "build/new", "build/out", "app.js"}) {
+                tar.putArchiveEntry(new org.apache.commons.compress.archivers.tar.TarArchiveEntry(name));
+                tar.closeArchiveEntry();
+            }
+            org.apache.commons.compress.archivers.tar.TarArchiveEntry hard =
+                    new org.apache.commons.compress.archivers.tar.TarArchiveEntry("hard", TarConstants.LF_LINK);
+            hard.setLinkName(".git/config");
+            tar.putArchiveEntry(hard);
+            tar.closeArchiveEntry();
+        }
+        for (String name : new String[] {".git/config", "build/out", "app.js"}) {
+            Files.createDirectories(dest.resolve(name).getParent());
+            Files.writeString(dest.resolve(name), "mine");
+        }
+        java.util.List<Pack.Skipped> skipped = Pack.unpack(buf.toByteArray(), dest, false, false);
+        assertEquals(java.util.List.of(new Pack.Skipped(".git/config", "git"), new Pack.Skipped("build/out", "local"),
+                new Pack.Skipped("hard", "link")), skipped);
+        assertEquals("mine", Files.readString(dest.resolve("build/out")));
+        assertEquals("", Files.readString(dest.resolve("app.js")));
+        assertFalse(Files.exists(dest.resolve("hard")));
+        Pack.unpackTar(buf.toByteArray(), dest, false, true);
+        assertEquals("", Files.readString(dest.resolve("build/out")));
     }
 }

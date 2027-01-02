@@ -52,6 +52,10 @@ type Gauges struct {
 	// Populated from the same host list, so the two maps share exactly the same keys.
 	HostCaps      map[string]events.HostCaps
 	HostCommitted map[string]events.HostCommitted
+	// ClockSkew holds only hosts that report a clock; Streams holds only tunnel hosts.
+	HostConnected map[string]bool
+	ClockSkew     map[string]int64
+	Streams       map[string]events.TunnelStreams
 	// SSEDropped is events.Hub.Dropped: SSE/stream events dropped because a subscriber's
 	// buffer was full (sbxcp_sse_dropped_total).
 	SSEDropped uint64
@@ -60,9 +64,11 @@ type Gauges struct {
 // Collector counts events/alerts ingested and HTTP requests served — the two things the
 // control plane can only know from inside itself, not from a scrape-time store read.
 type Collector struct {
-	mu     sync.Mutex
-	events map[string]uint64
-	alerts map[ruleSeverity]uint64
+	mu        sync.Mutex
+	events    map[string]uint64
+	alerts    map[ruleSeverity]uint64
+	dropped   map[string]uint64
+	restamped map[string]uint64
 
 	httpMu     sync.Mutex
 	httpTotal  map[routeCode]uint64
@@ -79,6 +85,8 @@ type Collector struct {
 func New() *Collector {
 	return &Collector{
 		events:     map[string]uint64{},
+		dropped:    map[string]uint64{},
+		restamped:  map[string]uint64{},
 		alerts:     map[ruleSeverity]uint64{},
 		httpTotal:  map[routeCode]uint64{},
 		httpBucket: make([]uint64, len(httpBuckets)),
@@ -109,6 +117,19 @@ func (c *Collector) ObserveEvent(e events.Event) {
 	}
 	c.mu.Lock()
 	c.alerts[ruleSeverity{rule, sev}]++
+	c.mu.Unlock()
+}
+
+func (c *Collector) ObserveDropped(host string, n int) {
+	c.mu.Lock()
+	c.dropped[host] += uint64(n)
+	c.mu.Unlock()
+}
+
+// ObserveRestamped counts events that got a new id.
+func (c *Collector) ObserveRestamped(host string) {
+	c.mu.Lock()
+	c.restamped[host]++
 	c.mu.Unlock()
 }
 
@@ -167,6 +188,14 @@ func (c *Collector) Render(g Gauges, version string) string {
 	for _, ty := range slices.Sorted(maps.Keys(c.events)) {
 		line(`sbxcp_events_total{type="%s"} %d`, esc(ty), c.events[ty])
 	}
+	b.WriteString("# HELP sbxcp_events_dropped_total Events dropped at ingest.\n# TYPE sbxcp_events_dropped_total counter\n")
+	for _, h := range slices.Sorted(maps.Keys(c.dropped)) {
+		line(`sbxcp_events_dropped_total{host="%s"} %d`, esc(h), c.dropped[h])
+	}
+	b.WriteString("# HELP sbxcp_events_restamped_total Events kept with a new id because their time was out of range.\n# TYPE sbxcp_events_restamped_total counter\n")
+	for _, h := range slices.Sorted(maps.Keys(c.restamped)) {
+		line(`sbxcp_events_restamped_total{host="%s"} %d`, esc(h), c.restamped[h])
+	}
 	b.WriteString("# HELP sbxcp_alerts_total Security alerts ingested, by rule and severity.\n# TYPE sbxcp_alerts_total counter\n")
 	for _, k := range sortedRuleSeverity(c.alerts) {
 		line(`sbxcp_alerts_total{rule="%s",severity="%s"} %d`, esc(k.rule), esc(k.severity), c.alerts[k])
@@ -223,6 +252,24 @@ func (c *Collector) Render(g Gauges, version string) string {
 	b.WriteString("# HELP sbxcp_host_committed_mem_mib Committed memory of a host's live sandboxes.\n# TYPE sbxcp_host_committed_mem_mib gauge\n")
 	for _, id := range slices.Sorted(maps.Keys(g.HostCaps)) {
 		line(`sbxcp_host_committed_mem_mib{host_id="%s"} %d`, esc(id), g.HostCommitted[id].MemMiB)
+	}
+
+	b.WriteString("# HELP sbxcp_host_connected Whether the control plane can reach the host.\n# TYPE sbxcp_host_connected gauge\n")
+	for _, id := range slices.Sorted(maps.Keys(g.HostConnected)) {
+		up := 0
+		if g.HostConnected[id] {
+			up = 1
+		}
+		line(`sbxcp_host_connected{host="%s"} %d`, esc(id), up)
+	}
+	b.WriteString("# HELP sbxcp_tunnel_streams Tunnel streams of a host.\n# TYPE sbxcp_tunnel_streams gauge\n")
+	for _, id := range slices.Sorted(maps.Keys(g.Streams)) {
+		line(`sbxcp_tunnel_streams{host="%s",state="parked"} %d`, esc(id), g.Streams[id].Parked)
+		line(`sbxcp_tunnel_streams{host="%s",state="active"} %d`, esc(id), g.Streams[id].Active)
+	}
+	b.WriteString("# HELP sbxcp_host_clock_skew_seconds Worker clock minus control plane clock.\n# TYPE sbxcp_host_clock_skew_seconds gauge\n")
+	for _, id := range slices.Sorted(maps.Keys(g.ClockSkew)) {
+		line(`sbxcp_host_clock_skew_seconds{host="%s"} %d`, esc(id), g.ClockSkew[id])
 	}
 
 	b.WriteString("# HELP sbxcp_build_info Build metadata.\n# TYPE sbxcp_build_info gauge\n")

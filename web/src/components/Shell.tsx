@@ -305,7 +305,7 @@ export default function Shell({ children }: { children: React.ReactNode }) {
   // its cache entry and network request instead of firing a second fetch alongside it.
   const sandboxCrumbQuery = useQuery({
     queryKey: ["sandbox", sandboxDetailId],
-    queryFn: () => api.get<SandboxInfo>(`/api/sandboxes/${sandboxDetailId}`),
+    queryFn: () => api.get<SandboxInfo>(`/api/sandboxes/${encodeURIComponent(sandboxDetailId ?? "")}`),
     enabled: !!sandboxDetailId,
     staleTime: 30_000,
   });
